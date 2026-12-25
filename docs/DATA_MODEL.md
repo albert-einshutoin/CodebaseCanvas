@@ -6,7 +6,7 @@ The serialized JSON graph is the canonical contract between the Rust analyzer an
 
 ```ts
 interface SystemGraph {
-  schemaVersion: "0.1";
+  schemaVersion: "0.1" | "0.1.1";
   metadata: GraphMetadata;
   nodes: GraphNode[];
   edges: GraphEdge[];
@@ -17,6 +17,18 @@ interface GraphMetadata {
   analyzerVersion: string;
   analyzedAt: string;
   rootName?: string;
+  sourceIndex?: {
+    files: { file: string; sha256: string }[];
+    sites: {
+      nodeId: string;
+      line: number;
+      detail:
+        | { kind: "receiver_call"; receiver: string; method: string }
+        | { kind: "repository_request"; parameter: string; entity: string }
+        | { kind: "typeorm_root" }
+        | { kind: "typeorm_feature"; entities: string[] };
+    }[];
+  };
   callAnalysis: {
     scope: "parsed_named_class_methods";
     mode: "same_class_only";
@@ -27,9 +39,13 @@ interface GraphMetadata {
 }
 ```
 
-This document is the canonical v0.1 contract. Issue #26 will add the fixture end-to-end test, which builds the analyzer from the current checkout, generates a fresh graph, and imports that exact file through the production File API and Zod validator. A saved graph cannot substitute for current Rust output.
+The current CLI emits 0.1.1, which requires `metadata.sourceIndex`. It is forbidden in 0.1 and experimental 0.2. The current Web imports 0.1.1 and 0.1, including the hand-authored 0.1 oracle. Older 0.1-only readers reject 0.1.1. Build the CLI and Web from the same revision. No removal date is set for 0.1 while the fixture and existing snapshots use it. Retire input support only after those consumers migrate. No legacy reparse is attempted. The CLI records a unique repository-relative path per TS/TSX source read by the resolver, with a lowercase 64-digit SHA-256 of its UTF-8 bytes. A file match checks only those bytes against the selected snapshot. The index grants no access. No source text or configuration values are stored.
 
-Issue #30 has a separate [experimental 0.2 repository-request contract](DATA_MODEL_V02_DRAFT.md). Its dedicated readers are not connected to production CLI output or File import; this v0.1 contract remains unchanged.
+Every site uses a positive one-based line and references a node with a fingerprinted file. A receiver call belongs to a method. A repository request belongs to a module, controller, service or repository. TypeORM module declarations belong to modules. Multiple sites on a line are allowed. Only direct, unambiguous value imports from `@nestjs/typeorm` qualify, including renamed imports. A single entity identifier is supported for `@InjectRepository`, and simple identifier arrays for `forFeature`. The configuration of `forRoot` is intentionally omitted. These observations do not add dependency edges, resolve tokens, change call totals or establish that any SQL ran.
+
+This document is the canonical 0.1 and 0.1.1 contract. Issue #26 added the fixture end-to-end test, which builds the analyzer from the current checkout, generates a fresh graph, and imports that exact file through the production File API and Zod validator. A saved graph cannot substitute for current Rust output.
+
+Issue #30 has a separate [experimental 0.2 repository-request contract](DATA_MODEL_V02_DRAFT.md). Its dedicated readers are not connected to production CLI output or File import.
 
 ## Node
 

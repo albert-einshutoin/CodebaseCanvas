@@ -276,6 +276,7 @@ fn builder() -> codebasecanvas_analyzer::GraphBuilder {
         analyzer_version: "prisma-test".into(),
         analyzed_at: "2026-09-22T00:00:00Z".into(),
         root_name: None,
+        source_index: None,
         call_analysis: CallAnalysis {
             scope: CallScope::ParsedNamedClassMethods,
             mode: CallMode::SameClassOnly,

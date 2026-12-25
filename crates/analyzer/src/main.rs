@@ -36,6 +36,9 @@ fn main() -> ExitCode {
                 println!("Partial analysis: error diagnostics are present; see graph.json");
             }
             println!("Output: {}", summary.path.display());
+            println!(
+                "Keep .codebasecanvas/ out of Git. The graph includes project names, relationships and source fingerprints."
+            );
             ExitCode::SUCCESS
         }
         Err(error) => {

@@ -294,7 +294,7 @@ it('keeps confidence per two-hop leg when detailed edge evidence hits the charac
   for (const n of g.nodes) n.evidence = Array.from({ length: 50 }, (_, i) => ({ ...evidence[0], file: 'long😀'.repeat(100) + '.ts', line: i + 1 }));
   const first = g.edges.find(e => e.from === route.id && e.to === handler.id)!;
   const second = g.edges.find(e => e.from === handler.id && e.to === callee.id)!;
-  for (const e of g.edges) e.evidence = Array.from({ length: 50 }, (_, i) => ({ ...evidence[0], file: 'long😀'.repeat(100) + '.ts', line: i + 1, confidence: e === first ? 'best_effort' : 'confirmed' }));
+  for (const e of g.edges) e.evidence = Array.from({ length: 50 }, (_, i) => ({ ...evidence[0], file: '&😀'.repeat(100) + '.ts', line: i + 1, confidence: e === first ? 'best_effort' : 'confirmed' }));
   const out = generateContextMarkdown(SystemGraphSchema.parse(g), route.id);
   const path = markdownSection(out.markdown, 'Endpoint handler static calls');
   expectEdgeConfidence(path, edgeReference(g, route.id, first), 'best_effort');
@@ -304,4 +304,16 @@ it('keeps confidence per two-hop leg when detailed edge evidence hits the charac
   expect(out.markdown).toContain('## Analysis scope / unknown');
   expect(out.markdown).toContain('## Truncation');
   for (const o of out.omissions) expect(o.included + o.items + o.nodes + o.characters).toBe(o.candidates);
+});
+
+it('keeps ID lookup tables after diagnostic and evidence rows', () => {
+  const { g, route } = independentPaths();
+  const out = generateContextMarkdown(g, route.id);
+  expect(out.markdown.indexOf('## Canonical node IDs')).toBeGreaterThan(out.markdown.indexOf('## Node declaration evidence'));
+  expect(out.markdown).toContain('## Canonical edge IDs');
+  for (const section of ['Canonical node IDs', 'Canonical edge IDs']) {
+    const o = out.omissions.find(row => row.section === section)!;
+    expect(o.included).toBeGreaterThan(0);
+    expect(o.included).toBe(o.candidates);
+  }
 });

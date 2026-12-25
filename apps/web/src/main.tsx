@@ -1,3 +1,4 @@
+import demo from '../../../examples/nestjs-sample/expected-graph.json?raw';
 import { useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
@@ -18,7 +19,7 @@ import { beginBenchmark, benchmarkMark } from './benchmarkTiming';
 type ImportState =
   | { kind: 'idle' }
   | { kind: 'loading'; fileName: string }
-  | { kind: 'loaded'; fileName: string; graph: SystemGraph }
+  | { kind: 'loaded'; fileName: string; graph: SystemGraph; demo: boolean }
   | { kind: 'error'; fileName: string; message: string; details: string[] };
 
 function App() {
@@ -39,7 +40,11 @@ function App() {
   async function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
     const input = event.currentTarget;
     const file = input.files?.[0];
-    if (!file) return;
+    input.value = '';
+    if (file) await openGraph(file, false);
+  }
+
+  async function openGraph(file: File, sample: boolean) {
 
     const sequence = ++importSequence.current;
     beginBenchmark(sequence);
@@ -53,12 +58,11 @@ function App() {
     setReturnRequest(null);
     setMode('module');
     setInspectRequest(null);
-    input.value = '';
     const result = await readGraphFile(file, step => benchmarkMark(sequence, step));
     if (sequence !== importSequence.current) return;
     if (result.ok) benchmarkMark(sequence, 'canvas_start');
     setState(result.ok
-      ? { kind: 'loaded', fileName: file.name, graph: result.graph }
+      ? { kind: 'loaded', fileName: file.name, graph: result.graph, demo: sample }
       : { kind: 'error', fileName: file.name, message: result.message, details: result.details });
   }
 
@@ -77,9 +81,7 @@ function App() {
   const activeView = activeFlowView ? { visibleIds: activeFlowView.visibleIds, matchedIds: activeFlowView.visibleIds, ancestorIds: new Set<string>() } : view;
   const details = useMemo(() => graph ? nodeDetails(graph, selectedId) : undefined, [graph, selectedId]);
 
-  const selectedNode = state.kind === 'loaded'
-    ? state.graph.nodes.find(node => node.id === selectedId)
-    : undefined;
+  const selectedNode = selectedId ? flow?.nodes.get(selectedId) : undefined;
 
   function changeCanvas(action: CanvasAction) {
     if (state.kind !== 'loaded') return;
@@ -154,30 +156,28 @@ function App() {
 
   return (
     <main className={state.kind === 'loaded' ? 'wide' : undefined}>
-      <p className="preview-label">開発プレビュー</p>
-      <h1>CodebaseCanvas</h1>
+      <header className="app-header">
+        <h1><svg aria-hidden="true" viewBox="0 0 32 32" width="32" height="32"><rect width="32" height="32" rx="9" fill="#126456" /><path d="M8 9h8v14h8M8 16h8" stroke="white" strokeWidth="2" fill="none" />{[[8,9],[8,16],[24,23]].map(([x,y]) => <circle key={y} cx={x} cy={y} r="3" fill="#b6f3db" />)}</svg> CodebaseCanvas</h1>
+        {state.kind === 'loaded' && <span className="file-label">{state.demo ? 'Demo · NestJS sample' : state.fileName}</span>}
+      </header>
+      {state.kind !== 'loaded' && <section className="welcome">
+        <p className="eyebrow">NestJS · Local code explorer</p>
+        <h2>Trace an API from route to source.</h2>
+        <p>Explore modules, follow dependencies and copy the evidence for a code change. Your graph stays in this browser.</p>
+        <button type="button" className="start-demo" onClick={() => void openGraph(new File([demo], 'nestjs-demo.json'), true)}>Try the NestJS sample <span aria-hidden="true">→</span></button>
+        <p className="hint">A hand-authored demo. Start with <strong>POST /auth/login</strong>. No setup required.</p>
+      </section>}
       <details open={state.kind !== 'loaded'} className="import-help"><summary>Open / replace local graph</summary>
-      <h2>Open a local CodebaseCanvas graph</h2>
-      <ol>
-        <li>
-          Generate a graph locally with the CLI:
-          <code>codebasecanvas analyze &lt;repo&gt;</code>
-          → <code>&lt;repo&gt;/.codebasecanvas/graph.json</code>.
-          <p>From your CodebaseCanvas checkout: <code>cargo run --locked -p codebasecanvas-analyzer -- analyze "&lt;absolute repository path&gt;"</code>. Check that analysis succeeded before choosing its graph.</p>
-        </li>
-        <li>
-          <label htmlFor="graph-file">Choose graph.json</label>
-          <input id="graph-file" type="file" accept=".json,application/json" onChange={event => void handleFileChange(event)} />
-        </li>
-      </ol>
-      <p>Your file stays in this browser and is not uploaded.</p>
-      <p>This graph is a snapshot: re-run the CLI and choose the file again after source changes.</p>
-      <details><summary>Local trial · setup, source access and restart</summary>
-        <p>Follow <code>docs/LOCAL_TRIAL.md</code> in this checkout. First run <code>pnpm install --frozen-lockfile --ignore-scripts</code>, <code>cargo build --workspace --locked</code> and <code>pnpm web:build</code>.</p>
-        <p><code>pnpm web:preview</code> serves Canvas and Context only. For current source, follow the optional helper command in the local trial guide, open its terminal session URL in a new tab, select your graph and explicitly allow the repository. Stop your server with Ctrl+C and close its tab. To resume, restart it and choose the graph again; open the helper's new session URL in a new tab.</p>
+        <label htmlFor="graph-file">Choose graph.json</label>
+        <input id="graph-file" type="file" accept=".json,application/json" onChange={event => void handleFileChange(event)} />
+        <details className="setup"><summary>Analyze your own project</summary>
+          <p>From a CodebaseCanvas checkout with Rust installed, run</p>
+          <pre>cargo run --locked -p codebasecanvas-analyzer -- analyze "&lt;absolute repository path&gt;"</pre>
+          <p>Choose <code>&lt;repo&gt;/.codebasecanvas/graph.json</code> above. On macOS, press ⌘⇧G in the file picker to enter the path.</p>
+          <p>Keep <code>.codebasecanvas/</code> out of Git. This file contains project structure, dependency names and file fingerprints. Re-run analysis after changes.</p>
+          <p>For source previews, follow <code>docs/LOCAL_TRIAL.md</code> to start the optional local helper. Permission is scoped to that session.</p>
+        </details>
       </details>
-      </details>
-
       {state.kind === 'loading' && <p role="status">Reading {state.fileName}…</p>}
       {state.kind === 'error' && (
         <section className="message error" role="alert">
@@ -186,7 +186,7 @@ function App() {
         </section>
       )}
       {state.kind === 'loaded' && (
-        <SourceAccess key={canvasState.generation} selectionKey={JSON.stringify([selectedId, selectedEdge?.id, mode, canvasState.scope, canvasState.scopePage, relationOriginEdgeId !== null])} analyzedAt={state.graph.metadata.analyzedAt} onReturn={returnToSelection}>
+        <SourceAccess key={canvasState.generation} selectionKey={JSON.stringify([selectedId, selectedEdge?.id, mode, canvasState.scope, canvasState.scopePage, relationOriginEdgeId !== null])} metadata={state.graph.metadata} demo={state.demo} onReturn={returnToSelection}>
           <section className={errorCount ? 'message partial' : 'message success'} role={errorCount ? 'alert' : 'status'}>
             <h2>{errorCount ? `Partial analysis · ${errorCount} analyzer error${errorCount === 1 ? '' : 's'}. Graph format validated.` : 'Graph loaded and validated'}</h2>
             <p>{state.fileName} is kept in browser memory.</p>
@@ -201,14 +201,14 @@ function App() {
             <button type="button" aria-pressed={mode === 'flow'} onClick={() => changeMode('flow')}>I/O Flow View</button>
             {mode === 'module' && selectedNode?.kind === 'endpoint' && <button type="button" onClick={openEndpointInFlow}>Open selected endpoint in Flow</button>}
           </div>
+          <div className="graph-workspace flow-workspace">
           <div className="exploration-controls" hidden={relationOriginEdgeId !== null}>
-          {mode === 'module' && <ScopeNavigation index={flow!} state={canvasState} view={view!} onChange={changeCanvas} />}
           <CanvasControls searchOnly={mode === 'flow'} graph={state.graph} state={{ ...canvasState, selectedNodeId: selectedId }} view={activeView!} neighborhood={neighborhood} onChange={changeCanvas} />
+          {mode === 'module' && <ScopeNavigation index={flow!} state={canvasState} view={view!} onChange={changeCanvas} />}
           <p className="selection-status" aria-live="polite">
             {selectedNode ? `Selected: [${selectedNode.kind}] ${selectedNode.name}` : 'Select a node to see its kind and name.'}
           </p>
           </div>
-          <div className="graph-workspace flow-workspace">
             <div hidden={mode !== 'flow' || relationOriginEdgeId !== null}><FlowView key={`flow-${canvasState.generation}`} returnRequest={mode === 'flow' && relationOriginEdgeId === null ? returnRequest : null} index={flow!} view={flowView!} state={flowState} selectedId={flowSelectedId} selectedEdgeId={mode === 'flow' && relationOriginEdgeId !== null ? relationOriginEdgeId : selectedFlowEdge?.id ?? null}
               onSelectEdge={selectRelation} onOpenRelation={openRelation} onInspectRelation={() => setInspectRequest({ id: selectedId, sequence: ++inspectSequence.current })}
               onInspect={id => { changeCanvas({ type: 'navigate', id, generation: canvasState.generation }); setInspectRequest({ id, sequence: ++inspectSequence.current }); }}

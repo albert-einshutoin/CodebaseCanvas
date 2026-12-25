@@ -1,5 +1,7 @@
 import { useEffect, useRef } from 'react';
-import { nodeIdentityDetails, type Diagnostic, type Evidence, type GraphEdge, type GraphNode, type SystemGraph } from './graph';
+import { flowIndex } from './flowView';
+import { flowNodeName } from './flowGeometry';
+import { observationLabel, nodeIdentityDetails, type Diagnostic, type Evidence, type GraphEdge, type GraphNode, type SystemGraph } from './graph';
 import { CopyContext } from './CopyContext';
 import { SourceLocation } from './SourceInspection';
 import { navigationLabel } from './canvasView';
@@ -17,7 +19,7 @@ export function EvidenceList({ items, label, open }: { items: Evidence[]; label:
 function Diagnostics({ items }: { items: Diagnostic[] }) {
   return items.length ? <ul>{items.map((d, i) => <li key={i}>
     <strong>{d.severity} / {d.code}</strong><p>{d.message}</p>
-    <p>{sourcePosition(d)}</p>{d.relatedNodeId && <p>relatedNodeId: <code>{d.relatedNodeId}</code></p>}
+    <p>{sourcePosition(d)}</p><SourceLocation value={d} label={d.code} />{d.relatedNodeId && <details><summary>Related node ID</summary><code>{d.relatedNodeId}</code></details>}
     {d.skippedCount !== undefined && <p>Skipped call sites: {d.skippedCount}</p>}
   </li>)}</ul> : <p>No diagnostics recorded in this snapshot for this scope.</p>;
 }
@@ -25,15 +27,16 @@ function Diagnostics({ items }: { items: Diagnostic[] }) {
 type Props = { details: NodeDetailsModel | undefined; graph: SystemGraph; visibleIds: ReadonlySet<string>; onNavigate: (id: string) => void; onSelectRelation: (id: string) => void; onClose: () => void; viewMode?: 'module' | 'flow'; inspectRequest?: number; onReturn?: () => void; edge?: GraphEdge; copyKey: string };
 export function NodeDetails({ details: d, graph, visibleIds, onNavigate, onSelectRelation, onClose, viewMode = 'module', inspectRequest = 0, onReturn, edge, copyKey }: Props) {
   const panel = useRef<HTMLElement>(null);
-  const nodes = new Map(graph.nodes.map(n => [n.id, n]));
+  const index = flowIndex(graph);
+  const { nodes } = index;
   const description = (e: GraphEdge) => relationDescription(e, nodes.get(e.from)!, nodes.get(e.to)!);
   useEffect(() => { if (inspectRequest) panel.current?.focus(); }, [inspectRequest]);
   function target(n: GraphNode) {
     const kind = nodeIdentityDetails(n).methodKind;
-    return <button type="button" onClick={() => onNavigate(n.id)}>
-      {navigationLabel(n, visibleIds, viewMode)}: {n.name}{kind ? ` (${kind})` : ''} [{n.kind}]
-      <small>{n.id}</small>
-    </button>;
+    return <><button type="button" onClick={() => onNavigate(n.id)}>
+      {navigationLabel(n, visibleIds, viewMode)}: {n.kind === 'endpoint' ? flowNodeName(n, index) : n.name}{kind ? ` (${kind})` : ''} [{n.kind}]
+      <small>{sourcePosition(n)}</small>
+    </button><details><summary>Node ID</summary><code>{n.id}</code></details></>;
   }
   function targets(nodes: GraphNode[]) {
     return nodes.length ? <ul>{nodes.map(n => <li key={n.id}>{target(n)}</li>)}</ul> : <p>Not recorded in this snapshot.</p>;
@@ -58,7 +61,7 @@ export function NodeDetails({ details: d, graph, visibleIds, onNavigate, onSelec
       <EvidenceList items={edge.evidence} label={`Relation evidence · ${description(edge)}`} open />
       <p>Requested tokens and static binding/call facts do not establish runtime implementations or execution.</p>
       {[...new Set([edge.from, edge.to])].map(id => {
-        const diagnostics = graph.diagnostics.filter(diagnostic => diagnostic.relatedNodeId === id);
+        const diagnostics = index.diagnostics.get(id) ?? [];
         return <details key={id}><summary>Endpoint diagnostics · {nodes.get(id)!.qualifiedName ?? nodes.get(id)!.name} ({diagnostics.length} diagnostics)</summary>
           <Diagnostics items={diagnostics} /><p>Zero recorded diagnostics does not imply completeness. Display omissions are separate.</p>
         </details>;
@@ -72,6 +75,15 @@ export function NodeDetails({ details: d, graph, visibleIds, onNavigate, onSelec
       <h2>{d.node.name}</h2><p>Kind: {d.node.kind}{d.methodKind && ` (${d.methodKind})`}</p>
       {d.node.qualifiedName && <p>{d.node.qualifiedName}</p>}
       <p>{sourcePosition(d.node)}</p><SourceLocation value={d.node} label={`Declaration: ${d.node.name}`} /><details><summary>Canonical node ID</summary><code>{d.node.id}</code></details>
+      {!!d.sites.length && <section className="observations"><h3>Check next · source observations</h3>
+        <p>Recorded syntax only. A request does not establish the runtime target.</p>
+        <ul>{d.sites.map((site, i) => {
+          const owner = nodes.get(site.nodeId)!;
+          const position = { file: owner.file, line: site.line };
+          return <li key={i}><strong>{owner.name}</strong> · {observationLabel(site)}
+            <small>{sourcePosition(position)}</small><SourceLocation value={position} label={`${owner.name} · line ${site.line}`} />
+          </li>;
+        })}</ul></section>}
       <p>Analyzed at (UTC): <time dateTime={graph.metadata.analyzedAt}>{graph.metadata.analyzedAt}</time></p>
       <p>Analyzer: {graph.metadata.analyzerVersion}</p>
       <p>This is a snapshot. After source changes, re-run analysis and choose the graph file again.</p>

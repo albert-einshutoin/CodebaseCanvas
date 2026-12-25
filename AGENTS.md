@@ -9,7 +9,7 @@
 - `apps/web`: React / TypeScript / Vite。pnpm workspace package は `@codebasecanvas/web`。
 - Analyzer と Web の境界は `docs/DATA_MODEL.md` の正規 JSON。ソースコードや AST を共有しない。
 - `examples/nestjs-sample` は #4、graph 契約は #3、CLI は #5、file import は #19、Canvas は #20、CI は #31。
-- 現在は本番 CLI が既存 v0.1 recognizer を接続し、検証済み `graph.json` を保存する。未実装の解析・test を成功する stub にしない。
+- 現在は本番 CLI が既存 v0.1 recognizer にファイル指紋と構文の観測を加え、検証済みの 0.1.1 `graph.json` を保存する。Web は 0.1 も読み込む。未実装の解析・test を成功する stub にしない。
 
 ## 実コマンド（ルートから実行）
 

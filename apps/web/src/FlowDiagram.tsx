@@ -61,12 +61,14 @@ export function FlowView({ index, view, state, selectedId, selectedEdgeId, onSel
     strong.add(selectedId);
     for (const e of view.edges) if (e.from === selectedId || e.to === selectedId) { strong.add(e.from); strong.add(e.to); }
   }
-  useEffect(() => { if (!relation) root.current?.scrollIntoView({ block: 'start' }); }, []);
+  useEffect(() => {
+    if (!relation && !index.errorCount && root.current && root.current.getBoundingClientRect().top > innerHeight / 2) root.current?.scrollIntoView({ block: 'start' });
+  }, []);
   useEffect(() => {
     if (!cameraKey) return;
     previousSelected.current = selectedId;
     setCamera(cameras.current.get(cameraKey) ?? fitFlow(layout.bounds, size.current.width / size.current.height));
-    root.current?.querySelector('h2')?.focus();
+    root.current?.querySelector('h2')?.focus({ preventScroll: true });
     return () => { cameras.current.set(cameraKey, cameraRef.current); };
   }, [cameraKey]);
   useEffect(() => {
@@ -77,6 +79,7 @@ export function FlowView({ index, view, state, selectedId, selectedEdgeId, onSel
       restoringFocus.current = !!navigation?.focusRequest?.restoreViewport;
       document.getElementById(`module-node-${id}`)?.focus({ preventScroll: true });
       restoringFocus.current = false;
+      if (!navigation?.focusRequest?.restoreViewport) viewport.current?.scrollIntoView({ block: 'nearest' });
     }
   }, [navigation?.focusRequest]);
   const initialFit = useRef<Camera | null>(null);
@@ -95,11 +98,11 @@ export function FlowView({ index, view, state, selectedId, selectedEdgeId, onSel
     const observer = new ResizeObserver(() => {
       const bounds = svg.getBoundingClientRect();
       if (!bounds.width || !bounds.height) return;
+      const widthChanged = Math.abs(size.current.width - bounds.width) > 1;
       size.current = bounds;
-      // Only the temporary relation view refits on resize; exploration keeps its camera.
-      if (first || relationMode) {
+      if (first || relationMode || widthChanged) {
         const fitted = fitFlow(latestLayout.current.bounds, bounds.width / bounds.height);
-        if (measureScope) initialFit.current = fitted;
+        if (first && measureScope) initialFit.current = fitted;
         setCamera(fitted);
         first = false;
       } else setCamera(c => ({ ...c, height: c.width * bounds.height / bounds.width }));
@@ -124,10 +127,8 @@ export function FlowView({ index, view, state, selectedId, selectedEdgeId, onSel
       if (!target) return;
       completedReturn.current = sequence;
       target.focus({ preventScroll: true });
-      const controls = document.querySelector('.neighborhood-controls');
-      const top = controls && getComputedStyle(controls).position === 'sticky' ? Math.max(0, controls.getBoundingClientRect().bottom) : 0;
       const box = target.getBoundingClientRect();
-      if (box.top < top + 8 || box.bottom > innerHeight - 8) window.scrollBy({ top: box.top - top - 8 });
+      if (box.top < 8 || box.bottom > innerHeight - 8) window.scrollBy({ top: box.top - 8 });
       return;
     }
     const position = layout.nodes.find(n => n.node.id === id);
@@ -144,10 +145,8 @@ export function FlowView({ index, view, state, selectedId, selectedEdgeId, onSel
     completedReturn.current = sequence;
     pendingReturn.current = null;
     if (document.activeElement !== target) return;
-    const controls = document.querySelector('.neighborhood-controls');
-    const top = controls && getComputedStyle(controls).position === 'sticky' ? Math.max(0, controls.getBoundingClientRect().bottom) : 0;
     const box = (target.querySelector('.flow-edge-label') ?? target).getBoundingClientRect();
-    if (box.top < top + 8 || box.bottom > innerHeight - 8) window.scrollBy({ top: box.top - (top + (innerHeight - top - box.height) / 2) });
+    if (box.top < 8 || box.bottom > innerHeight - 8) window.scrollBy({ top: box.top - (innerHeight - box.height) / 2 });
   }, [returnRequest, camera, layout, prefix]);
   useEffect(() => {
     if (previousSelected.current === selectedId) return;
@@ -176,7 +175,7 @@ export function FlowView({ index, view, state, selectedId, selectedEdgeId, onSel
       }}><option value="" disabled>Choose a declared route</option>{index.entries.map(n => <option key={n.id} value={n.id}>{n.name} · {index.nodes.get(n.parentId ?? '')?.name} · {n.file}:{n.line}</option>)}</select></label>
       {!index.entries.length && <p>No HTTP route declarations recorded in this snapshot.</p>}</>}
       <p role="status">Showing {view.nodes.length}/{index.graph.nodes.length} nodes · {view.edges.length}/{index.graph.edges.length} relations. <strong>Omitted from this view: {view.omittedNodes} nodes, {view.omittedEdges} relations.</strong>{view.capped && ' Display limit reached.'}</p>
-      <p className="flow-gap"><strong>Unknown continuation</strong>: {view.diagnostics.length} diagnostics directly attached to displayed nodes. Omitted counts are recorded relations outside this view. Injected-receiver calls / request→DB are not established. No edge does not prove absence.</p>
+      <p className="flow-gap"><strong>Unknown continuation</strong>: {view.diagnostics.length} direct diagnostics on displayed nodes. Missing edges do not rule out calls.</p>
     </header>
     <div className="flow-toolbar" aria-label="Flow diagram controls">
       <button type="button" aria-label={navigation ? 'Zoom in scope' : 'Zoom in Flow'} onClick={() => zoom(.8)}>＋</button><button type="button" aria-label={navigation ? 'Zoom out scope' : 'Zoom out Flow'} onClick={() => zoom(1.25)}>－</button><button type="button" onClick={fit}>{navigation ? 'Fit scope' : 'Fit Flow'}</button>
@@ -190,7 +189,6 @@ export function FlowView({ index, view, state, selectedId, selectedEdgeId, onSel
       <button type="button" onClick={onInspectRelation}>Inspect selected relation evidence</button>
       <button type="button" onClick={() => { viewport.current?.focus({ preventScroll: true }); onSelectEdge(null); }}>Clear relation selection</button>
     </section>}
-    <p className="relation-caption-notice">Read one relation at a time: select a line or use the directed text alternative below. Captions appear for the selected or keyboard-focused relation.</p>
     <svg ref={viewport} className="flow-viewport" role="group" aria-label={relation ? 'Connected static relation graph' : navigation ? 'Connected static scope graph' : 'Connected static Flow graph'} tabIndex={0} viewBox={`${camera.x} ${camera.y} ${camera.width} ${camera.height}`}
       onKeyDown={e => { if (e.target !== e.currentTarget) return; const delta = camera.width / 8; if (e.key.startsWith('Arrow')) { e.preventDefault(); setCamera(c => ({ ...c, x: c.x + (e.key === 'ArrowLeft' ? -delta : e.key === 'ArrowRight' ? delta : 0), y: c.y + (e.key === 'ArrowUp' ? -delta : e.key === 'ArrowDown' ? delta : 0) })); } }}
       onPointerDown={e => { if ((e.target as Element).closest('button,[role="button"]')) return; drag.current = { x: e.clientX, y: e.clientY, camera }; e.currentTarget.setPointerCapture(e.pointerId); }}
@@ -219,8 +217,9 @@ export function FlowView({ index, view, state, selectedId, selectedEdgeId, onSel
         </foreignObject>;
       })}
     </svg>
+    <p className="relation-caption-notice">Read one relation at a time: select a line or use the directed text alternative below. Captions appear for the selected or keyboard-focused relation.</p>
     <details className="flow-explanation"><summary>Legend / analysis scope</summary>
-      <p>Static declarations, not a request trace. Placement has no execution order. {relation ? 'Selected endpoints are a presentation group, not a Module. Recorded memberships and lexical owners are in the text alternative.' : 'Lanes follow declared Module registrations; endpoint/method lanes inherit lexical ownership. Shared nodes occur once. Search may select a separate node without proving reachability.'}</p>
+      <p>Static declarations, not a request trace. Omitted items are outside this view. Receiver calls and request-to-database execution are not resolved. Placement has no execution order. {relation ? 'Selected endpoints are a presentation group, not a Module. Recorded memberships and lexical owners are in the text alternative.' : 'Lanes follow declared Module registrations; endpoint/method lanes inherit lexical ownership. Shared nodes occur once. Search may select a separate node without proving reachability.'}</p>
       <p>exposes = route declaration · Declared handler = endpoint depends_on · Requests token = injects, not implementation or call · calls = supported same-class target · contains = registration / lexical ownership · imports = binding use.</p>
       <p>Scope: {index.graph.metadata.callAnalysis.scope} / {index.graph.metadata.callAnalysis.mode}. Direct diagnostics count rows on the node itself. Skipped calls count recorded call sites in the method, owned methods or declared handler, including hidden methods. Counts overlap across cards. {navigation ? 'Open changes the explicit scope; selection never reveals siblings or methods.' : 'Expand adds one-hop incoming/outgoing relations only;'} limits 24 nodes / 48 edges. Zero diagnostics does not imply completeness. Drag background or focus the diagram and use arrow keys to pan; zoom and Fit controls change only coordinates.</p>
     </details>

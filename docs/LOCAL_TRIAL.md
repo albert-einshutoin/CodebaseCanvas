@@ -1,6 +1,6 @@
 # ローカル試用の入口
 
-このcheckoutのCLI、Module / I/O Flow、根拠source、ノード・関係Contextを一通り使う手順です。Goal v6は作業名であり、製品v0.6や正式PoC完成を意味しません。未コミット成果を含むため、手元の試用checkoutで実行してください。
+このcheckoutのCLI、Module / I/O Flow、根拠source、ノード・関係Contextを一通り使う手順です。Goal v6は作業名であり、製品v0.6や正式PoC完成を意味しません。CLIとWebは同じcommitで準備してください。新CLIは `0.1.1` を出力します。従来の `0.1` 専用Webでは開けません。この版のWebは両方を受け付けます。
 
 ## 1. 初回準備
 
@@ -16,6 +16,8 @@ Rustは`rust-toolchain.toml`で固定しています。生成物は`target/`と`
 Web自体を変更してbuildし直す場合は、配信中のpreview/helperを先に停止し、build後に起動し直します。対象sourceの再解析だけならWebの再buildは不要です。
 
 ## 2. 対象を明示して解析
+
+先に対象側で `.codebasecanvas/` をGitから除外してください。CLIは対象の除外設定を変更しません。生成先と除外の状態は `git -C "$TRIAL_REPO" status --short --ignored -- .codebasecanvas/` で確認できます。
 
 対象rootの絶対パスを自分で指定します。空白があるパスも常に引用します。初めて試す場合は使い捨てcopyを使えます。
 
@@ -49,6 +51,8 @@ cargo run --locked -p codebasecanvas-analyzer --bin local-source -- \
 
 ## 4. graphを選び、探索する
 
+初回は **Try the NestJS sample** で手定義データを試せます。サンプルにはsource許可がありません。実データに切り替える場合は **Open / replace local graph** を開いてください。
+
 1. **Choose graph.json**で手順2のファイルを選びます。隠しdirectoryが見えないmacOSの選択画面では⌘⇧Gでファイルの絶対パスを指定できます。ファイルがなければCLI解析を確認します。名前・時刻だけで新しい解析結果との一致を断定しません。
    **Partial analysis** はファイル形式を検証できた一方で、解析にエラーが残ったことを示します。**Snapshot analysis** → **Show diagnostics** でエラーを確認します。エラーが0件でも全依存を解決できた保証はありません。
 2. helper利用時は**Local source / Cursor**を開き、選択rootを確認して**Allow selected local repository**を押します。許可前はsourceを読みません。graphとrootの内容一致を自動検証する機能はありません。
@@ -58,7 +62,7 @@ cargo run --locked -p codebasecanvas-analyzer --bin local-source -- \
 6. **direct diagnostics** はノード自体の診断行数、**skipped call(s)** はそのメソッド・直下のメソッド・宣言されたhandlerで未解析の呼び出し箇所数です。同じ箇所が複数カードに現れるため合算しません。**omitted** は記録済みでも図にない関係です。**Focus neighbors** で全体・このページの両端間・実際の描画の3件数を比べられます。通常図は最大24nodes / 48relations、Flowもboundedです。表示されない関係はDetailsに残ります。診断のsourceを次に読み、関係がないことを依存がない証明にしません。
 7. **Copy Context**は選択node、**Copy relation context**は選択relationをコピーします。成功表示の対象名を確認してローカルeditorへ貼り付けます。source本文・helper token・absolute rootは含めません。コピー拒否時は表示されるMarkdownを手動選択できます。Contextの上限と省略理由も出力に含まれます。
 
-source previewは現在のfileを最大1 MiB、表示は最大120行 / 64 KiBで読みます。graphは過去snapshotです。source hashを持たないため一致は**unverified**であり、時刻から一致を断定しません。
+source previewは現在のfileを最大1 MiB、表示は最大120行 / 64 KiBで読みます。graphは過去snapshotです。新しいCLIが指紋を記録したTS/TSXは、読み込んだファイル単位でSHA-256を比較します。不一致時は行番号に注意し、再解析するまでそのプレビューのCursor起動を無効にします。旧graphやPrismaなど指紋がない場合は **unverified** と表示します。ファイルの一致はリポジトリ全体の同一性やgraphの真正性を保証しません。
 
 ## 5. 許可取消・終了・再開
 

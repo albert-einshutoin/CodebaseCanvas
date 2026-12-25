@@ -1,4 +1,5 @@
 import { nodeIdentityDetails, type Diagnostic, type Evidence, type GraphEdge, type GraphNode, type SystemGraph } from './graph';
+import { flowIndex } from './flowView';
 import { directMethods } from './canvasState';
 
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
@@ -31,13 +32,14 @@ export function relationDescription(edge: GraphEdge, from: GraphNode, to: GraphN
 
 /** Bounded, one-hop details of a validated snapshot, independent of Canvas projection. */
 export function nodeDetails(graph: SystemGraph, id: string | null) {
-  const nodes = new Map(graph.nodes.map(n => [n.id, n]));
+  const { nodes, adjacent, diagnostics: byNodeId, fileNotices, skippedCalls, observations } = flowIndex(graph);
   const selected = id === null ? undefined : nodes.get(id);
   if (!selected) return;
   const node = detailNode(selected);
   const methods = directMethods(graph, id).sort(byNode).map(detailNode);
-  const incomingEdges = graph.edges.filter(e => e.to === id);
-  const outgoingEdges = graph.edges.filter(e => e.from === id);
+  const incident = adjacent.get(node.id) ?? [];
+  const incomingEdges = incident.filter(e => e.to === id);
+  const outgoingEdges = incident.filter(e => e.from === id);
   const relationships = (edges: GraphEdge[], incoming: boolean) => edges.map(edge => ({
     edge: { ...edge, evidence: sortedEvidence(edge.evidence) },
     other: detailNode(nodes.get(incoming ? edge.from : edge.to)!),
@@ -50,12 +52,12 @@ export function nodeDetails(graph: SystemGraph, id: string | null) {
   const handler = node.kind === 'endpoint' ? nodes.get(outgoingEdges.find(e => e.kind === 'depends_on')?.to ?? '') : undefined;
   const controller = node.kind === 'endpoint' ? nodes.get(incomingEdges.find(e => e.kind === 'exposes')?.from ?? '') : undefined;
   const related = [...methods, ...(handler ? [handler] : [])].sort(byNode);
-  const diagnostics = sortedDiagnostics(graph.diagnostics.filter(d => d.relatedNodeId === id));
-  const relatedDiagnostics = related.map(n => ({ node: detailNode(n), diagnostics: sortedDiagnostics(graph.diagnostics.filter(d => d.relatedNodeId === n.id)) }));
-  const methodIds = new Set(node.kind === 'method' ? [node.id] : related.map(n => n.id));
-  const skipped = graph.diagnostics.filter(d => d.relatedNodeId && methodIds.has(d.relatedNodeId)).reduce((sum, d) => sum + (d.skippedCount ?? 0), 0);
+  const diagnostics = sortedDiagnostics(byNodeId.get(node.id) ?? []);
+  const relatedDiagnostics = related.map(n => ({ node: detailNode(n), diagnostics: sortedDiagnostics(byNodeId.get(n.id) ?? []) }));
+  const sites = [node, ...related].flatMap(n => observations.get(n.id) ?? []);
+  const skipped = skippedCalls.get(node.id) ?? 0;
   // File notices have no node attribution and never contribute to selected-method counts.
-  const fileDiagnostics = sortedDiagnostics(graph.diagnostics.filter(d => d.relatedNodeId === undefined && node.file !== undefined && d.file === node.file));
+  const fileDiagnostics = sortedDiagnostics(fileNotices.get(node.file ?? '') ?? []);
   const rawFields = node.kind === 'database_model' ? node.metadata?.fields : undefined;
   const fields = Array.isArray(rawFields) ? rawFields.flatMap(value => {
     if (typeof value === 'string') return [{ name: value, type: undefined }];
@@ -64,7 +66,7 @@ export function nodeDetails(graph: SystemGraph, id: string | null) {
     }
     return [];
   }).sort((a, b) => compare(a.name, b.name) || compare(a.type ?? '', b.type ?? '')) : [];
-  return { node, methods, memberships, owner: owner && detailNode(owner), handler: handler && detailNode(handler), controller: controller && detailNode(controller),
+  return { node, sites, methods, memberships, owner: owner && detailNode(owner), handler: handler && detailNode(handler), controller: controller && detailNode(controller),
     incoming: relationships(incomingEdges, true), outgoing: relationships(outgoingEdges, false), diagnostics, relatedDiagnostics, fileDiagnostics, skipped, fields,
     ...nodeIdentityDetails(node) };
 }

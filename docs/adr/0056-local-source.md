@@ -8,7 +8,7 @@
 | 個別file選択 | upload不要、root権限不要 | graph相対pathとのidentity証明とCursor位置移動ができない |
 | 限定loopback helper | rootをCLIで明示指定、dirfd/no-follow、Host/Origin/secretの三重境界、memoryのみ | Unixのみ。macOS固定Cursor起動経路を引数配列で起動できる |
 
-限定helperを採用する。クラウドbackend、汎用API、任意command/URI設定は追加しない。AGENTSのbackend禁止に対し、今回ユーザーが許可したsource/IDE専用のローカル読取機構として限定する。Analyzer/schemaは変更しない。
+限定helperを採用する。クラウドbackend、汎用API、任意command/URI設定は追加しない。AGENTSのbackend禁止に対し、今回ユーザーが許可したsource/IDE専用のローカル読取機構として限定する。初期実装ではAnalyzer/schemaは変更しなかった。
 
 ## 契約と失敗条件（実装前）
 
@@ -17,7 +17,7 @@
 - graph pathを不信入力として検査。絶対path、空/.. /dot/hidden component、backslash、colon、control、非source拡張子、生成/依存directoryを拒否。全repo走査なし。
 - rootと各directoryをdirfd + O_NOFOLLOWで辿り、通常fileのみ1MiB以内、UTF-8/NULなし。読取後にroot/path identityを再検証。symlinkはroot内向きも拒否。
 - 応答は最大120行/64KiB。line不在はpreview不能と明示しfile-only Cursorを許す。endLine不在は対象開始行+前後contextと表示。範囲不在はエラー、別file/行へfallbackしない。
-- graphにsource hashがないためsnapshotとの一致は常に未検証。mtimeから一致を断定しない。再読時のbyte変更、preview後の変更を検出し、変更時はIDE起動拒否・再読を要求。
+- 旧0.1はsource hashがないためsnapshotとの一致は未検証。mtimeから一致を断定しない。再読時のbyte変更、preview後の変更を検出し、変更時はIDE起動拒否・再読を要求。
 - Cursorは固定native executable + app内cli.jsの単一経路。shellなし、--goto引数配列。子の終了statusと固定app processを確認し、タイムアウトはError。IDE不存在でもpreview利用可能。
 - source panelはselection/view/scope世代に束縛し、変更・close・reimportでunmount/abort。非同期の古い応答は捨てる。Canvasのselection/cameraを変更しない。
 - revoke/pagehideで権限破棄。helper停止で全権限を破棄。tab crash等では短いleaseの失効で破棄する。並行requestは順次処理。
@@ -36,3 +36,7 @@
 固定executableと固定cli.jsに引数配列で渡す。remote CLIへ誘導する環境変数、Node optionを除去しsystem PATHに限定する。default/isolatedでcore起動経路を併存させない。APIが返すのはprofile種別のみでabsolute pathは返さない。実GUIのfile/lineを親が確認するまでは、子の終了0やprocess存在を位置移動成功の証拠にしない。
 
 macOS実機では長いprofile pathに作るUnix IPC socketがEINVALで失敗した。canonical profile pathは80 bytes以内へ制限し、評価時は短い専用一時directoryを明示指定する。長すぎる入力を別profileへ置き換えない。
+
+## #56 レビュー後の追記
+
+CLIの出力を0.1.1とし、正規契約に `metadata.sourceIndex` を追加した。新しいWebは0.1も明示的に読み込む。許可したプレビューで既に読み取ったバイト列をSHA-256で照合する。照合範囲はそのファイルだけで、不一致なら記録行のずれを警告しCursor起動を止める。指紋がなければ未照合と明示する。graphが権限を付与することはなく、起動前の再読・同一性検査も引き続き行う。リポジトリ全体の同一性や信頼性を判定する仕組みではない。

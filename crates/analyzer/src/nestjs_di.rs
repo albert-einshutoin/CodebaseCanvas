@@ -24,6 +24,7 @@ pub struct DiFinding {
 }
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DiFindings {
+    pub(crate) sites: Vec<crate::source_index::Observation>,
     pub parameters: Vec<DiFinding>,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -336,6 +337,29 @@ impl<'a> Visit<'a> for Collector<'_> {
                 self.diagnostic(&id, class.span, code);
             } else if let Some(constructor) = constructors.first() {
                 for (index, p) in constructor.value.params.items.iter().enumerate() {
+                    // Keep the unsupported token diagnostic: a decorator is not a resolved provider.
+                    if let [d] = p.decorators.as_slice()
+                        && let Expression::CallExpression(call) = &d.expression
+                        && !call.optional
+                        && crate::source_index::typeorm_origin(
+                            self.resolver,
+                            self.file,
+                            &call.callee,
+                            "InjectRepository",
+                        )
+                        && let [arg] = call.arguments.as_slice()
+                        && let Some(Expression::Identifier(entity)) = arg.as_expression()
+                        && let BindingPattern::BindingIdentifier(param) = &p.pattern
+                    {
+                        self.result.sites.push(crate::source_index::Observation {
+                            node_id: id.clone(),
+                            line: line_at(self.source, d.span.start),
+                            detail: crate::source_index::Detail::RepositoryRequest {
+                                parameter: param.name.to_string(),
+                                entity: entity.name.to_string(),
+                            },
+                        });
+                    }
                     self.parameter(&id, index, p.span, self.token(p));
                 }
                 if let Some(rest) = &constructor.value.params.rest {

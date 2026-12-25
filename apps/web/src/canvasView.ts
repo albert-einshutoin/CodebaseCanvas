@@ -1,4 +1,4 @@
-import type { FlowIndex, FlowProjection } from './flowView';
+import { flowIndex, type FlowIndex, type FlowProjection } from './flowView';
 import { nodeIdentityDetails, type GraphNode, type SystemGraph } from './graph';
 
 export const kindOptions = [
@@ -12,10 +12,13 @@ const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const ownerKinds = new Set(['module', 'controller', 'service', 'repository', 'class']);
 
 export function directMethods(graph: SystemGraph, ownerId: string | null) {
-  const owner = graph.nodes.find(node => node.id === ownerId);
+  if (!ownerId) return [];
+  const { nodes, adjacent, nodeOrder } = flowIndex(graph);
+  const owner = nodes.get(ownerId);
   if (!owner || !ownerKinds.has(owner.kind)) return [];
-  const owned = new Set(graph.edges.filter(edge => edge.kind === 'contains' && edge.from === ownerId).map(edge => edge.to));
-  return graph.nodes.filter(node => node.kind === 'method' && node.parentId === ownerId && owned.has(node.id));
+  return (adjacent.get(ownerId) ?? []).filter(e => e.kind === 'contains' && e.from === ownerId)
+    .map(e => nodes.get(e.to)!).filter(n => n.kind === 'method' && n.parentId === ownerId)
+    .sort((a, b) => nodeOrder.get(a.id)! - nodeOrder.get(b.id)!);
 }
 
 export function searchIndex(graph: SystemGraph) {
@@ -66,6 +69,6 @@ export function candidateDescription(node: GraphNode, nodes: ReadonlyMap<string,
   const owner = node.parentId ? nodes.get(node.parentId) : undefined;
   const handlerId = node.metadata?.controllerMethodId;
   const handler = typeof handlerId === 'string' ? nodes.get(handlerId) : undefined;
-  return [node.file, owner && `owner: ${owner.name}`, identity.methodKind, identity.specifier,
+  return [node.file && (node.line ? `${node.file}:${node.line}` : node.file), owner && `owner: ${owner.name}`, identity.methodKind, identity.specifier,
     handler && `handler: ${handler.qualifiedName ?? handler.name}`, node.qualifiedName].filter(Boolean).join(' · ');
 }

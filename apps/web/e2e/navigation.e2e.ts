@@ -47,7 +47,7 @@ test('overview → Module → Component → route evidence → handler → back;
   const camera = await canvas.getAttribute('viewBox');
   await page.getByRole('button', { name: 'I/O Flow View', exact: true }).click();
   await page.getByRole('searchbox', { name: 'Search symbols' }).fill('UsersService');
-  await page.getByRole('list', { name: 'Search results' }).getByRole('button').filter({ hasText: node('UsersService').id }).click();
+  await page.getByRole('list', { name: 'Search results' }).locator(`button[data-result-id="${node('UsersService').id}"]`).click();
   await page.getByRole('button', { name: 'Module Canvas', exact: true }).click();
   await expect(route).toHaveAttribute('aria-pressed', 'true');
   await expect(canvas).toHaveAttribute('viewBox', camera!);
@@ -147,7 +147,7 @@ test('cross-Module navigation labels visited scopes separately from actual membe
   await page.goto('/'); await page.locator('#graph-file').setInputFiles(graphPath!);
   await open(page, 'AuthModule', 'module');
   await page.getByRole('searchbox', { name: 'Search symbols' }).fill('UsersController');
-  await page.getByRole('list', { name: 'Search results' }).getByRole('button').filter({ hasText: node('UsersController').id }).click();
+  await page.getByRole('list', { name: 'Search results' }).locator(`button[data-result-id="${node('UsersController').id}"]`).click();
   const breadcrumb = page.getByRole('navigation', { name: 'Scope breadcrumb' });
   await expect(breadcrumb.getByText('Return to visited scopes', { exact: true })).toBeVisible();
   await expect(breadcrumb.locator('[aria-current="page"]')).toHaveText('Component: UsersController');
@@ -190,7 +190,7 @@ test('explicit endpoint selection and Details Return stay readable in a dense co
   expect(await diagram(page).locator('.flow-node').count()).toBeLessThanOrEqual(24);
 });
 
-test('390px Details Return keeps the static method name below sticky controls', async ({ page }) => {
+test('390px Details Return keeps the static method name clear of navigation controls', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/'); await page.locator('#graph-file').setInputFiles(graphPath!);
   await page.getByRole('button', { name: /^Shared \/ multiple memberships/ }).click();
@@ -205,4 +205,33 @@ test('390px Details Return keeps the static method name below sticky controls', 
     const box = (await method.boundingBox())!;
     return box.y >= Math.max(0, controls!.y + controls!.height) + 4 && box.y + box.height <= 844;
   }).toBe(true);
+});
+
+test('embedded sample opens offline, distinguishes duplicate routes and preserves a direct-impact return', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto('/');
+  const requests: string[] = [];
+  page.on('request', request => requests.push(request.url()));
+  await page.getByRole('button', { name: 'Try the NestJS sample' }).click();
+  await expect(page.getByText('Demo · NestJS sample')).toBeVisible();
+  await expect(page.locator('.source-access')).toHaveCount(0);
+  await expect(diagram(page)).toBeInViewport({ ratio: .9 });
+  await page.locator('#symbol-search').fill('GET /users');
+  const results = page.locator('button[data-result-id]');
+  await expect(results).toHaveCount(2);
+  await expect(page.locator('.search-results code').first()).toBeHidden();
+  await results.filter({ hasText: 'handler: alias' }).click();
+  await expect(diagram(page).getByRole('button', { name: 'GET /users · alias · L10 [endpoint]', exact: true })).toBeInViewport();
+  await expect(diagram(page).getByRole('button', { name: 'GET /users · list · L7 [endpoint]', exact: true })).toHaveCount(1);
+  await page.getByText('Preview Markdown', { exact: true }).click();
+  await expect(page.getByLabel('Context preview')).toHaveValue(/## Edge relationship evidence/);
+  await page.getByRole('button', { name: 'Direct impact', exact: true }).click();
+  await expect(page.locator('.scope-breadcrumb [aria-current]')).toHaveText('Direct impact: GET /users');
+  await expect(diagram(page).locator('[data-edge-id]')).toHaveCount(2);
+  await page.getByRole('button', { name: 'Component: UsersController', exact: true }).click();
+  await expect(page.locator('.scope-breadcrumb [aria-current]')).toHaveText('Component: UsersController');
+  await page.locator('#graph-file').setInputFiles({ name: 'broken.json', mimeType: 'application/json', buffer: Buffer.from('{') });
+  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(diagram(page)).toHaveCount(0);
+  expect(requests).toEqual([]);
 });

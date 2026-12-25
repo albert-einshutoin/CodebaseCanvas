@@ -79,7 +79,7 @@ describe('local graph import', () => {
     future.schemaVersion = '0.2';
     expect(parseGraphText(JSON.stringify(future))).toMatchObject({
       ok: false,
-      details: ['Unsupported schema version (expected 0.1).'],
+      details: ['Unsupported schema version (expected 0.1 or 0.1.1).'],
     });
 
     const dangling = structuredClone(cases.graph);

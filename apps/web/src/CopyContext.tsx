@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { flowIndex } from './flowView';
 import type { SystemGraph } from './graph';
 import { generateContextMarkdown, generateRelationContextMarkdown } from './contextMarkdown';
 import { createCopyController, type CopyState } from './contextClipboard';
@@ -10,14 +11,16 @@ type ContextTarget = { kind: 'node'; id: string } | { kind: 'edge'; id: string }
 export function CopyContext({ graph, target }: { graph: SystemGraph; target: ContextTarget }) {
   const [state, setState] = useState<CopyState>({ kind: 'idle' });
   const controller = useRef<ReturnType<typeof createCopyController> | null>(null);
-  const nodes = new Map(graph.nodes.map(n => [n.id, n]));
-  const edge = target.kind === 'edge' ? graph.edges.find(e => e.id === target.id) : undefined;
+  const [preview, setPreview] = useState<string>();
+  const { nodes, edges } = flowIndex(graph);
+  const edge = target.kind === 'edge' ? edges.get(target.id) : undefined;
   const relation = target.kind === 'edge';
   const name = relation ? (edge ? relationDescription(edge, nodes.get(edge.from)!, nodes.get(edge.to)!) : 'unavailable relation') : nodes.get(target.id)?.name ?? 'component';
   useEffect(() => () => { controller.current?.dispose(); }, []);
+  const generate = () => (relation ? generateRelationContextMarkdown(graph, target.id) : generateContextMarkdown(graph, target.id)).markdown;
   function copy() {
     if (!controller.current) controller.current = createCopyController(
-      () => (relation ? generateRelationContextMarkdown(graph, target.id) : generateContextMarkdown(graph, target.id)).markdown,
+      generate,
       typeof navigator !== 'undefined' && navigator.clipboard?.writeText
         ? text => navigator.clipboard.writeText(text) : undefined,
       setState,
@@ -26,6 +29,14 @@ export function CopyContext({ graph, target }: { graph: SystemGraph; target: Con
   }
   return <section className="copy-context" aria-label={relation ? 'Copy selected relation context' : 'Copy component context'}>
     <button type="button" onClick={copy} disabled={state.kind === 'pending'} aria-label={relation ? `Copy relation context: ${name}` : `Copy Context for ${name}`}>{relation ? 'Copy relation context' : 'Copy Context'}</button>
+    <details onToggle={event => {
+      if (!event.currentTarget.open) return;
+      try { setPreview(generate()); }
+      catch { setPreview('Context generation failed.'); }
+    }}>
+      <summary>Preview Markdown</summary>
+      <textarea readOnly aria-label="Context preview" rows={12} value={preview ?? ''} />
+    </details>
     <p role="status" aria-live="polite">
       {state.kind === 'pending' && (relation ? `Copying relation context: ${name}…` : `Copying Context for ${name}…`)}
       {state.kind === 'copied' && (relation ? `Copied relation context: ${name}.` : `Copied Context for ${name}.`)}

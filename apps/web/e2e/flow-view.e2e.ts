@@ -89,7 +89,7 @@ test('shared identity, static branch and 390px keyboard Details/Return stay reac
   await page.locator('#graph-file').setInputFiles(graphPath!);
   await page.getByRole('button', { name: 'I/O Flow View', exact: true }).click();
   await page.getByRole('searchbox', { name: 'Search symbols' }).fill('UsersService');
-  await page.getByRole('list', { name: 'Search results' }).getByRole('button').filter({ hasText: id('UsersService') }).click();
+  await page.getByRole('list', { name: 'Search results' }).locator(`button[data-result-id="${id('UsersService')}"]`).click();
   const flow = page.getByRole('region', { name: 'I/O Flow diagram' });
   const diagram = flow.getByRole('group', { name: 'Connected static Flow graph', exact: true });
   const details = page.getByRole('complementary', { name: 'Node details' });

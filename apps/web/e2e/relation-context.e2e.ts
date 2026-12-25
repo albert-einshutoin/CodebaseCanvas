@@ -14,7 +14,7 @@ const copy = (page: Page) => panel(page).getByRole('button', { name: /^Copy rela
 async function load(page: Page) { await page.goto('/'); await page.locator('#graph-file').setInputFiles(graphPath!); }
 async function select(page: Page) {
   await page.getByRole('searchbox', { name: 'Search symbols' }).fill('AuthService');
-  await page.getByRole('list', { name: 'Search results' }).getByRole('button').filter({ hasText: auth.id }).click();
+  await page.getByRole('list', { name: 'Search results' }).locator(`button[data-result-id="${auth.id}"]`).click();
 }
 async function relation(page: Page, kind: 'injects' | 'imports' = 'injects') {
   await panel(page).getByRole('button', { name: `Select relation: AuthService → ${kind === 'injects' ? 'Requests token' : 'Import binding use'} [${kind}] → TokenRepository`, exact: true }).click();

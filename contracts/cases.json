@@ -1,7 +1,8 @@
 {
   "graph": {
-    "schemaVersion": "0.1",
+    "schemaVersion": "0.1.1",
     "metadata": {
+      "sourceIndex": { "files": [], "sites": [] },
       "analyzerVersion": "0.1.0",
       "analyzedAt": "2026-09-05T00:00:00Z",
       "callAnalysis": {
@@ -382,6 +383,138 @@
     ]
   },
   "invalid": [
+    { "name": "old schema excludes source index", "path": ["schemaVersion"], "value": "0.1" },
+    { "name": "indexed schema requires source index", "path": ["metadata"], "value": {"analyzerVersion": "0.1.0", "analyzedAt": "2026-09-05T00:00:00Z", "callAnalysis": {"scope": "parsed_named_class_methods", "mode": "same_class_only", "examinedCalls": 3, "emittedCalls": 2, "skippedCalls": 1}} },
+    {
+      "name": "duplicate fingerprint",
+      "path": [
+        "metadata",
+        "sourceIndex"
+      ],
+      "value": {
+        "files": [
+          {
+            "file": "src/app.ts",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          {
+            "file": "src/app.ts",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "sites": []
+      }
+    },
+    {
+      "name": "malformed fingerprint",
+      "path": [
+        "metadata",
+        "sourceIndex"
+      ],
+      "value": {
+        "files": [
+          {
+            "file": "src/app.ts",
+            "sha256": "xyz"
+          }
+        ],
+        "sites": []
+      }
+    },
+    {
+      "name": "unindexed observation file",
+      "path": [
+        "metadata",
+        "sourceIndex"
+      ],
+      "value": {
+        "files": [],
+        "sites": [
+          {
+            "nodeId": "class:7372632f6170702e7473:41",
+            "line": 1,
+            "detail": {
+              "kind": "typeorm_root"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "missing observation owner",
+      "path": [
+        "metadata",
+        "sourceIndex"
+      ],
+      "value": {
+        "files": [
+          {
+            "file": "src/app.ts",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "sites": [
+          {
+            "nodeId": "unknown",
+            "line": 1,
+            "detail": {
+              "kind": "typeorm_root"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "method call cannot be owned by a module",
+      "path": [
+        "metadata",
+        "sourceIndex"
+      ],
+      "value": {
+        "files": [
+          {
+            "file": "src/app.ts",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "sites": [
+          {
+            "nodeId": "class:7372632f6170702e7473:41",
+            "line": 1,
+            "detail": {
+              "kind": "receiver_call",
+              "receiver": "db",
+              "method": "find"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "root config cannot be embedded",
+      "path": [
+        "metadata",
+        "sourceIndex"
+      ],
+      "value": {
+        "files": [
+          {
+            "file": "src/app.ts",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "sites": [
+          {
+            "nodeId": "class:7372632f6170702e7473:41",
+            "line": 1,
+            "detail": {
+              "kind": "typeorm_root",
+              "config": {}
+            }
+          }
+        ]
+      }
+    },
     {
       "name": "version",
       "path": [
@@ -3112,6 +3245,58 @@
     }
   ],
   "valid": [
+    {
+      "name": "explicit module observation with a file fingerprint",
+      "graph": {
+        "schemaVersion": "0.1.1",
+        "metadata": {
+          "analyzerVersion": "0.1.0",
+          "analyzedAt": "2026-09-05T00:00:00Z",
+          "callAnalysis": {
+            "scope": "parsed_named_class_methods",
+            "mode": "same_class_only",
+            "examinedCalls": 0,
+            "emittedCalls": 0,
+            "skippedCalls": 0
+          },
+          "sourceIndex": {
+            "files": [
+              {
+                "file": "src/app.ts",
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            ],
+            "sites": [
+              {
+                "nodeId": "class:7372632f6170702e7473:41",
+                "line": 1,
+                "detail": {
+                  "kind": "typeorm_root"
+                }
+              }
+            ]
+          }
+        },
+        "nodes": [
+          {
+            "id": "class:7372632f6170702e7473:41",
+            "kind": "module",
+            "name": "A",
+            "evidence": [
+              {
+                "source": "ast",
+                "file": "src/app.ts",
+                "line": 1,
+                "confidence": "confirmed"
+              }
+            ],
+            "file": "src/app.ts"
+          }
+        ],
+        "edges": [],
+        "diagnostics": []
+      }
+    },
     {
       "name": "empty snapshot",
       "graph": {

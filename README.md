@@ -6,9 +6,17 @@ AI が生成・変更するコードを、人間が理解できる構造の地�
 ## 現在の状態
 
 CLI解析とgraph生成、Module / I/O Flowの段階的探索、関係の両端表示、根拠確認、ノード・関係Contextコピーをローカル試用できます。任意のloopback helperを起動し、UIで明示許可すると現在sourceのbounded previewと対応するCursor起動を使えます。
-このcheckoutは未コミットの試用成果を含み、公開版への統合・正式PoC完成を意味しません。内蔵LLM、クラウドbackend、認証、データベースはありません。
+この版はローカル試用向けです。初見ユーザーによる時間短縮の評価は未実施です。内蔵LLM、クラウドbackend、認証、データベースはありません。
 
 **使い始める手順は[ローカル試用の入口](docs/LOCAL_TRIAL.md)にまとめています。** 初回準備、対象root指定、graph選択、source許可、終了・再開・再解析まで辿れます。
+
+ブラウザで **Try the NestJS sample** を押すと、CLIやローカルファイルの許可なしで手定義のサンプルを試せます。検索欄で `GET /users` を開くと、同じルートの2つのハンドラを行番号で区別できます。**Direct impact** で直接の依存を確認し、**Preview Markdown** でコピー内容を確認できます。
+
+新CLIの出力形式は `0.1.1` です。旧Webは新しい形式を読み込めません。CLIとWebをこの版に揃えてください。既存の `0.1` ファイルは引き続き開けます。
+
+自分のプロジェクトを解析する前に、対象リポジトリで `.codebasecanvas/` をGit管理から除外してください。CLIは対象の `.gitignore` を変更しません。生成物には構造・識別子・ファイルのSHA-256が含まれます。
+
+[今回の変更と初見評価の手順](docs/validation/ISSUE_56_REVIEW.md) に対応範囲と制約をまとめています。
 
 ローカル試用の流れを示します。
 
@@ -26,7 +34,7 @@ Cloudflare Workers Static Assets 用の静的 build・local preview・deploy dry
 ## セットアップ
 
 必要環境: Node.js 24.2.0 以上の 24.x、pnpm 11.8.0、rustup、Git。
-ローカル試用版では、この作業ツリーのルートから以下を実行します。通常のcloneには未コミットの変更は含まれません。Rust は `rust-toolchain.toml` の 1.96.0 を使用します。
+ローカル試用版では、この作業ツリーのルートから以下を実行します。Rust は `rust-toolchain.toml` の 1.96.0 を使用します。
 
 ```sh
 npm install --global pnpm@11.8.0

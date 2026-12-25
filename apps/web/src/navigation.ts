@@ -1,16 +1,16 @@
 import type { CanvasState } from './canvasState';
-import { directMethods } from './canvasView';
+import { directMethods, type FilterKind } from './canvasView';
 import type { FlowIndex } from './flowView';
 import { flowLimits } from './flowView';
 import type { GraphNode } from './graph';
 
 export type NavigationScope = { kind: 'overview' | 'shared' | 'unassigned' }
-  | { kind: 'module' | 'component'; id: string };
+  | { kind: 'module' | 'component' | 'impact'; id: string };
 export const componentKinds = new Set(['controller', 'service', 'repository', 'class', 'interface', 'database_model', 'external_dependency']);
 const order = (a: GraphNode, b: GraphNode) => a.name < b.name ? -1 : a.name > b.name ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 export const scopeKey = (scope: NavigationScope) => JSON.stringify(scope);
 export function scopeLabel(index: FlowIndex, scope: NavigationScope) {
-  return 'id' in scope ? `${scope.kind === 'module' ? 'Module' : 'Component'}: ${index.nodes.get(scope.id)?.name ?? 'missing'}`
+  return 'id' in scope ? `${scope.kind === 'module' ? 'Module' : scope.kind === 'impact' ? 'Direct impact' : 'Component'}: ${index.nodes.get(scope.id)?.name ?? 'missing'}`
     : scope.kind === 'overview' ? 'System overview' : scope.kind === 'shared' ? 'Shared / multiple memberships' : 'Membership not recorded';
 }
 export function scopeForNode(index: FlowIndex, id: string): NavigationScope {
@@ -35,29 +35,37 @@ export function scopeCandidates(index: FlowIndex, scope: NavigationScope) {
   if (!anchor) return [];
   if (scope.kind === 'module') {
     const members = new Set((index.adjacent.get(anchor.id) ?? []).filter(e => e.from === anchor.id && e.kind === 'contains').map(e => e.to));
-    return graph.nodes.filter(n => componentKinds.has(n.kind) && members.has(n.id)).sort(order);
+    return [...members].map(id => nodes.get(id)!).filter(n => componentKinds.has(n.kind)).sort(order);
   }
+  const related = new Set((index.adjacent.get(anchor.id) ?? []).flatMap(e => [e.from, e.to]));
+  related.delete(anchor.id);
+  const neighbors = [...related].map(id => nodes.get(id)!);
+  if (scope.kind === 'impact') return neighbors.sort(order);
   const ownedMethods = new Set(directMethods(graph, anchor.id).map(n => n.id));
   const endpoints = new Set((index.adjacent.get(anchor.id) ?? []).filter(e => e.kind === 'exposes' && e.from === anchor.id).map(e => e.to));
-  const related = new Set((index.adjacent.get(anchor.id) ?? []).flatMap(e => [e.from, e.to]));
-  return graph.nodes.filter(n => n.id !== anchor.id && (ownedMethods.has(n.id)
+  return neighbors.filter(n => ownedMethods.has(n.id)
     || (n.kind === 'endpoint' && n.parentId === anchor.id && endpoints.has(n.id))
-    || (n.kind !== 'method' && n.kind !== 'endpoint' && related.has(n.id))))
+    || (n.kind !== 'method' && n.kind !== 'endpoint'))
     .sort((a, b) => Number(b.kind === 'endpoint' || b.kind === 'method') - Number(a.kind === 'endpoint' || a.kind === 'method') || order(a, b));
 }
 
 /** A bounded view of canonical facts. Buckets never become nodes or synthetic edges. */
-export function projectNavigation(index: FlowIndex, state: Pick<CanvasState, 'scope' | 'scopePage' | 'enabledKinds'>) {
+export function projectNavigation(index: FlowIndex, state: Pick<CanvasState, 'scope' | 'scopePage' | 'enabledKinds'>, locateId?: string) {
   const { graph, nodes, memberships } = index;
   const anchor = 'id' in state.scope ? nodes.get(state.scope.id) : undefined;
-  const candidates = scopeCandidates(index, state.scope).filter(n => n.kind === 'method'
-    ? !!anchor && anchor.kind !== 'method' && state.enabledKinds.has(anchor.kind) : state.enabledKinds.has(n.kind));
+  const all = scopeCandidates(index, state.scope);
+  const candidates = all.filter(n => n.kind === 'method'
+    ? !!n.parentId && state.enabledKinds.has(nodes.get(n.parentId)!.kind as FilterKind) : state.enabledKinds.has(n.kind));
   const pageSize = flowLimits.nodes - (anchor ? 1 : 0);
   const pages = Math.max(1, Math.ceil(candidates.length / pageSize));
-  const page = Math.min(Math.max(0, state.scopePage), pages - 1);
+  const position = locateId ? candidates.findIndex(n => n.id === locateId) : -1;
+  const page = position >= 0 ? Math.floor(position / pageSize) : Math.min(Math.max(0, state.scopePage), pages - 1);
   const visibleNodes = [...(anchor ? [anchor] : []), ...candidates.slice(page * pageSize, (page + 1) * pageSize)];
   const visibleIds = new Set(visibleNodes.map(n => n.id));
-  const candidatesEdges = graph.edges.filter(e => visibleIds.has(e.from) && visibleIds.has(e.to));
+  const origins = state.scope.kind === 'impact' && anchor ? [anchor.id] : visibleIds;
+  const candidatesEdges = [...origins].flatMap(id => (index.adjacent.get(id) ?? []).filter(e =>
+    (state.scope.kind === 'impact' || e.from === id) && visibleIds.has(e.from) && visibleIds.has(e.to)))
+    .sort((a, b) => index.edgeOrder.get(a.id)! - index.edgeOrder.get(b.id)!);
   const edges = candidatesEdges.slice(0, flowLimits.edges);
   const edgeIds = new Set(edges.map(e => e.id));
   const lanes = new Map<string, { key: string; label: string; nodes: GraphNode[] }>();
@@ -74,5 +82,5 @@ export function projectNavigation(index: FlowIndex, state: Pick<CanvasState, 'sc
     diagnostics: visibleNodes.flatMap(n => index.diagnostics.get(n.id) ?? []),
     omittedNodes: graph.nodes.length - visibleIds.size, omittedEdges: graph.edges.length - edges.length,
     lanes: [...lanes.values()], capped: candidatesEdges.length > flowLimits.edges || candidates.length > pageSize,
-    page, pages, scopeTotal: scopeCandidates(index, state.scope).length, matchingTotal: candidates.length };
+    page, pages, scopeTotal: all.length, matchingTotal: candidates.length };
 }

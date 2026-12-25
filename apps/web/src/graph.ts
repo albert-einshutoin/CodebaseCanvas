@@ -58,9 +58,32 @@ export const DiagnosticSchema = z.strictObject({
   code: text, severity: z.enum(['info', 'warning', 'error']), message: text,
   file: file.optional(), line: integer.min(1).optional(), relatedNodeId: text.optional(), skippedCount: integer.min(1).optional(),
 }).refine(validPosition, 'Invalid diagnostic location');
+const observation = z.strictObject({
+  nodeId: text, line: integer.min(1),
+  detail: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('receiver_call'), receiver: text, method: text }),
+    z.strictObject({ kind: z.literal('repository_request'), parameter: text, entity: text }),
+    z.strictObject({ kind: z.literal('typeorm_feature'), entities: z.array(text) }),
+    z.strictObject({ kind: z.literal('typeorm_root') }),
+  ]),
+});
+export type Observation = z.infer<typeof observation>;
+export function observationLabel({ detail }: Observation) {
+  switch (detail.kind) {
+    case 'receiver_call': return `this.${detail.receiver}.${detail.method}(…) · implementation unresolved`;
+    case 'repository_request': return `@InjectRepository(${detail.entity}) · parameter ${detail.parameter} · token unresolved`;
+    case 'typeorm_feature': return `TypeOrmModule.forFeature([${detail.entities.join(', ')}]) · registration unresolved`;
+    case 'typeorm_root': return 'TypeOrmModule.forRoot(…) · runtime configuration unresolved';
+  }
+}
+
 export const GraphCoreFields = {
   metadata: z.strictObject({
     analyzerVersion: text, analyzedAt: text.refine(timestamp, 'Expected a UTC second-resolution timestamp'), rootName: text.optional(),
+    sourceIndex: z.strictObject({
+      files: z.array(z.strictObject({ file, sha256: z.string().regex(/^[0-9a-f]{64}$/) })),
+      sites: z.array(observation),
+    }).optional(),
     callAnalysis: z.strictObject({
       scope: z.literal('parsed_named_class_methods'), mode: z.literal('same_class_only'),
       examinedCalls: integer, emittedCalls: integer, skippedCalls: integer,
@@ -68,7 +91,7 @@ export const GraphCoreFields = {
   }),
   nodes: z.array(GraphNodeSchema), edges: z.array(GraphEdgeSchema), diagnostics: z.array(DiagnosticSchema),
 };
-const WireGraphSchema = z.strictObject({ schemaVersion: z.literal('0.1'), ...GraphCoreFields });
+const WireGraphSchema = z.strictObject({ schemaVersion: z.enum(['0.1', '0.1.1']), ...GraphCoreFields });
 export type GraphNode = z.infer<typeof GraphNodeSchema>;
 export type GraphEdge = z.infer<typeof GraphEdgeSchema>;
 export type Evidence = z.infer<typeof EvidenceSchema>;
@@ -102,6 +125,18 @@ const route = (path: string) => path.startsWith('/') && (path === '/' || (!path.
 export function graphSemanticError(g: Pick<SystemGraph, 'metadata' | 'nodes' | 'edges' | 'diagnostics'>): string | undefined {
   const nodes = new Map(g.nodes.map(n => [n.id, n]));
   if (nodes.size !== g.nodes.length) return 'Duplicate node ID';
+  const source = g.metadata.sourceIndex;
+  if (source) {
+    const files = new Set(source.files.map(f => f.file));
+    if (files.size !== source.files.length) return 'Duplicate source fingerprint';
+    for (const site of source.sites) {
+      const n = nodes.get(site.nodeId);
+      if (!n?.file || !files.has(n.file)) return 'Missing observation owner or file';
+      if (site.detail.kind === 'receiver_call' ? n.kind !== 'method'
+        : site.detail.kind === 'repository_request' ? !['module', 'service', 'controller', 'repository'].includes(n.kind)
+        : n.kind !== 'module') return 'Invalid observation owner';
+    }
+  }
   const edgeIds = new Set<string>();
   const owners = new Map<string, string[]>(), members = new Map<string, string[]>(), exposing = new Map<string, string[]>(), handlers = new Map<string, string[]>();
   const add = (map: Map<string, string[]>, key: string, value: string) => {
@@ -174,6 +209,10 @@ export function graphSemanticError(g: Pick<SystemGraph, 'metadata' | 'nodes' | '
     || c.emittedCalls < g.edges.filter(e => e.kind === 'calls').length || (c.emittedCalls > 0 && !g.edges.some(e => e.kind === 'calls'))) return 'Call coverage mismatch';
 }
 export const SystemGraphSchema = WireGraphSchema.superRefine((graph, ctx) => {
+  if ((graph.metadata.sourceIndex !== undefined) !== (graph.schemaVersion === '0.1.1')) {
+    ctx.addIssue({ code: 'custom', message: 'sourceIndex is required exclusively in schema 0.1.1' });
+    return;
+  }
   const error = graphSemanticError(graph);
   if (error) ctx.addIssue({ code: 'custom', message: error });
 });
@@ -185,7 +224,7 @@ export type GraphImportResult =
 function validationDetails(issues: readonly { path: PropertyKey[]; message: string }[]): string[] {
   const details = issues.slice(0, 5).map(issue => {
     const path = issue.path.map(part => String(part)).join('.');
-    if (path === 'schemaVersion') return 'Unsupported schema version (expected 0.1).';
+    if (path === 'schemaVersion') return 'Unsupported schema version (expected 0.1 or 0.1.1).';
     return path ? `${path}: ${issue.message}` : issue.message;
   });
   if (issues.length > details.length) details.push(`Additional validation errors: ${issues.length - details.length}.`);

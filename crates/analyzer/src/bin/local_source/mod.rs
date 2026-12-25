@@ -257,7 +257,7 @@ impl Session {
                 return Err("preview_oversize");
             }
             self.next_id += 1;
-            let result = json!({"status":if target.line.is_some(){"ready"}else{"line_missing"}, "id":self.next_id, "file":target.file,"line":target.line,"endLine":target.end_line,"startLine":start+1,"lines":selected,"truncated":target.end_line.is_some_and(|n| n > end),"changed":changed,"snapshotMatch":"unverified"});
+            let result = json!({"status":if target.line.is_some(){"ready"}else{"line_missing"}, "id":self.next_id, "file":target.file,"line":target.line,"endLine":target.end_line,"startLine":start+1,"lines":selected,"truncated":target.end_line.is_some_and(|n| n > end),"changed":changed,"sha256":codebasecanvas_analyzer::source_index::digest(&bytes)});
             if serde_json::to_vec(&result)
                 .map_err(|_| "encode_failed")?
                 .len()
@@ -637,7 +637,7 @@ mod tests {
         s.api("allow", &json!({})).unwrap();
         let p = s.api("read", &json!({"file":"a.ts","line":2})).unwrap();
         assert_eq!(p["lines"], json!(["one", "two", "three"]));
-        assert_eq!(p["snapshotMatch"], "unverified");
+        assert_eq!(p["sha256"].as_str().unwrap().len(), 64);
         fs::write(tmp.0.join("a.ts"), "changed\ntwo\nthree\n").unwrap();
         assert_eq!(
             s.api("open", &json!({"id":p["id"]})).unwrap_err(),

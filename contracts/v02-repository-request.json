@@ -1952,6 +1952,19 @@
   ],
   "invalid": [
     {
+      "name": "indexed source metadata is exclusive to 0.1.1",
+      "graph": {
+        "schemaVersion": "0.2",
+        "metadata": {
+          "analyzerVersion": "contract-fixture",
+          "analyzedAt": "2026-09-05T00:00:00Z",
+          "callAnalysis": { "scope": "parsed_named_class_methods", "mode": "same_class_only", "examinedCalls": 0, "emittedCalls": 0, "skippedCalls": 0 },
+          "sourceIndex": { "files": [], "sites": [] }
+        },
+        "nodes": [], "edges": [], "diagnostics": [], "frameworkDeclarations": []
+      }
+    },
+    {
       "name": "version 0.1 rejected by experimental reader",
       "graph": {
         "schemaVersion": "0.1",

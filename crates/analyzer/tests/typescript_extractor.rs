@@ -22,6 +22,7 @@ fn metadata() -> GraphMetadata {
         analyzer_version: "typescript-extractor-test".to_owned(),
         analyzed_at: "2026-09-05T00:00:00Z".to_owned(),
         root_name: Some("nestjs-sample".to_owned()),
+        source_index: None,
         call_analysis: CallAnalysis {
             scope: CallScope::ParsedNamedClassMethods,
             mode: CallMode::SameClassOnly,

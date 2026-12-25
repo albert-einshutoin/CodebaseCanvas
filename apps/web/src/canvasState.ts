@@ -69,22 +69,17 @@ export function transitionCanvasState(graph: SystemGraph, state: CanvasState, ac
   if (action.type === 'select') return reconcileView(graph, { ...state, selectedNodeId: action.id, focusRequest: null });
   if (action.type === 'navigate') {
     if (action.generation !== state.generation) return state;
-    const node = graph.nodes.find(n => n.id === action.id);
+    const index = flowIndex(graph);
+    const node = index.nodes.get(action.id);
     if (!node) return state;
     if (node.kind === 'method' && !directMethods(graph, node.parentId ?? null).some(n => n.id === node.id)) return state;
-    const requiredNode = node.kind === 'method' ? graph.nodes.find(n => n.id === node.parentId)! : node;
+    const requiredNode = node.kind === 'method' ? index.nodes.get(node.parentId!)! : node;
     let enabledKinds = state.enabledKinds;
     if (requiredNode.kind !== 'method') enabledKinds = new Set([...state.enabledKinds, requiredNode.kind]);
-    const index = flowIndex(graph);
     let next = { ...state, enabledKinds };
     if (!projectNavigation(index, next).visibleIds.has(node.id)) {
       next = transitionCanvasState(graph, next, { type: 'drill', scope: scopeForNode(index, node.id) });
-      // Locate a target on its bounded page; selection alone never adds nodes.
-      const pages = projectNavigation(index, next).pages;
-      for (let page = 0; page < pages; page++) {
-        next = { ...next, scopePage: page };
-        if (projectNavigation(index, next).visibleIds.has(node.id)) break;
-      }
+      next = { ...next, scopePage: projectNavigation(index, next, node.id).page };
     }
     const sequence = state.focusSequence + 1;
     return { ...next, neighborhoodAnchorId: null, selectedNodeId: node.id,

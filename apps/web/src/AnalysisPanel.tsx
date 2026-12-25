@@ -1,3 +1,4 @@
+import { SourceLocation } from './SourceInspection';
 import { useMemo, useState } from 'react';
 import type { SystemGraph } from './graph';
 import { candidateDescription, navigationLabel } from './canvasView';
@@ -61,12 +62,12 @@ export function AnalysisPanel({ graph, generation, visibleIds, onNavigate }: Pro
       <ul className="diagnostic-rows">{page.rows.map(({ key, diagnostic: d }) => {
         const node = d.relatedNodeId === undefined ? undefined : nodes.get(d.relatedNodeId)!;
         return <li key={key}>
-          <strong>{d.severity} / {d.code}</strong><p>{d.message}</p><p>{sourcePosition(d)}</p>
+          <strong>{d.severity} / {d.code}</strong><p>{d.message}</p><p>{sourcePosition(d)}</p><SourceLocation value={d} label={d.code} />
           {d.skippedCount !== undefined && <p>1 diagnostic · Skipped call sites: {d.skippedCount}</p>}
-          {node ? <button type="button" onClick={() => onNavigate(node.id, generation)}>
+          {node ? <><button type="button" onClick={() => onNavigate(node.id, generation)}>
             {navigationLabel(node, visibleIds)}: [{node.kind}] {node.name}
-            <small>{candidateDescription(node, nodes)}</small><small>{node.id}</small>
-          </button> : <p>{d.file ? 'File notice' : 'Global notice'} — no related node recorded.</p>}
+            <small>{candidateDescription(node, nodes)}</small>
+          </button><details><summary>Node ID</summary><code>{node.id}</code></details></> : <p>{d.file ? 'File notice' : 'Global notice'} — no related node recorded.</p>}
         </li>;
       })}</ul>
       {page.rows.length < page.total && <button type="button" onClick={() => setLimit(current => current + 50)}>Show 50 more diagnostics</button>}

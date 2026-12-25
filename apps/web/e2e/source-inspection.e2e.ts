@@ -72,7 +72,12 @@ for (const width of [1440, 390]) for (const mode of ['Module', 'Flow'] as const)
   const original = page.getByRole('group', { name: mode === 'Module' ? 'Connected static scope graph' : 'Connected static Flow graph', exact: true });
   const oldSVG = await original.elementHandle();
   await original.focus(); await original.press('ArrowRight');
-  if (mode === 'Module') expect((await page.getByRole('region', { name: 'Dependency focus controls' }).boundingBox())!.y).toBeGreaterThanOrEqual(0);
+  if (mode === 'Module') {
+    const controls = page.getByRole('region', { name: 'Dependency focus controls' });
+    await expect(controls).toBeVisible();
+    expect(await controls.evaluate(el => getComputedStyle(el).position)).toBe('static');
+    await expect(original).toBeInViewport();
+  }
   const camera = await original.getAttribute('viewBox');
   const entry = page.getByRole('button', { name: 'View this relation with both endpoints', exact: true });
   await expect(entry).toBeVisible({ timeout: 1500 });
@@ -156,8 +161,12 @@ for (const width of [1440, 390]) test(`${width}px canonical relation selection k
   await preview(page).getByRole('button', { name: 'Return to diagram', exact: true }).click();
   await expect(summary).toBeFocused(); await expect(canvas).toHaveAttribute('viewBox', camera!);
   expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0);
-  const box = (await summary.boundingBox())!, controls = await page.getByRole('region', { name: 'Dependency focus controls' }).boundingBox();
-  expect(box.y).toBeGreaterThanOrEqual(Math.max(0, controls ? controls.y + controls.height : 0));
+  const box = (await summary.boundingBox())!;
+  expect(box.y).toBeGreaterThanOrEqual(0);
+  expect(await summary.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+  })).toBe(true);
   expect(box.y + box.height).toBeLessThanOrEqual(width === 390 ? 844 : 900);
   await select(page, 'POST /auth/login');
   await expect(summary).toHaveCount(0); await expect(preview(page)).not.toBeVisible();
@@ -193,7 +202,7 @@ for (const width of [1280, 390]) test(`${width}px diagram to bounded current sou
   await allow(page);
   const node = graph.nodes.find(n => n.name === 'POST /auth/login')!;
   const canvas = page.getByRole('region', { name: 'Module scope diagram' }).locator('svg'); const camera = await canvas.getAttribute('viewBox');
-  await inspect(page); await expect(preview(page)).toContainText('Showing current lines'); await expect(preview(page)).toContainText('snapshot match is unverified');
+  await inspect(page); await expect(preview(page)).toContainText('Showing current lines'); await expect(preview(page)).toContainText('File matches the snapshot fingerprint');
   const source = readFileSync(join(root, node.file!), 'utf8').split(/\r?\n/);
   const line = preview(page).locator('.source-target-line').first(); await expect(line).toHaveText(source[node.line! - 1]);
   expect(await preview(page).locator('.source-lines li').count()).toBeLessThanOrEqual(120);

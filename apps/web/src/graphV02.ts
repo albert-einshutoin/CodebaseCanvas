@@ -48,6 +48,7 @@ const WireSchema = z.strictObject({
 
 export const SystemGraphV02Schema = WireSchema.superRefine((graph, ctx) => {
   const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
+  if (graph.metadata.sourceIndex !== undefined) { fail('sourceIndex is outside the experimental 0.2 contract'); return; }
   const coreError = graphSemanticError(graph);
   if (coreError) { fail(coreError); return; }
   const nodes = new Map(graph.nodes.map(node => [node.id, node]));

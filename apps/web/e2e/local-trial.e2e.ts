@@ -99,7 +99,8 @@ for (const width of [1440, 390]) test(`${width}px local trial survives revoke, s
     writeFileSync(file, source.replace("@Post('login')", "@Post('trial-login')"));
     await inspect();
     await expect(preview).toContainText("@Post('trial-login')");
-    await expect(preview).toContainText('Current source / snapshot match is unverified');
+    await expect(preview).toContainText('Source differs from the snapshot');
+    await expect(preview.getByRole('button', { name: /^Open in Cursor/ })).toBeDisabled();
     execFileSync(binary, ['analyze', root]);
     const after = JSON.parse(readFileSync(graphPath, 'utf8'));
     expect(after.nodes.some((node: { name: string }) => node.name === 'POST /auth/trial-login')).toBe(true);

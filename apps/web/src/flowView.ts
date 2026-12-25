@@ -1,4 +1,4 @@
-import type { GraphEdge, GraphNode, SystemGraph } from './graph';
+import type { GraphEdge, GraphNode, SystemGraph, Observation } from './graph';
 
 export const flowLimits = { nodes: 24, edges: 48 } as const;
 const byId = <T extends { id: string }>(a: T, b: T) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
@@ -7,29 +7,49 @@ export type FlowAction = { type: 'entry' | 'expand'; id: string; generation: num
 export const initialFlowState = (generation: number): FlowState => ({ generation, entryId: null, expandedIds: new Set() });
 
 /** Index the validated snapshot once. Traversal below uses only explicit local origins. */
+const indexes = new WeakMap<SystemGraph, ReturnType<typeof buildIndex>>();
 export function flowIndex(graph: SystemGraph) {
+  let index = indexes.get(graph);
+  if (!index) { index = buildIndex(graph); indexes.set(graph, index); }
+  return index;
+}
+function append<T>(map: Map<string, T[]>, id: string, value: T) {
+  const rows = map.get(id);
+  if (rows) rows.push(value); else map.set(id, [value]);
+}
+function buildIndex(graph: SystemGraph) {
   const nodes = new Map(graph.nodes.map(n => [n.id, n]));
   const edges = new Map<string, GraphEdge>();
+  const edgeOrder = new Map(graph.edges.map((e, i) => [e.id, i]));
+  const nodeOrder = new Map(graph.nodes.map((n, i) => [n.id, i]));
+  const endpointCounts = new Map<string, number>();
+  const observations = new Map<string, Observation[]>();
+  for (const site of graph.metadata.sourceIndex?.sites ?? []) append(observations, site.nodeId, site);
   const adjacent = new Map<string, GraphEdge[]>();
   const memberships = new Map<string, GraphNode[]>();
   for (const edge of [...graph.edges].sort(byId)) {
     edges.set(edge.id, edge);
-    for (const id of new Set([edge.from, edge.to])) adjacent.set(id, [...(adjacent.get(id) ?? []), edge]);
+    for (const id of new Set([edge.from, edge.to])) append(adjacent, id, edge);
     if (edge.kind === 'contains' && nodes.get(edge.from)?.kind === 'module') {
-      memberships.set(edge.to, [...(memberships.get(edge.to) ?? []), nodes.get(edge.from)!]);
+      append(memberships, edge.to, nodes.get(edge.from)!);
     }
   }
   for (const n of graph.nodes) {
+    if (n.kind === 'endpoint') endpointCounts.set(n.name, (endpointCounts.get(n.name) ?? 0) + 1);
     // Endpoint / method inherit only their validated lexical owner's registrations.
     if ((n.kind === 'endpoint' || n.kind === 'method') && n.parentId) memberships.set(n.id, memberships.get(n.parentId) ?? []);
   }
+  const fileNotices = new Map<string, SystemGraph['diagnostics']>();
   const diagnostics = new Map<string, SystemGraph['diagnostics']>();
   const skippedCalls = new Map<string, number>();
   let errorCount = 0;
   for (const d of graph.diagnostics) {
     if (d.severity === 'error') errorCount++;
-    if (!d.relatedNodeId) continue;
-    diagnostics.set(d.relatedNodeId, [...(diagnostics.get(d.relatedNodeId) ?? []), d]);
+    if (!d.relatedNodeId) {
+      if (d.file) append(fileNotices, d.file, d);
+      continue;
+    }
+    append(diagnostics, d.relatedNodeId, d);
     if (!d.skippedCount) continue;
     // Validation binds each skipped-call row to a method and its lexical owner.
     const method = nodes.get(d.relatedNodeId)!;
@@ -39,7 +59,7 @@ export function flowIndex(graph: SystemGraph) {
     const handler = n.metadata?.controllerMethodId;
     if (n.kind === 'endpoint' && typeof handler === 'string' && skippedCalls.has(handler)) skippedCalls.set(n.id, skippedCalls.get(handler)!);
   }
-  return { graph, nodes, edges, adjacent, memberships, diagnostics, skippedCalls, errorCount, entries: graph.nodes.filter(n => n.kind === 'endpoint').sort((a, b) => a.name.localeCompare(b.name) || byId(a, b)) };
+  return { graph, nodes, edges, adjacent, observations, fileNotices, endpointCounts, edgeOrder, nodeOrder, memberships, diagnostics, skippedCalls, errorCount, entries: graph.nodes.filter(n => n.kind === 'endpoint').sort((a, b) => a.name.localeCompare(b.name) || byId(a, b)) };
 }
 export type FlowIndex = ReturnType<typeof flowIndex>;
 

@@ -361,3 +361,49 @@ fn shared_discovery_diagnostics_are_not_doubled_or_used_to_hide_prisma_findings(
         1
     );
 }
+
+#[test]
+fn indexes_explicit_syntax_without_guessing_targets_or_saving_arguments() {
+    use codebasecanvas_analyzer::source_index::{Detail, digest};
+    let repo = Repo::new();
+    let source = r#"import { Module, Injectable } from '@nestjs/common';
+import { TypeOrmModule as Db, InjectRepository as Store } from '@nestjs/typeorm';
+import { TypeOrmModule as Other, InjectRepository as Unknown } from 'other';
+class Article {}
+@Module({ imports: [Db.forRoot({ password: "not-in-graph" }), Db.forFeature([Article]), Other.forFeature([Article])] })
+class AppModule {}
+@Injectable()
+class ArticleService {
+  constructor(@Store(Article) private repo: Repository<Article>, @Unknown(Article) other: object) {}
+  find() { return this.repo.findOne('also-private'); }
+}
+"#;
+    repo.write("src/a.ts", source);
+    let mut graph = repo.analyze().graph;
+    let json = graph.to_json().unwrap();
+    assert!(!json.contains("not-in-graph") && !json.contains("also-private"));
+    let index = graph.metadata.source_index.as_ref().unwrap();
+    assert_eq!(index.files.len(), 1);
+    assert_eq!(index.files[0].sha256, digest(source.as_bytes()));
+    assert_ne!(index.files[0].sha256, digest(source.trim().as_bytes()));
+    assert_eq!(index.sites.len(), 4, "{:?}", index.sites);
+    assert!(
+        index
+            .sites
+            .iter()
+            .any(|s| s.line == 5 && matches!(s.detail, Detail::TypeormRoot {}))
+    );
+    assert!(index.sites.iter().any(|s| s.line == 5
+        && matches!(&s.detail, Detail::TypeormFeature { entities } if entities == &["Article"])));
+    assert!(index.sites.iter().any(|s| s.line == 9 && matches!(&s.detail, Detail::RepositoryRequest { parameter, entity } if parameter == "repo" && entity == "Article")));
+    assert!(index.sites.iter().any(|s| s.line == 10 && matches!(&s.detail, Detail::ReceiverCall { receiver, method } if receiver == "repo" && method == "findOne")));
+    assert_eq!(graph.metadata.call_analysis.skipped_calls, 1);
+    assert!(!graph.edges.iter().any(|e| e.kind == EdgeKind::Calls));
+    let mut malformed = graph.clone();
+    malformed.metadata.source_index.as_mut().unwrap().files[0]
+        .sha256
+        .push('0');
+    assert!(malformed.validate().is_err());
+    graph.metadata.source_index.as_mut().unwrap().sites[0].node_id = "absent".into();
+    assert!(graph.validate().is_err());
+}

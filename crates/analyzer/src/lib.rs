@@ -14,6 +14,7 @@ pub mod nestjs_routes;
 pub mod pipeline;
 pub mod prisma;
 pub mod resolver;
+pub mod source_index;
 pub mod typescript;
 pub use graph_builder::GraphBuilder;
 
@@ -133,6 +134,8 @@ pub enum Severity {
 pub enum SchemaVersion {
     #[serde(rename = "0.1")]
     V01,
+    #[serde(rename = "0.1.1")]
+    V011,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +171,12 @@ pub struct GraphMetadata {
         deserialize_with = "present"
     )]
     pub root_name: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub source_index: Option<source_index::SourceIndex>,
     pub call_analysis: CallAnalysis,
 }
 
@@ -490,6 +499,9 @@ impl SystemGraph {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.metadata.source_index.is_some() != (self.schema_version == SchemaVersion::V011) {
+            return Err("sourceIndex is required exclusively in schema 0.1.1".into());
+        }
         GraphParts {
             metadata: &self.metadata,
             nodes: &self.nodes,
@@ -544,6 +556,9 @@ impl GraphParts<'_> {
             self.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
         if nodes.len() != self.nodes.len() {
             return fail("Duplicate node ID");
+        }
+        if let Some(index) = &self.metadata.source_index {
+            index.validate(&nodes)?;
         }
         let mut edge_ids = HashSet::new();
         let mut owners: HashMap<&str, Vec<&str>> = HashMap::new();

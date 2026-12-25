@@ -57,6 +57,7 @@ pub struct ModuleEntry {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModuleFinding {
+    pub(crate) sites: Vec<crate::source_index::Observation>,
     pub module_id: String,
     pub site: SourceSite,
     pub entries: Vec<ModuleEntry>,
@@ -257,6 +258,45 @@ impl Collector<'_> {
                     Err("unsupported_module_provider".into())
                 }
                 Some(Expression::CallExpression(call)) => {
+                    if field == ModuleField::Imports
+                        && !call.optional
+                        && let Expression::StaticMemberExpression(member) = &call.callee
+                        && !member.optional
+                        && crate::source_index::typeorm_origin(
+                            self.resolver,
+                            self.file,
+                            &member.object,
+                            "TypeOrmModule",
+                        )
+                    {
+                        use crate::source_index::{Detail, Observation};
+                        let detail =
+                            match (member.property.name.as_str(), call.arguments.as_slice()) {
+                                ("forRoot", _) => Some(Detail::TypeormRoot {}),
+                                ("forFeature", [arg]) => match arg.as_expression() {
+                                    Some(Expression::ArrayExpression(list)) => list
+                                        .elements
+                                        .iter()
+                                        .map(|item| match item {
+                                            ArrayExpressionElement::Identifier(id) => {
+                                                Some(id.name.to_string())
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect::<Option<Vec<_>>>()
+                                        .map(|entities| Detail::TypeormFeature { entities }),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                        if let Some(detail) = detail {
+                            finding.sites.push(Observation {
+                                node_id: finding.module_id.clone(),
+                                line: line_at(self.source, span.start),
+                                detail,
+                            });
+                        }
+                    }
                     Err(if self.origin(&call.callee, "forwardRef") {
                         "unsupported_module_forward_ref"
                     } else {
@@ -297,6 +337,7 @@ impl<'a> Visit<'a> for Collector<'_> {
                 .collect();
             if !calls.is_empty() {
                 let mut finding = ModuleFinding {
+                    sites: vec![],
                     module_id: declaration.id.clone(),
                     site: self.site(calls[0].span),
                     entries: vec![],

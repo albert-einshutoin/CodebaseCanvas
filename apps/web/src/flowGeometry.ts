@@ -5,7 +5,9 @@ import { nodeIdentityDetails } from './graph';
 export const flowNodeSize = { width: 206, height: 88 };
 export type Camera = { x: number; y: number; width: number; height: number };
 export const flowNodeName = (n: GraphNode, index: FlowIndex) => n.kind === 'method'
-  ? `${index.nodes.get(n.parentId!)!.name}.${n.name} (${nodeIdentityDetails(n).methodKind})` : n.name;
+  ? `${index.nodes.get(n.parentId!)!.name}.${n.name} (${nodeIdentityDetails(n).methodKind})`
+  : n.kind === 'endpoint' && (index.endpointCounts.get(n.name) ?? 0) > 1
+    ? `${n.name} · ${index.nodes.get(String(n.metadata!.controllerMethodId))!.name} · L${n.line ?? '?'}` : n.name;
 
 /** Coordinates are presentation only: lane membership and every connector stay canonical. */
 export function flowGeometry(view: FlowProjection, relation = false) {

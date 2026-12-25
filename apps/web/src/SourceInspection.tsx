@@ -1,7 +1,8 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import type { GraphMetadata } from './graph';
+import { createContext, useMemo, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 
 export type SourceTarget = { file: string; line?: number; endLine?: number };
-type Preview = SourceTarget & { id: number; status: 'ready' | 'line_missing'; startLine: number; lines: string[]; truncated: boolean; changed: boolean; snapshotMatch: 'unverified' };
+type Preview = SourceTarget & { id: number; status: 'ready' | 'line_missing'; startLine: number; lines: string[]; truncated: boolean; changed: boolean; sha256: string };
 type Inspection = { target: SourceTarget; label: string; result?: Preview; error?: string; launch?: string };
 const token = (() => {
   const value = typeof location !== 'undefined' && location.hostname === '127.0.0.1' ? /^#local-source=([a-f0-9]{64})$/.exec(location.hash)?.[1] : undefined;
@@ -42,7 +43,7 @@ export function SourceLocation({ value, label }: { value: { file?: string; line?
   return <button type="button" className="source-action" onClick={event => inspect({ file: value.file!, line: value.line, endLine: value.endLine }, label, event.currentTarget)}>Preview source · {label}</button>;
 }
 
-export function SourceAccess({ children, selectionKey, analyzedAt, onReturn }: { children: ReactNode; selectionKey: string; analyzedAt: string; onReturn: () => void }) {
+export function SourceAccess({ children, selectionKey, metadata, demo, onReturn }: { children: ReactNode; selectionKey: string; metadata: GraphMetadata; demo: boolean; onReturn: () => void }) {
   const [permission, setPermission] = useState<{ rootLabel: string; cursorAvailable: boolean; cursorProfile: 'isolated' | 'default' } | null>(null);
   const [accessError, setAccessError] = useState('');
   const [inspection, setInspection] = useState<Inspection | null>(null);
@@ -114,12 +115,18 @@ export function SourceAccess({ children, selectionKey, analyzedAt, onReturn }: {
     try { await api('open', { id: current.result.id }); if (alive.current && sequence === requestId.current) update({ ...current, launch: 'Cursor launch requested at this file and recorded line. Verify the position in Cursor.' }); }
     catch (error) { if (alive.current && sequence === requestId.current) update({ ...current, launch: messages[(error as Error).message] ?? (error as Error).message }); }
   }
+  const hashes = useMemo(() => new Map(metadata.sourceIndex?.files.map(f => [f.file, f.sha256])), [metadata]);
+  const expected = inspection && hashes.get(inspection.target.file);
+  const mismatch = !!expected && !!inspection?.result && expected !== inspection.result.sha256;
+  if (demo) return <>{children}</>;
   return <SourceContext.Provider value={(target, label, sourceTrigger) => { void read(target, label, sourceTrigger); }}>
     <section className="source-access" aria-label="Local source permission">
       <details><summary>Local source / Cursor · {permission ? `Allowed: ${permission.rootLabel}` : 'not authorized'}</summary>
         <p>Only the repository explicitly selected when starting the local helper can be read. Source stays local and permission lasts for this tab session.</p>
         {token ? <button type="button" onClick={() => void allow()}>Allow selected local repository</button> : <p>Local helper is not connected. From the CodebaseCanvas checkout, build with <code>pnpm web:build</code>, then start <code>cargo run --locked -p codebasecanvas-analyzer --bin local-source -- --root "&lt;absolute repository path&gt;" --assets apps/web/dist --port 5204</code> and open its terminal session URL in a new tab. After a page reload, close this tab and reopen that session URL in a new tab. Static Canvas and Context remain available.</p>}
         <p>Check the root printed in that terminal before allowing access. Graph / repository identity is not verified. After restarting the helper, close the old tab, open its new session URL in a new tab and allow again. Keep session URLs out of graphs, Context and shared notes.</p>
+        {permission && metadata.rootName && permission.rootLabel !== metadata.rootName &&
+          <p className="partial">Different root names: snapshot {metadata.rootName}, selected {permission.rootLabel}. Check the project before continuing.</p>}
         {permission && <><button type="button" onClick={() => void revoke()}>Revoke local source access</button><p>Cursor: {permission.cursorAvailable ? 'available' : 'unavailable; preview still works'}</p><p>Cursor profile: {permission.cursorProfile === 'isolated' ? 'explicit isolated evaluation profile; extensions disabled' : 'default profile'}</p></>}
         {accessError && <p role="status">{accessError}</p>}
       </details>
@@ -129,7 +136,10 @@ export function SourceAccess({ children, selectionKey, analyzedAt, onReturn }: {
       {inspection && <>
         <div className="source-preview-actions"><button type="button" autoFocus onClick={() => close()}>Close source preview</button><button type="button" onClick={() => { close(false); onReturn(); }}>Return to diagram</button></div>
         <h2>{inspection.label}</h2><p><code>{inspection.target.file}</code> · Recorded target: {inspection.target.line ?? 'line not recorded'}{inspection.target.endLine !== undefined && `–${inspection.target.endLine}`}</p>
-        <p>Snapshot analyzed at: {analyzedAt}. Current source / snapshot match is unverified: this graph has no source hash. File times do not establish a match.</p>
+        <p>Snapshot analyzed at: {metadata.analyzedAt}. File comparison does not establish repository identity.</p>
+        {inspection.result && (!expected ? <p>Current source / snapshot match is unverified. No fingerprint recorded for this file.</p>
+          : mismatch ? <p className="partial" role="alert">Source differs from the snapshot. Recorded lines may be stale. Check the root and analyze again.</p>
+          : <p>File matches the snapshot fingerprint (SHA-256).</p>)}
         {!inspection.result && !inspection.error && <p role="status">Reading only the selected source file…</p>}
         {inspection.error && <p role="alert">{inspection.error}</p>}
         {inspection.result && <>
@@ -138,7 +148,7 @@ export function SourceAccess({ children, selectionKey, analyzedAt, onReturn }: {
             <p>Showing current lines {inspection.result.startLine}–{inspection.result.startLine + inspection.result.lines.length - 1}. {inspection.target.endLine === undefined ? 'End line not recorded; showing bounded context around the start line.' : 'Recorded range is highlighted.'} {inspection.result.truncated && 'The recorded range is truncated to the preview limit.'}</p>
             <ol className="source-lines" start={inspection.result.startLine}>{inspection.result.lines.map((text, i) => { const line = inspection.result!.startLine + i; return <li key={line} className={line >= inspection.target.line! && line <= (inspection.target.endLine ?? inspection.target.line!) ? 'source-target-line' : undefined}><code>{text || ' '}</code></li>; })}</ol>
           </>}
-          <button type="button" disabled={!permission?.cursorAvailable} onClick={() => void open()}>{inspection.target.line === undefined ? 'Open file in Cursor (no line recorded)' : `Open in Cursor at line ${inspection.target.line}`}</button>
+          <button type="button" disabled={!permission?.cursorAvailable || mismatch} onClick={() => void open()}>{inspection.target.line === undefined ? 'Open file in Cursor (no line recorded)' : `Open in Cursor at line ${inspection.target.line}`}</button>
         </>}
         <button type="button" onClick={() => void read(inspection.target, inspection.label)}>Read current source again</button>
         {inspection.launch && <p role="status">{inspection.launch}</p>}

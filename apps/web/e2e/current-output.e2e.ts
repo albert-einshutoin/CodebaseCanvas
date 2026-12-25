@@ -102,7 +102,7 @@ async function importGraph(page: Page, path = graphPath!) {
 
 async function selectSearchResult(page: Page, query: string, id: string) {
   await page.getByRole('searchbox', { name: 'Search symbols' }).fill(query);
-  await page.getByRole('list', { name: 'Search results' }).getByRole('button').filter({ hasText: id }).click();
+  await page.getByRole('list', { name: 'Search results' }).locator(`button[data-result-id="${id}"]`).click();
   await expect(page.getByRole('group', { name: 'Connected static scope graph', exact: true }).locator('[data-node-id][data-selected="true"]')).toHaveAttribute('data-node-id', id);
   await expect(page.locator('aside[aria-label="Node details"]')).toContainText(id);
 }
@@ -113,7 +113,7 @@ test('current CLI graph loads into bounded navigation and supports search, evide
   await page.goto('/');
   await importGraph(page);
   const graph = generated();
-  expect(graph.schemaVersion).toBe('0.1');
+  expect(graph.schemaVersion).toBe('0.1.1');
   expect(graph.nodes).toHaveLength(57);
   expect(graph.edges).toHaveLength(90);
   expect(graph.diagnostics).toHaveLength(15);
