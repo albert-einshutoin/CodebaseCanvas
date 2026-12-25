@@ -16,12 +16,14 @@ const excluded = new Set(['.git', '.codebasecanvas', 'node_modules', 'dist', 'bu
 const temporary = mkdtempSync(join(tmpdir(), 'cbc-issue27-'));
 const pilot = process.env.CBC_BENCH_PILOT === '1';
 const trials = pilot ? 1 : 6;
-const output = join(checkout, `docs/benchmark/issue27-${pilot ? 'pilot' : 'raw'}.json`);
+const output = join(checkout, `target/benchmark/module-svg-${pilot ? 'pilot' : 'raw'}.json`);
 const sha = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
 const measurementFiles = [
   'package.json', 'apps/web/playwright.benchmark.config.ts',
   'apps/web/e2e/benchmark.run.ts', 'apps/web/e2e/benchmark.metrics.ts', 'apps/web/e2e/performance.bench.ts',
-  'apps/web/src/benchmarkTiming.ts', 'apps/web/src/graph.ts', 'apps/web/src/main.tsx', 'apps/web/src/Canvas.tsx',
+  'apps/web/src/benchmarkTiming.ts', 'apps/web/src/graph.ts', 'apps/web/src/main.tsx', 'apps/web/src/FlowDiagram.tsx',
+  'apps/web/src/flowView.ts', 'apps/web/src/flowGeometry.ts', 'apps/web/src/navigation.ts', 'apps/web/src/style.css',
+  'apps/web/package.json', 'pnpm-lock.yaml',
 ];
 const command = (program: string, args: string[], cwd = checkout, env = process.env) => execFileSync(program, args, { cwd, env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
 
@@ -138,7 +140,8 @@ async function main() {
   if (binary !== join(checkout, 'target/release/codebasecanvas')) throw new Error('Cargo binary must be the current worktree release artifact');
   const binarySha256 = sha(readFileSync(binary));
   const measurementSourceSha256 = sha(measurementFiles.map(path => `${path}\0${sha(readFileSync(join(checkout, path)))}`).join('\n'));
-  const result = { base: '6e5b974dc01bead04f93cff06c8ecab15613d8d1', real: { origin: real.origin, commit: real.commit, clean: real.clean },
+  const result = { base: command('git', ['rev-parse', 'HEAD']).trim(), renderer: 'module-svg',
+    dirty: !!command('git', ['--no-optional-locks', 'status', '--porcelain']).trim(), real: { origin: real.origin, commit: real.commit, clean: real.clean },
     binarySha256, measurementSourceSha256, measurementFiles, startedAtUtc: new Date().toISOString(),
     profiles: [] as { name: string; input: ReturnType<typeof inputManifest>; trials: Awaited<ReturnType<typeof analyze>>[]; consistent: boolean; summary: unknown }[],
     web: {} as Record<string, { status: string; trial: number; graphHash?: string; reason?: string }[]>, status: (pilot ? 'PILOT' : 'OK') as 'PILOT' | 'OK' | 'FAILED', finishedAtUtc: '' };
@@ -190,7 +193,7 @@ async function main() {
     }
   }
   const hashes = Object.fromEntries(webProfiles.map(profile => [profile.name, profile.graphHash]));
-  if (!pilot && !completeRun(result.profiles, result.web, hashes)) result.status = 'FAILED';
+  if (!completeRun(result.profiles, result.web, hashes, trials)) result.status = 'FAILED';
   result.finishedAtUtc = new Date().toISOString();
   mkdirSync(dirname(output), { recursive: true });
   writeFileSync(output, JSON.stringify(result, null, 2));

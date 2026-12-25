@@ -1,3 +1,4 @@
+import type { FlowIndex, FlowProjection } from './flowView';
 import { nodeIdentityDetails, type GraphNode, type SystemGraph } from './graph';
 
 export const kindOptions = [
@@ -30,45 +31,34 @@ export function searchIndex(graph: SystemGraph) {
 }
 export function searchNodes(index: ReturnType<typeof searchIndex>, query: string) {
   const term = query.trim().toLowerCase();
-  const matches = term ? index.filter(row => row.values.some(value => value.includes(term))) : [];
+  // Keep exact declarations reachable when their matching methods exceed the cap.
+  const matches = term ? index.filter(row => row.values.some(value => value.includes(term)))
+    .sort((a, b) => Number(b.values.includes(term)) - Number(a.values.includes(term))) : [];
   return { empty: !term, total: matches.length, nodes: matches.slice(0, 50).map(row => row.node) };
 }
 
-export function projectView(graph: SystemGraph, enabledKinds: ReadonlySet<FilterKind>, expandedOwnerId: string | null) {
-  const matchedIds = new Set(graph.nodes.filter(n => n.kind !== 'method' && enabledKinds.has(n.kind)).map(n => n.id));
-  if (expandedOwnerId && matchedIds.has(expandedOwnerId)) for (const method of directMethods(graph, expandedOwnerId)) matchedIds.add(method.id);
-  const visibleIds = new Set(matchedIds);
-  const nodes = new Map(graph.nodes.map(n => [n.id, n]));
-  // Validated parent chains are acyclic. Added frames never add siblings or methods.
-  for (const id of visibleIds) {
-    const parent = nodes.get(id)?.parentId;
-    if (parent) visibleIds.add(parent);
-  }
-  return { matchedIds, visibleIds, ancestorIds: new Set([...visibleIds].filter(id => !matchedIds.has(id))) };
-}
-export type ViewProjection = ReturnType<typeof projectView>;
+export type ViewProjection = {
+  visibleIds: ReadonlySet<string>;
+  matchedIds: ReadonlySet<string>;
+  ancestorIds: ReadonlySet<string>;
+};
 
-export function directNeighborhood(graph: SystemGraph, visibleIds: ReadonlySet<string>, anchorId: string | null) {
-  if (!anchorId || !visibleIds.has(anchorId)) return null;
-  const nodeIds = new Set([anchorId]);
-  const edgeIds = new Set<string>();
-  for (const edge of graph.edges) {
-    if ((edge.from === anchorId || edge.to === anchorId) && visibleIds.has(edge.from) && visibleIds.has(edge.to)) {
-      nodeIds.add(edge.from); nodeIds.add(edge.to); edgeIds.add(edge.id);
-    }
-  }
-  const nodes = new Map(graph.nodes.map(n => [n.id, n]));
-  const contextIds = new Set<string>();
-  for (const id of nodeIds) {
-    let parent = nodes.get(id)?.parentId;
-    while (parent) { if (!nodeIds.has(parent)) contextIds.add(parent); parent = nodes.get(parent)?.parentId; }
-  }
-  return { nodeIds, edgeIds, contextIds };
+export function directNeighborhood(index: FlowIndex, view: Pick<FlowProjection, 'edges' | 'visibleIds'>, anchorId: string | null) {
+  if (!anchorId || !view.visibleIds.has(anchorId)) return null;
+  const incident = index.adjacent.get(anchorId) ?? [];
+  const onPage = incident.filter(e => view.visibleIds.has(e.from) && view.visibleIds.has(e.to)).length;
+  const drawn = view.edges.filter(e => e.from === anchorId || e.to === anchorId);
+  return {
+    nodeIds: new Set([anchorId, ...drawn.flatMap(e => [e.from, e.to])]),
+    edgeIds: new Set(drawn.map(e => e.id)),
+    onPage, total: incident.length,
+  };
 }
 export type Neighborhood = ReturnType<typeof directNeighborhood>;
 
-export function navigationLabel(node: GraphNode, visibleIds: ReadonlySet<string>) {
-  return visibleIds.has(node.id) ? 'Go to node' : node.kind === 'method' ? 'Reveal & go (show owner kind and expand method)' : 'Reveal & go (show this kind)';
+export function navigationLabel(node: GraphNode, visibleIds: ReadonlySet<string>, view: 'module' | 'flow' = 'module') {
+  if (view === 'flow') return visibleIds.has(node.id) ? 'Go to node' : 'Include in Flow & go (selection only)';
+  return visibleIds.has(node.id) ? 'Go to node' : 'Open target scope & go (breadcrumb keeps return scope)';
 }
 
 export function candidateDescription(node: GraphNode, nodes: ReadonlyMap<string, GraphNode>) {

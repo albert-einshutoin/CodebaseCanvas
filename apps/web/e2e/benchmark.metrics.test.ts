@@ -33,6 +33,7 @@ test('browser marks must all belong to the requested generation and be ordered',
   const marks = steps.map((step, index) => ({ name: `cbc-benchmark:2:${step}`, startTime: index * 2 }));
   expect(browserDurations(marks, 2).import_to_render_ms).toBe(20);
   expect(browserDurations(marks, 2).validation_ms).toBe(2);
+  expect(() => browserDurations([...marks, marks[0]], 2)).toThrow(/Duplicate/);
   expect(() => browserDurations(marks, 1)).toThrow(/Missing/);
   expect(() => browserDurations(marks.filter(mark => !mark.name.endsWith('render_end')), 2)).toThrow(/Missing/);
   expect(() => browserDurations(marks.map(mark => mark.name.endsWith('layout_end') ? { ...mark, startTime: 0 } : mark), 2)).toThrow(/Out-of-order/);

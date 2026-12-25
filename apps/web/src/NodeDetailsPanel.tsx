@@ -1,15 +1,17 @@
-import { nodeIdentityDetails, type Diagnostic, type Evidence, type GraphNode, type SystemGraph } from './graph';
+import { useEffect, useRef } from 'react';
+import { nodeIdentityDetails, type Diagnostic, type Evidence, type GraphEdge, type GraphNode, type SystemGraph } from './graph';
 import { CopyContext } from './CopyContext';
+import { SourceLocation } from './SourceInspection';
 import { navigationLabel } from './canvasView';
-import type { NodeDetailsModel } from './nodeDetails';
+import { relationDescription, type NodeDetailsModel } from './nodeDetails';
 
 export function sourcePosition(value: { file?: string; line?: number; endLine?: number }) {
   if (!value.file) return 'Source location not recorded';
   return `${value.file}${value.line === undefined ? '' : `:${value.line}${value.endLine === undefined ? '' : `–${value.endLine}`}`}`;
 }
-function EvidenceList({ items, label }: { items: Evidence[]; label: string }) {
-  return <details><summary>{label} ({items.length})</summary><ul>{items.map((e, i) => <li key={i}>
-    <strong>{e.confidence}</strong> — {e.source}<br />{sourcePosition(e)}
+export function EvidenceList({ items, label, open }: { items: Evidence[]; label: string; open?: boolean }) {
+  return <details open={open}><summary>{label} ({items.length})</summary><ul>{items.map((e, i) => <li key={i}>
+    <strong>{e.confidence}</strong> — {e.source}<br />{sourcePosition(e)}<SourceLocation value={e} label={`${label} ${i + 1} (${e.source})`} />
   </li>)}</ul></details>;
 }
 function Diagnostics({ items }: { items: Diagnostic[] }) {
@@ -20,12 +22,16 @@ function Diagnostics({ items }: { items: Diagnostic[] }) {
   </li>)}</ul> : <p>No diagnostics recorded in this snapshot for this scope.</p>;
 }
 
-type Props = { details: NodeDetailsModel | undefined; graph: SystemGraph; visibleIds: ReadonlySet<string>; onNavigate: (id: string) => void; onClose: () => void };
-export function NodeDetails({ details: d, graph, visibleIds, onNavigate, onClose }: Props) {
+type Props = { details: NodeDetailsModel | undefined; graph: SystemGraph; visibleIds: ReadonlySet<string>; onNavigate: (id: string) => void; onSelectRelation: (id: string) => void; onClose: () => void; viewMode?: 'module' | 'flow'; inspectRequest?: number; onReturn?: () => void; edge?: GraphEdge; copyKey: string };
+export function NodeDetails({ details: d, graph, visibleIds, onNavigate, onSelectRelation, onClose, viewMode = 'module', inspectRequest = 0, onReturn, edge, copyKey }: Props) {
+  const panel = useRef<HTMLElement>(null);
+  const nodes = new Map(graph.nodes.map(n => [n.id, n]));
+  const description = (e: GraphEdge) => relationDescription(e, nodes.get(e.from)!, nodes.get(e.to)!);
+  useEffect(() => { if (inspectRequest) panel.current?.focus(); }, [inspectRequest]);
   function target(n: GraphNode) {
     const kind = nodeIdentityDetails(n).methodKind;
     return <button type="button" onClick={() => onNavigate(n.id)}>
-      {navigationLabel(n, visibleIds)}: {n.name}{kind ? ` (${kind})` : ''} [{n.kind}]
+      {navigationLabel(n, visibleIds, viewMode)}: {n.name}{kind ? ` (${kind})` : ''} [{n.kind}]
       <small>{n.id}</small>
     </button>;
   }
@@ -36,20 +42,36 @@ export function NodeDetails({ details: d, graph, visibleIds, onNavigate, onClose
     const kinds = [...new Set(rows.map(r => r.edge.kind))];
     return <section><h3>{title}</h3>{!rows.length && <p>Not recorded in this snapshot.</p>}{kinds.map(kind =>
       <details key={kind} open><summary>{kind} ({rows.filter(r => r.edge.kind === kind).length})</summary>
-        <ul>{rows.filter(r => r.edge.kind === kind).map(r => <li key={r.edge.id}>
+        <ul>{rows.filter(r => r.edge.kind === kind).map(r => <li key={r.edge.id} className="relation-row" data-edge-id={r.edge.id}>
+          <button type="button" className="relation-select" aria-pressed={edge?.id === r.edge.id} onClick={() => onSelectRelation(r.edge.id)}>Select relation: {description(r.edge)}</button>
           <strong>{r.label}</strong>{target(r.other)}
           <details><summary>Canonical edge direction / ID</summary><p><code>{r.edge.from}</code> → {r.edge.kind} → <code>{r.edge.to}</code></p><p>{r.edge.id}</p></details>
-          <EvidenceList items={r.edge.evidence} label="Edge evidence" />
+          <EvidenceList items={r.edge.evidence} label={`Edge evidence · ${description(r.edge)}`} />
         </li>)}</ul>
       </details>)}</section>;
   }
-  return <aside className="node-details" aria-label="Node details">
+  return <aside ref={panel} tabIndex={-1} className="node-details" aria-label="Node details">
+    {onReturn && <button type="button" onClick={onReturn}>{viewMode === 'module' ? 'Return to selected scope target' : edge ? 'Return to selected Flow relation' : 'Return to selected Flow node'}</button>}
+    {edge && <section className="selected-relation-details" aria-label={viewMode === 'flow' ? 'Selected Flow relation' : 'Selected scope relation'}><h2>Selected relation</h2>
+      <p className="relation-description">{description(edge)}</p>
+      <CopyContext key={copyKey} graph={graph} target={{ kind: 'edge', id: edge.id }} />
+      <EvidenceList items={edge.evidence} label={`Relation evidence · ${description(edge)}`} open />
+      <p>Requested tokens and static binding/call facts do not establish runtime implementations or execution.</p>
+      {[...new Set([edge.from, edge.to])].map(id => {
+        const diagnostics = graph.diagnostics.filter(diagnostic => diagnostic.relatedNodeId === id);
+        return <details key={id}><summary>Endpoint diagnostics · {nodes.get(id)!.qualifiedName ?? nodes.get(id)!.name} ({diagnostics.length} diagnostics)</summary>
+          <Diagnostics items={diagnostics} /><p>Zero recorded diagnostics does not imply completeness. Display omissions are separate.</p>
+        </details>;
+      })}
+      <details><summary>Navigate to relation endpoints</summary>{target(nodes.get(edge.from)!)}{edge.from !== edge.to && target(nodes.get(edge.to)!)}</details>
+      <details><summary>Canonical relation ID</summary><code>{edge.id}</code></details>
+    </section>}
     {!d ? <p>Select a node to inspect its definition, direct relationships and recorded evidence.</p> : <>
       <button type="button" onClick={onClose}>Close details / clear selection</button>
-      <CopyContext graph={graph} nodeId={d.node.id} />
+      <CopyContext key={copyKey} graph={graph} target={{ kind: 'node', id: d.node.id }} />
       <h2>{d.node.name}</h2><p>Kind: {d.node.kind}{d.methodKind && ` (${d.methodKind})`}</p>
       {d.node.qualifiedName && <p>{d.node.qualifiedName}</p>}
-      <p>{sourcePosition(d.node)}</p><details><summary>Canonical node ID</summary><code>{d.node.id}</code></details>
+      <p>{sourcePosition(d.node)}</p><SourceLocation value={d.node} label={`Declaration: ${d.node.name}`} /><details><summary>Canonical node ID</summary><code>{d.node.id}</code></details>
       <p>Analyzed at (UTC): <time dateTime={graph.metadata.analyzedAt}>{graph.metadata.analyzedAt}</time></p>
       <p>Analyzer: {graph.metadata.analyzerVersion}</p>
       <p>This is a snapshot. After source changes, re-run analysis and choose the graph file again.</p>

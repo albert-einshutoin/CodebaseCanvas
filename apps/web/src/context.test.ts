@@ -40,7 +40,8 @@ import { additionalContextNodes } from './context';
 import { codePoints } from './contextMarkdown';
 import { nodeDetails } from './nodeDetails';
 import { initialCanvasState, transitionCanvasState } from './canvasState';
-import { projectView } from './canvasView';
+import { projectNavigation } from './navigation';
+import { flowIndex } from './flowView';
 const evidence = [{ source: 'ast' as const, confidence: 'confirmed' as const, file: 'a.ts', line: 1 }];
 const declaration = (name: string, kind: GraphNode['kind'] = 'class'): GraphNode => ({
   id: canonicalId('class', 'a.ts', name), kind, name, file: 'a.ts', evidence: structuredClone(evidence),
@@ -209,8 +210,8 @@ it('is invariant to metadata/evidence/diagnostic ordering and all Canvas present
   const before = generateContextMarkdown(graph, users.id).markdown;
   let state = initialCanvasState(3);
   state = transitionCanvasState(graph, state, { type: 'select', id: users.id });
-  state = transitionCanvasState(graph, state, { type: 'show', id: users.id });
-  projectView(graph, new Set(['service']), state.expandedOwnerId);
+  state = transitionCanvasState(graph, state, { type: 'drill', scope: { kind: 'component', id: users.id } });
+  projectNavigation(flowIndex(graph), { ...state, enabledKinds: new Set(['service']) });
   expect(generateContextMarkdown(graph, users.id).markdown).toBe(before);
 });
 it('keeps the existing invalid-path/ref import boundary at export as well', () => {

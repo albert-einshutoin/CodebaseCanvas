@@ -6,7 +6,7 @@
 .wrangler/
 .codebasecanvas/
 node_modules/
-target/
+target
 dist/
 coverage/
 playwright-report/

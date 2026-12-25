@@ -24,6 +24,11 @@ export function relationshipLabel(edge: GraphEdge, from: GraphNode, to: GraphNod
   }
 }
 
+export function relationDescription(edge: GraphEdge, from: GraphNode, to: GraphNode) {
+  const name = (n: GraphNode) => `${n.qualifiedName ?? n.name}${n.kind === 'method' ? ` (${nodeIdentityDetails(n).methodKind})` : ''}`;
+  return `${name(from)} → ${relationshipLabel(edge, from, to, false)} [${edge.kind}] → ${name(to)}`;
+}
+
 /** Bounded, one-hop details of a validated snapshot, independent of Canvas projection. */
 export function nodeDetails(graph: SystemGraph, id: string | null) {
   const nodes = new Map(graph.nodes.map(n => [n.id, n]));

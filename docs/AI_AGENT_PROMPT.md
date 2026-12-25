@@ -56,7 +56,7 @@ Use:
 - Oxc for TypeScript parsing, semantic analysis, and module resolution
 - Serde and `serde_json` for the graph output
 - TypeScript, React, and Vite for the web UI
-- Cytoscape.js for graph rendering
+- Native SVG for bounded graph rendering (see [Canvas](CANVAS.md))
 - Zod for validating imported graph data
 - Vitest for web unit tests and Playwright for the browser test
 - Cloudflare Workers Static Assets, the Cloudflare Vite plugin, and Wrangler for hosting
