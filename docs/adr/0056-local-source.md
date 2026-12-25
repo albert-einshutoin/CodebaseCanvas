@@ -27,7 +27,7 @@
 
 悪性path/外部Origin・Host/未許可/revoke/symlink/oversize/encoding/行不在/変更を使い捨てdirectoryで確認する。UIは既存Playwright方式で図→source→Cursor要求→戻る、390×844/1280×720、古いread応答/再importを確認する。mockのlaunch引数と親の実Cursor証拠を分ける。親受入後に完全ローカル検証とauditを行う。
 
-参照: [rustix openat](https://docs.rs/rustix/1.1.4/rustix/fs/fn.openat.html)、[OWASP CSRF Prevention](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)。同一origin検証とsecretをcustom headerへ束縛し、simple requestとCORSを許可しない。
+参照: [rustix openat](https://docs.rs/rustix/1.1.6/rustix/fs/fn.openat.html)、[OWASP CSRF Prevention](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)。同一origin検証とsecretをcustom headerへ束縛し、simple requestとCORSを許可しない。
 
 ## 実機評価での明示profile判断
 

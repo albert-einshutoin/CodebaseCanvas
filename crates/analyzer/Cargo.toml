@@ -18,8 +18,8 @@ oxc_ast_visit = "=0.148.0"
 oxc_parser = "=0.148.0"
 oxc_span = "=0.148.0"
 oxc_syntax = "=0.148.0"
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 clap = { version = "=4.6.6", default-features = false, features = ["std", "help", "usage", "error-context"] }
 
 oxc_semantic = "=0.148.0"
@@ -27,4 +27,4 @@ oxc_resolver = "=11.24.3"
 json-strip-comments = "=3.1.2"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "=1.1.4", features = ["fs"] }
+rustix = { version = "=1.1.6", features = ["fs"] }
