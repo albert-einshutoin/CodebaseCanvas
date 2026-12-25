@@ -24,8 +24,14 @@ pub fn compare_oracle(
     let mut diffs = Vec::new();
     field(
         &mut diffs,
-        "graph schemaVersion",
+        "hand-authored oracle schemaVersion",
+        &codebasecanvas_analyzer::SchemaVersion::V01,
         &oracle.schema_version,
+    );
+    field(
+        &mut diffs,
+        "CLI graph schemaVersion",
+        &codebasecanvas_analyzer::SchemaVersion::V011,
         &actual.schema_version,
     );
     field(
@@ -82,6 +88,12 @@ pub fn compare_repeated(first: &SystemGraph, second: &SystemGraph) -> Result<(),
         "graph callAnalysis",
         &first.metadata.call_analysis,
         &second.metadata.call_analysis,
+    );
+    field(
+        &mut diffs,
+        "graph sourceIndex",
+        &first.metadata.source_index,
+        &second.metadata.source_index,
     );
     compare_parts(first, second, Mode::Repeated, &mut diffs);
     result(diffs)
@@ -663,6 +675,7 @@ mod tests {
                 analyzer_version: "test".into(),
                 analyzed_at: "2026-09-24T00:00:00Z".into(),
                 root_name: Some("fixture".into()),
+                source_index: None,
                 call_analysis: CallAnalysis {
                     scope: CallScope::ParsedNamedClassMethods,
                     mode: CallMode::SameClassOnly,

@@ -65,10 +65,10 @@ test('static SPA loads at root and a direct deep path, then reloads without reta
   await page.reload();
   await expect(page.locator('#graph-file')).toBeVisible();
   await importGraph(page);
-  await expect(page.locator('.canvas-viewport')).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Connected static scope graph', exact: true })).toBeVisible();
   await page.reload();
   await expect(page.locator('#graph-file')).toBeVisible();
-  await expect(page.locator('.canvas-viewport')).toHaveCount(0);
+  await expect(page.getByRole('group', { name: 'Connected static scope graph', exact: true })).toHaveCount(0);
   for (const asset of builtAssets) {
     expect(assetResponses.some(response => new URL(response.url).pathname === asset
       && response.type.includes(asset.endsWith('.js') ? 'javascript' : 'text/css'))).toBe(true);
@@ -76,25 +76,44 @@ test('static SPA loads at root and a direct deep path, then reloads without reta
   expect(rejected).toEqual([]);
 });
 
+test('file errors remain visible with the snapshot folded and clear on reimport', async ({ page }) => {
+  const rejected = await guardNetwork(page);
+  await page.goto('/');
+  const graph = generated();
+  graph.diagnostics.push({ code: 'TS_PARSE_ERROR', severity: 'error', file: 'broken.ts', message: 'Parse failed' });
+  await page.locator('#graph-file').setInputFiles({ name: 'partial.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(graph)) });
+  await expect(page.getByRole('alert')).toContainText('Partial analysis · 1');
+  await expect(page.locator('.snapshot-disclosure')).toHaveJSProperty('open', false);
+  const warning = page.locator('.flow-header .partial:visible');
+  await expect(warning).toBeInViewport();
+  await page.getByRole('button', { name: 'I/O Flow View', exact: true }).click();
+  await expect(warning).toContainText('1 analyzer error');
+  await page.locator('#graph-file').setInputFiles(graphPath!);
+  await expect(page.getByRole('heading', { name: 'Graph loaded and validated' })).toBeVisible();
+  await expect(page.locator('.partial')).toHaveCount(0);
+  expect(rejected).toEqual([]);
+});
+
 async function importGraph(page: Page, path = graphPath!) {
   await page.locator('#graph-file').setInputFiles(path);
   await expect(page.getByRole('heading', { name: 'Graph loaded and validated' })).toBeVisible();
+  await page.locator('.snapshot-disclosure > summary').click();
 }
 
 async function selectSearchResult(page: Page, query: string, id: string) {
   await page.getByRole('searchbox', { name: 'Search symbols' }).fill(query);
-  await page.getByRole('list', { name: 'Search results' }).getByRole('button').filter({ hasText: id }).click();
-  await expect(page.locator('.canvas-viewport')).toHaveAttribute('data-selected-nodes', id);
+  await page.getByRole('list', { name: 'Search results' }).locator(`button[data-result-id="${id}"]`).click();
+  await expect(page.getByRole('group', { name: 'Connected static scope graph', exact: true }).locator('[data-node-id][data-selected="true"]')).toHaveAttribute('data-node-id', id);
   await expect(page.locator('aside[aria-label="Node details"]')).toContainText(id);
 }
 
-test('current CLI graph loads into Cytoscape and supports search, evidence, focus, and real clipboard', async ({ page, context }) => {
+test('current CLI graph loads into bounded navigation and supports search, evidence, focus, and real clipboard', async ({ page, context }) => {
   const rejected = await guardNetwork(page);
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
   await page.goto('/');
   await importGraph(page);
   const graph = generated();
-  expect(graph.schemaVersion).toBe('0.1');
+  expect(graph.schemaVersion).toBe('0.1.1');
   expect(graph.nodes).toHaveLength(57);
   expect(graph.edges).toHaveLength(90);
   expect(graph.diagnostics).toHaveLength(15);
@@ -108,13 +127,9 @@ test('current CLI graph loads into Cytoscape and supports search, evidence, focu
   await expect(analysis).toContainText('57 nodes · 90 edges · 15 diagnostics');
   await expect(analysis).toContainText('Examined call sites: 9 · Emitted call sites: 2 · Skipped call sites: 7');
   await expect(analysis.locator('time')).toHaveAttribute('datetime', graph.metadata.analyzedAt);
-  const canvas = page.locator('.canvas-viewport');
-  await expect(canvas).toHaveAttribute('data-graph-generation', '1');
-  await expect(canvas).toHaveAttribute('data-layout-ready', 'true');
-  await expect(canvas).toHaveAttribute('data-graph-nodes', /[1-9]\d*/);
-  await expect(canvas).toHaveAttribute('data-graph-edges', /[1-9]\d*/);
-  await expect(canvas.locator('canvas').first()).toBeVisible();
-  expect((await canvas.boundingBox())?.width).toBeGreaterThan(100);
+  const canvas = page.getByRole('group', { name: 'Connected static scope graph', exact: true });
+  await expect(canvas).toBeVisible();
+  await expect(canvas.locator('.flow-node')).toHaveCount(graph.nodes.filter(n => n.kind === 'module').length);
   await selectSearchResult(page, 'AuthService', authId);
   const details = page.locator('aside[aria-label="Node details"]');
   await expect(details.getByRole('heading', { name: 'AuthService' })).toBeVisible();
@@ -127,53 +142,30 @@ test('current CLI graph loads into Cytoscape and supports search, evidence, focu
   await token.getByText('Canonical edge direction / ID').click();
   await expect(token).toContainText(authId);
   await expect(token).toContainText(tokenId);
-  await token.getByText('Edge evidence').click();
+  await token.locator('summary').filter({ hasText: /^Edge evidence/ }).click();
   await expect(token).toContainText('confirmed');
   await expect(details.getByRole('heading', { name: 'Related unknown / diagnostics' })).toBeVisible();
   await details.getByText(/Direct method: login \(1 diagnostics\)/).click();
   await expect(details).toContainText('unsupported_call_injected_receiver');
   await expect(details).toContainText('Skipped call sites: 1');
   await expect(details).toContainText('Examined: 9 / emitted: 2 / skipped: 7');
-  const nodesBefore = await canvas.getAttribute('data-graph-nodes');
-  const edgesBefore = await canvas.getAttribute('data-graph-edges');
-  const databaseFilter = page.getByRole('checkbox', { name: 'Database' });
-  await databaseFilter.uncheck();
+  const nodesBefore = await canvas.locator('.flow-node').count();
+  await page.getByText('Kind filters within scope', { exact: true }).click();
+  await page.getByRole('checkbox', { name: 'Database', exact: true }).uncheck();
   const controls = page.getByRole('region', { name: 'Dependency focus controls' });
   await controls.getByRole('button', { name: 'Focus neighbors' }).click();
   await expect(controls).toContainText('Focus: [service] AuthService');
-  await expect(canvas).toHaveAttribute('data-focus-neighbors', /[1-9]\d*/);
-  await expect(canvas).toHaveAttribute('data-focus-dimmed', /[1-9]\d*/);
-  const neighborIds = JSON.parse((await canvas.getAttribute('data-focus-neighbor-ids'))!) as string[];
-  const contextIds = JSON.parse((await canvas.getAttribute('data-focus-context-ids'))!) as string[];
-  const dimmedIds = JSON.parse((await canvas.getAttribute('data-focus-dimmed-node-ids'))!) as string[];
-  const focusEdgeIds = JSON.parse((await canvas.getAttribute('data-focus-edge-ids'))!) as string[];
-  const parentFrameIds = JSON.parse((await canvas.getAttribute('data-parent-frame-ids'))!) as string[];
-  const ancestorFrameIds = JSON.parse((await canvas.getAttribute('data-ancestor-frame-ids'))!) as string[];
-  const authModuleId = oracle.nodes.find(node => node.name === 'AuthModule')!.id;
-  const requestedEdgeId = oracle.edges.find(edge => edge.from === authId && edge.to === tokenId && edge.kind === 'injects')!.id;
-  const parentEdgeId = oracle.edges.find(edge => edge.from === authModuleId && edge.to === authId && edge.kind === 'contains')!.id;
-  const visible = new Set(oracle.nodes.filter(node => node.kind !== 'method' && node.kind !== 'database_model').map(node => node.id));
-  const expectedEdges = oracle.edges.filter(edge => visible.has(edge.from) && visible.has(edge.to)
-    && (edge.from === authId || edge.to === authId));
-  const expectedNeighbors = new Set([authId, ...expectedEdges.flatMap(edge => [edge.from, edge.to])]);
-  const sorted = (ids: Iterable<string>) => [...ids].sort();
-  expect(expectedNeighbors.has(tokenId)).toBe(true);
-  expect(expectedNeighbors.has(authModuleId)).toBe(true);
-  expect(expectedEdges.map(edge => edge.id)).toContain(requestedEdgeId);
-  expect(expectedEdges.map(edge => edge.id)).toContain(parentEdgeId);
-  expect(neighborIds).toEqual(sorted(expectedNeighbors));
-  expect(focusEdgeIds).toEqual(sorted(expectedEdges.map(edge => edge.id)));
-  expect(contextIds).toEqual([]);
-  expect(ancestorFrameIds).toEqual([]);
-  expect(parentFrameIds).toEqual(sorted(new Set(oracle.nodes.filter(node => visible.has(node.id) && node.parentId).map(node => node.parentId!))));
-  expect(dimmedIds).toEqual(sorted([...visible].filter(id => !expectedNeighbors.has(id))));
-  expect(dimmedIds).toContain(usersId);
+  const card = canvas.locator(`[data-node-id="${authId}"]`);
+  await expect(card).toContainText('0 direct diagnostics');
+  await expect(card).toContainText('1 skipped call (methods)');
+  const ids = await canvas.locator('.flow-node').evaluateAll(nodes => nodes.map(node => node.getAttribute('data-node-id')));
+  expect(ids.length).toBeLessThanOrEqual(nodesBefore);
+  const incident = graph.edges.filter(e => e.from === authId || e.to === authId);
+  const onPage = incident.filter(e => ids.includes(e.from) && ids.includes(e.to));
+  const drawn = canvas.locator(`.flow-edge[data-from="${authId}"], .flow-edge[data-to="${authId}"]`);
+  await expect(controls).toContainText(`${incident.length} in snapshot · ${onPage.length} between nodes on this page · ${await drawn.count()} drawn`);
+
   await controls.getByRole('button', { name: 'Clear focus' }).click();
-  await expect(canvas).toHaveAttribute('data-focus-dimmed', '0');
-  await expect(canvas).toHaveAttribute('data-selected-nodes', authId);
-  await expect(databaseFilter).not.toBeChecked();
-  expect(Number(await canvas.getAttribute('data-graph-nodes'))).toBeLessThanOrEqual(Number(nodesBefore));
-  expect(Number(await canvas.getAttribute('data-graph-edges'))).toBeLessThanOrEqual(Number(edgesBefore));
   await expect(page.getByRole('searchbox', { name: 'Search symbols' })).toHaveValue('AuthService');
   await page.evaluate(() => navigator.clipboard.writeText('E2E_SENTINEL'));
   await details.getByRole('button', { name: 'Copy Context for AuthService' }).click();
@@ -246,24 +238,23 @@ test('unsupported schema and dangling edge are rejected, and a fresh import clea
   writeFileSync(badVersion, JSON.stringify({ ...graph, schemaVersion: '9.9' }));
   await page.locator('#graph-file').setInputFiles(badVersion);
   await expect(page.getByRole('alert')).toContainText('Unsupported schema version');
-  await expect(page.locator('.canvas-viewport')).toHaveCount(0);
+  await expect(page.getByRole('group', { name: 'Connected static scope graph', exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Copy Context/ })).toHaveCount(0);
   await importGraph(page);
   await selectSearchResult(page, 'AuthService', authId);
   await page.getByRole('button', { name: 'Copy Context for AuthService' }).click();
   await expect(page.locator('aside[aria-label="Node details"]')).toContainText('Copied Context for AuthService.');
-  const firstGeneration = await page.locator('.canvas-viewport').getAttribute('data-graph-generation');
   const badEdge = testInfo.outputPath('dangling.json');
   writeFileSync(badEdge, JSON.stringify({ ...graph, edges: [{ ...graph.edges[0], to: 'class:00:00' }, ...graph.edges.slice(1)] }));
   await page.locator('#graph-file').setInputFiles(badEdge);
   await expect(page.getByRole('alert')).toContainText('Dangling edge');
-  await expect(page.locator('.canvas-viewport')).toHaveCount(0);
+  await expect(page.getByRole('group', { name: 'Connected static scope graph', exact: true })).toHaveCount(0);
   await expect(page.locator('aside[aria-label="Node details"]')).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Copy Context/ })).toHaveCount(0);
   await expect(page.getByText('Copied Context for AuthService.')).toHaveCount(0);
   await importGraph(page);
-  await expect(page.locator('.canvas-viewport')).toHaveAttribute('data-graph-generation', String(Number(firstGeneration) + 2));
-  await expect(page.locator('.canvas-viewport')).toHaveAttribute('data-selected-nodes', '');
+  await expect(page.getByRole('navigation', { name: 'Scope breadcrumb' }).locator('[aria-current="page"]')).toHaveText('System overview');
+  await expect(page.getByRole('group', { name: 'Connected static scope graph', exact: true }).locator('[data-selected="true"]')).toHaveCount(0);
   await expect(page.locator('aside[aria-label="Node details"]')).toContainText('Select a node to inspect');
   expect(rejected).toEqual([]);
 });

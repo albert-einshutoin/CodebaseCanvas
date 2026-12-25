@@ -28,6 +28,7 @@ pub fn analyze(root: &RepositoryRoot, analyzed_at: &str) -> Result<Analysis, Str
         analyzer_version: env!("CARGO_PKG_VERSION").into(),
         analyzed_at: analyzed_at.into(),
         root_name: Some(root_name),
+        source_index: None,
         call_analysis: CallAnalysis {
             scope: CallScope::ParsedNamedClassMethods,
             mode: CallMode::SameClassOnly,
@@ -39,16 +40,26 @@ pub fn analyze(root: &RepositoryRoot, analyzed_at: &str) -> Result<Analysis, Str
     for (file, _) in resolver.sources() {
         nestjs_roles::extract_file(file, &resolver, &mut builder)?;
     }
-    nestjs_modules::analyze(&resolver, &builder)?.apply(&mut builder)?;
+    let modules = nestjs_modules::analyze(&resolver, &builder)?;
+    modules.apply(&mut builder)?;
     nestjs_routes::analyze(&resolver, &builder)?.apply(&mut builder)?;
-    nestjs_di::analyze(&resolver, &builder)?.apply(&mut builder)?;
-    calls::analyze(&resolver, &builder)?.apply(&mut builder)?;
+    let di = nestjs_di::analyze(&resolver, &builder)?;
+    di.apply(&mut builder)?;
+    let calls = calls::analyze(&resolver, &builder)?;
+    calls.apply(&mut builder)?;
     resolver.apply_imports(&mut builder)?;
     let prisma = prisma::analyze(root)?;
     let prisma_schemas = usize::from(prisma.selected_schema.is_some());
     prisma.apply(&mut builder, resolver.diagnostics())?;
+    let sites = modules
+        .modules
+        .into_iter()
+        .flat_map(|m| m.sites)
+        .chain(di.sites)
+        .chain(calls.observations);
+    let graph = builder.finish_indexed(crate::source_index::SourceIndex::new(&resolver, sites))?;
     Ok(Analysis {
-        graph: builder.finish()?,
+        graph,
         typescript_sources,
         prisma_schemas,
     })

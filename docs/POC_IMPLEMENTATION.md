@@ -39,7 +39,7 @@ Requirements:
 
 ## Milestone 2 — Graph UI
 
-Create a React/Vite SPA using Cytoscape.js. Let the user select a local `graph.json`; do not upload it.
+Create a React/Vite SPA using native SVG for bounded [Canvas views](CANVAS.md). Let the user select a local `graph.json`; do not upload it.
 
 Requirements:
 

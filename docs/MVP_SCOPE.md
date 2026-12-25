@@ -14,7 +14,7 @@ The first implementation should be deliberately narrow.
 
 - Rust with Oxc for repository analysis and the native CLI
 - TypeScript with React and Vite for the web UI
-- Cytoscape.js for graph rendering and traversal
+- Native SVG for bounded Module, Flow and selected relation diagrams
 - JSON as the language-neutral graph boundary
 - Cloudflare Workers Static Assets for web hosting
 
@@ -24,7 +24,7 @@ The first implementation should be deliberately narrow.
 - The CLI writes `.codebasecanvas/graph.json` locally.
 - The web UI opens and validates that local file in the browser.
 - The PoC does not upload source code or graph data to Cloudflare.
-- The PoC has no server API, database, or background worker.
+- The static Web UI has no cloud server API, database, or background worker. An optional Unix loopback helper serves built assets and reads only an explicitly selected local root after tab permission; see [local trial](LOCAL_TRIAL.md).
 
 ### Static analysis targets
 
@@ -93,7 +93,7 @@ Required:
 - Click node
 - Select node
 - Highlight direct dependencies
-- Hide unrelated nodes
+- Filter by kind within a scope and dim unrelated nodes during focus
 - Search by symbol name
 
 ### Node details panel

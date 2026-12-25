@@ -29,6 +29,7 @@ pub struct CallSite {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallFindings {
     sites: Vec<CallSite>,
+    pub(crate) observations: Vec<crate::source_index::Observation>,
     summary: CallAnalysis,
     diagnostics: BTreeMap<(String, String), Diagnostic>,
     incomplete_files: BTreeSet<String>,
@@ -125,6 +126,7 @@ fn message(reason: &str) -> &'static str {
 pub fn analyze(resolver: &ImportResolver, builder: &GraphBuilder) -> Result<CallFindings, String> {
     let mut result = CallFindings {
         sites: vec![],
+        observations: vec![],
         summary: CallAnalysis {
             scope: CallScope::ParsedNamedClassMethods,
             mode: CallMode::SameClassOnly,
@@ -519,6 +521,23 @@ impl<'a> Visit<'a> for BodyCollector<'_> {
         self.nested -= 1;
     }
     fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        let target = self.target(c);
+        if matches!(target, Err("injected_receiver"))
+            && let Expression::StaticMemberExpression(member) = &c.callee
+            && let Expression::StaticMemberExpression(receiver) = &member.object
+            && !receiver.optional
+        {
+            self.result
+                .observations
+                .push(crate::source_index::Observation {
+                    node_id: self.caller.into(),
+                    line: line_at(self.source, c.span.start),
+                    detail: crate::source_index::Detail::ReceiverCall {
+                        receiver: receiver.property.name.to_string(),
+                        method: member.property.name.to_string(),
+                    },
+                });
+        }
         self.result.record(
             self.caller,
             SourceSite {
@@ -527,7 +546,7 @@ impl<'a> Visit<'a> for BodyCollector<'_> {
                 end: c.span.end,
                 line: line_at(self.source, c.span.start),
             },
-            self.target(c),
+            target,
         );
         walk::walk_call_expression(self, c);
     }

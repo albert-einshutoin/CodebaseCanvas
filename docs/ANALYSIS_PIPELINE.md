@@ -21,7 +21,7 @@ Resolverが保持するTS source以外をpipelineは再読しない。Prismaの�
 
 ## 結果と失敗
 
-Graphは既存schemaVersion `0.1`。`analyzerVersion` はRust package version、`analyzedAt` は実行ごとに一度取得したUTC秒精度 `YYYY-MM-DDTHH:mm:ssZ`、`rootName` は選択rootの最終要素（安全な名前がなければ `repository`）。日時は標準ライブラリの `SystemTime` を小さなUTC暦変換で表す。時刻取得・変換失敗はエラーであり、固定fixture時刻や1970年には代替しない。テストは明示時刻をlibrary入口へ渡す。絶対root pathや解析時間はGraphへ入れない。
+CLIはschemaVersion `0.1.1` を出力する。解析したTS/TSXのファイル指紋と所有ノードに紐づく構文上の観測を `metadata.sourceIndex` に加え、GraphBuilderの完了時に版の選択と検証を行う。旧0.1の入力にはこのフィールドは存在しない。`analyzerVersion` はRust package version、`analyzedAt` は実行ごとに一度取得したUTC秒精度 `YYYY-MM-DDTHH:mm:ssZ`、`rootName` は選択rootの最終要素（安全な名前がなければ `repository`）。日時は標準ライブラリの `SystemTime` を小さなUTC暦変換で表す。時刻取得・変換失敗はエラーであり、固定fixture時刻や1970年には代替しない。テストは明示時刻をlibrary入口へ渡す。絶対root pathや解析時間はGraphへ入れない。
 
 CLI summaryの「TypeScript/TSX source files」はResolverが**読んだ**件数で、parse失敗fileも含む。Prisma schemaは選択・読込済みの0または1件で、未選択候補は含まない。node/edgeとinfo/warning/errorは保存Graphの件数。error診断を含む場合は部分解析の注意を表示する。解析経過時間が必要ならlibrary呼出し前後で測れるが、Graphへ混ぜない。
 

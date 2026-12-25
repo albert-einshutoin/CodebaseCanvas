@@ -1,27 +1,29 @@
+import { flowIndex } from './flowView';
 import { useMemo } from 'react';
 import type { SystemGraph } from './graph';
 import type { CanvasAction, CanvasState } from './canvasState';
 import { candidateDescription, defaultKinds, kindOptions, navigationLabel, searchIndex, searchNodes, type Neighborhood, type ViewProjection } from './canvasView';
 
-type Props = { graph: SystemGraph; state: CanvasState; view: ViewProjection; neighborhood: Neighborhood; onChange: (action: CanvasAction) => void };
-export function CanvasControls({ graph, state, view, neighborhood, onChange }: Props) {
+type Props = { graph: SystemGraph; state: CanvasState; view: ViewProjection; neighborhood: Neighborhood; onChange: (action: CanvasAction) => void; searchOnly?: boolean };
+export function CanvasControls({ graph, state, view, neighborhood, onChange, searchOnly = false }: Props) {
   const index = useMemo(() => searchIndex(graph), [graph]);
-  const nodes = useMemo(() => new Map(graph.nodes.map(n => [n.id, n])), [graph]);
+  const { nodes, memberships } = flowIndex(graph);
   const results = useMemo(() => searchNodes(index, state.query), [index, state.query]);
   const anchor = nodes.get(state.neighborhoodAnchorId ?? '');
   return <><section className="view-controls" aria-label="Search, filters and dependency focus">
     <label htmlFor="symbol-search">Search symbols</label>
-    <input id="symbol-search" type="search" value={state.query} placeholder="Name, qualified name, endpoint path or external specifier"
+    <input id="symbol-search" type="search" value={state.query} placeholder="Name, route or import"
       onChange={event => onChange({ type: 'query', query: event.currentTarget.value })} />
     <p role="status">{results.empty ? 'Search the full snapshot, including hidden nodes and methods.'
       : `${results.total} matches · showing ${results.nodes.length} (limit 50).${results.total > 50 ? ' Refine your search to see other matches.' : ''}`}</p>
     {!!results.nodes.length && <ul className="search-results" aria-label="Search results">{results.nodes.map(node => <li key={node.id}>
-      <button type="button" onClick={() => onChange({ type: 'navigate', id: node.id, generation: state.generation })}>
-        {navigationLabel(node, view.visibleIds)}: [{node.kind}] {node.name}
-        <small>{candidateDescription(node, nodes)}</small><small>{node.id}</small>
-      </button>
+      <button type="button" data-result-id={node.id} onClick={() => onChange({ type: 'navigate', id: node.id, generation: state.generation })}>
+        {navigationLabel(node, view.visibleIds, searchOnly ? 'flow' : 'module')}: [{node.kind}] {node.name}
+        <small>{candidateDescription(node, nodes)}</small>
+        <small>{memberships.get(node.id)?.map(m => m.name).join(' · ')}</small>
+      </button><details><summary>Node ID</summary><code>{node.id}</code></details>
     </li>)}</ul>}
-    <fieldset><legend>Visible node kinds</legend><div className="kind-options">{kindOptions.map(([kind, label]) => <label key={kind}>
+    {!searchOnly && <details className="filter-disclosure"><summary>Kind filters within scope</summary><fieldset><legend>Visible node kinds</legend><div className="kind-options">{kindOptions.map(([kind, label]) => <label key={kind}>
       <input type="checkbox" checked={state.enabledKinds.has(kind)} onChange={event => {
         const kinds = new Set(state.enabledKinds);
         if (event.currentTarget.checked) kinds.add(kind); else kinds.delete(kind);
@@ -31,14 +33,15 @@ export function CanvasControls({ graph, state, view, neighborhood, onChange }: P
       <button type="button" onClick={() => onChange({ type: 'kinds', kinds: defaultKinds() })}>Reset kind filters</button>
       <button type="button" onClick={() => onChange({ type: 'kinds', kinds: new Set() })}>Hide all kinds</button>
     </fieldset>
-    <p>{view.matchedIds.size} matching / expanded nodes + {view.ancestorIds.size} ancestor frames = {view.visibleIds.size} displayed nodes.
-      Required parent frames remain even when their kind is off; they do not reveal siblings or methods.</p>
-    <p>Depth 1, incoming and outgoing static relationships. Other elements are dimmed; this is not an execution path or recursive dependency view.</p>
+    <p>{view.matchedIds.size} matching nodes + {view.ancestorIds.size} required scope anchors = {view.visibleIds.size} displayed nodes.
+      Kind filters apply within this scope. Required scope anchors remain even when their kind is off.</p>
+    <p>Depth 1, incoming and outgoing static relationships. Other elements are dimmed; this is not an execution path or recursive dependency view.</p></details>}
   </section>
-    <div className="neighborhood-controls" role="region" aria-label="Dependency focus controls">
+    {!searchOnly && <div className="neighborhood-controls" role="region" aria-label="Dependency focus controls">
       <button type="button" disabled={!state.selectedNodeId} onClick={() => onChange({ type: 'neighbors', generation: state.generation })}>Focus neighbors</button>
-      {anchor && neighborhood && <><strong>Focus: [{anchor.kind}] {anchor.name}</strong><span>{neighborhood.nodeIds.size - 1} direct neighbors · {neighborhood.edgeIds.size} direct edges · {neighborhood.contextIds.size} context frames</span>
+      {state.selectedNodeId && <button type="button" onClick={() => onChange({ type: 'drill', scope: { kind: 'impact', id: state.selectedNodeId! } })}>Direct impact</button>}
+      {anchor && neighborhood && <><strong>Focus: [{anchor.kind}] {anchor.name}</strong><span>{neighborhood.nodeIds.size - 1} direct neighbors highlighted. Direct relations: {neighborhood.total} in snapshot · {neighborhood.onPage} between nodes on this page · {neighborhood.edgeIds.size} drawn.</span>
         <button type="button" onClick={() => onChange({ type: 'clear-neighbors' })}>Clear focus</button></>}
-    </div>
+    </div>}
   </>;
 }

@@ -1,6 +1,6 @@
 # Static Assets 配信手順（Issue #28）
 
-今回の成果物はローカル build・preview・deploy dry-run までです。Cloudflare への実deploy、公開URL、公開先でのFile入力と非送信確認は未実施です。
+旧版の配信は [#28 の公開記録](https://github.com/albert-einshutoin/CodebaseCanvas/issues/28#issuecomment-5846306720) を参照してください。#56 のローカル試用版は未公開です。以下の配信操作には別途明示的な許可が必要です。
 
 ## 固定環境と成果物
 

@@ -68,6 +68,7 @@ fn hand_made_findings() -> (GraphMetadata, GraphNode, GraphNode, GraphEdge) {
             analyzer_version: "test".into(),
             analyzed_at: "2026-01-01T00:00:00Z".into(),
             root_name: None,
+            source_index: None,
             call_analysis: CallAnalysis {
                 scope: CallScope::ParsedNamedClassMethods,
                 mode: CallMode::SameClassOnly,

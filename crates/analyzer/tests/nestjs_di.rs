@@ -48,6 +48,7 @@ fn builder(r: &ImportResolver) -> GraphBuilder {
         analyzer_version: "di-test".into(),
         analyzed_at: "2026-09-18T00:00:00Z".into(),
         root_name: None,
+        source_index: None,
         call_analysis: CallAnalysis {
             scope: CallScope::ParsedNamedClassMethods,
             mode: CallMode::SameClassOnly,

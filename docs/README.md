@@ -18,7 +18,7 @@ The first PoC/MVP targets:
 
 - TypeScript/NestJS repositories
 - A native Rust CLI using Oxc for analysis
-- A React/Vite/TypeScript web UI using Cytoscape.js
+- A React/Vite/TypeScript web UI using [bounded native SVG diagrams](CANVAS.md)
 - Git repositories
 - Local repositories first
 - A web-based interactive canvas hosted with Cloudflare Workers Static Assets

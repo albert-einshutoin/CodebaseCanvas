@@ -5,12 +5,20 @@ AI が生成・変更するコードを、人間が理解できる構造の地�
 
 ## 現在の状態
 
-Issue #2 の開発基盤に、#3 の SystemGraph v0.1 型・検証・契約テストと、#19 のローカル graph 選択を追加しています。
-Rust のビルドと React/Vite の起動画面、#4 の NestJS fixture と手定義の期待 graph が利用できます。
-CLI からの既存 v0.1 部品によるリポジトリ解析と graph 生成は接続済みです。Canvas は別の実装境界です。
-内蔵 LLM、バックエンド、認証、データベースはありません。
+CLI解析とgraph生成、Module / I/O Flowの段階的探索、関係の両端表示、根拠確認、ノード・関係Contextコピーをローカル試用できます。任意のloopback helperを起動し、UIで明示許可すると現在sourceのbounded previewと対応するCursor起動を使えます。
+この版はローカル試用向けです。初見ユーザーによる時間短縮の評価は未実施です。内蔵LLM、クラウドbackend、認証、データベースはありません。
 
-目標とするデータの流れは次のとおりです。
+**使い始める手順は[ローカル試用の入口](docs/LOCAL_TRIAL.md)にまとめています。** 初回準備、対象root指定、graph選択、source許可、終了・再開・再解析まで辿れます。
+
+ブラウザで **Try the NestJS sample** を押すと、CLIやローカルファイルの許可なしで手定義のサンプルを試せます。検索欄で `GET /users` を開くと、同じルートの2つのハンドラを行番号で区別できます。**Direct impact** で直接の依存を確認し、**Preview Markdown** でコピー内容を確認できます。
+
+新CLIの出力形式は `0.1.1` です。旧Webは新しい形式を読み込めません。CLIとWebをこの版に揃えてください。既存の `0.1` ファイルは引き続き開けます。
+
+自分のプロジェクトを解析する前に、対象リポジトリで `.codebasecanvas/` をGit管理から除外してください。CLIは対象の `.gitignore` を変更しません。生成物には構造・識別子・ファイルのSHA-256が含まれます。
+
+[今回の変更と初見評価の手順](docs/validation/ISSUE_56_REVIEW.md) に対応範囲と制約をまとめています。
+
+ローカル試用の流れを示します。
 
 ```text
 ローカル NestJS リポジトリ
@@ -21,16 +29,14 @@ CLI からの既存 v0.1 部品によるリポジトリ解析と graph 生成は
 ```
 
 解析と graph データはローカルに留め、サーバーへアップロードしない設計です。Web UI は選択した JSON をブラウザメモリで検証し、保存や送信を行いません。
-Cloudflare Workers Static Assets 用の静的 build・local preview・deploy dry-run は #28 で用意します。Cloudflare への実 deploy は未実施です。
+Cloudflare Workers Static Assets 用の静的 build・local preview・deploy dry-runは実装済みです。[旧版の配信記録](docs/DEPLOYMENT.md)と、ここで説明する未公開のSVG試用版は別です。
 
 ## セットアップ
 
 必要環境: Node.js 24.2.0 以上の 24.x、pnpm 11.8.0、rustup、Git。
-確認環境は macOS / Node.js 24.2.0。Rust は `rust-toolchain.toml` の 1.96.0 を使用します。
+ローカル試用版では、この作業ツリーのルートから以下を実行します。Rust は `rust-toolchain.toml` の 1.96.0 を使用します。
 
 ```sh
-git clone https://github.com/albert-einshutoin/CodebaseCanvas.git
-cd CodebaseCanvas
 npm install --global pnpm@11.8.0
 pnpm install --frozen-lockfile --ignore-scripts
 cargo build --workspace --locked
@@ -39,7 +45,7 @@ pnpm web:build
 ```
 
 初回の Cargo 実行時に rustup が指定 toolchain と rustfmt/clippy を取得します。
-依存のライフサイクルスクリプトを実行せずインストールできます。
+初回は `pnpm run ci` より先に上記の `pnpm install --frozen-lockfile --ignore-scripts` を実行します。pnpm がスクリプト開始前に自動インストールすると、依存のビルド許可を求めて止まることがあります。
 `Cargo.lock` と `pnpm-lock.yaml` をリポジトリで管理します。
 
 ## 開発コマンド
@@ -48,7 +54,7 @@ pnpm web:build
 
 | 目的 | コマンド |
 |---|---|
-| 完全検証（依存 install + Rust/Web/fixture） | `pnpm run ci` |
+| 完全検証（依存 install + Chromium + Rust/Web/fixture/E2E） | `pnpm run ci` |
 | PR 検証（現在は完全検証へ委譲） | `pnpm run ci-pr` |
 | Web 開発サーバー | `pnpm web:dev` |
 | Fixture 型検査 | `pnpm fixture:typecheck` |
@@ -57,6 +63,7 @@ pnpm web:build
 | Web 本番ビルド | `pnpm web:build` |
 | ビルド済み Web の確認 | `pnpm web:preview` |
 | Static Assets の deploy dry-run | `pnpm web:deploy:check` |
+| 現行 CLI と初期 Module 図の[性能計測](docs/POC_BENCHMARK.md)（固定の公開サンプルを取得） | `pnpm bench:poc` |
 | Rust ビルド | `cargo build --workspace --locked` |
 | Rust フォーマット確認 | `cargo fmt --all --check` |
 | Rust lint | `cargo clippy --workspace --all-targets --locked -- -D warnings` |
@@ -66,7 +73,7 @@ pnpm web:build
 `pnpm web:dev` 後に [開発画面](http://127.0.0.1:5173) を開きます。
 preview は起動時にビルドしてから [確認画面](http://127.0.0.1:4173) を開きます。
 ポート使用中は別ポートへ自動変更せずエラーになります。終了は Ctrl+C です。
-`web:build` は Cloudflare Vite plugin で `apps/web/dist/` に client HTML/JS/CSS と生成 `wrangler.json` を作り、公開assetと禁止bindingを検査します。`web:preview` はそのbuildを作り直してからCloudflare pluginのloopback previewを起動します。`web:deploy:check` は同じbuildを検査してWranglerの `--dry-run` のみを実行します。固定依存は `@cloudflare/vite-plugin@1.60.1`（Vite `^6.1.0 || ^7.0.0 || ^8.0.0`、Wrangler `^4.140.0`）と `wrangler@4.140.0`（Node `>=22`）です。現行Viteは8.2.2、Nodeは24.2.0です。
+`web:build` は Cloudflare Vite plugin で `apps/web/dist/` に client HTML/JS/CSS と生成 `wrangler.json` を作り、公開assetと禁止bindingを検査します。`web:preview` はそのbuildを作り直してからCloudflare pluginのloopback previewを起動します。`web:deploy:check` は同じbuildを検査してWranglerの `--dry-run` のみを実行します。固定依存の版は`apps/web/package.json`とlockfileを正本にします。
 
 実deployと公開後確認は別工程です。入力設定、生成設定、認証時点、将来のdeploy command、公開後の確認項目は [静的配信手順](docs/DEPLOYMENT.md) に記載します。Cloudflareが配る製品のHTML/JS/CSSと、利用者がFile APIで選ぶGraphは別です。Graphのupload/API/storage機能はありませんが、静的ページへの通常requestは発生します。
 
@@ -94,6 +101,8 @@ Rust と Web はソースコードを共有せず、正規 JSON graph を境界�
 
 `codebasecanvas analyze <repo>` で `<repo>/.codebasecanvas/graph.json` を生成し、Web の「Choose graph.json」で選択します。
 手定義 fixture は独立した期待値であり、CLI の解析出力や失敗時の代替には使いません。
+読み込み時に **Partial analysis** が出た場合、形式検証を通過していても解析エラーによる欠落があり得ます。**Snapshot analysis** で対象ファイルと診断を確認してください。カードの直接診断、メソッドの未解析呼び出し、画面に描かれていない既知の関係は別々に数えます。
+
 graph は解析時点の snapshot なので、ソース変更後には CLI を再実行してファイルを再選択してください。
 
 ## 設計文書

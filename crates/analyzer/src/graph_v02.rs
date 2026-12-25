@@ -207,6 +207,9 @@ impl SystemGraphV02 {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.metadata.source_index.is_some() {
+            return Err("sourceIndex is outside the experimental 0.2 contract".into());
+        }
         GraphParts {
             metadata: &self.metadata,
             nodes: &self.nodes,

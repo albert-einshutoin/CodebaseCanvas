@@ -118,6 +118,7 @@ fn graph(root: &RepositoryRoot) -> codebasecanvas_analyzer::SystemGraph {
         analyzer_version: "resolver-test".into(),
         analyzed_at: "2026-09-17T00:00:00Z".into(),
         root_name: None,
+        source_index: None,
         call_analysis: CallAnalysis {
             scope: CallScope::ParsedNamedClassMethods,
             mode: CallMode::SameClassOnly,

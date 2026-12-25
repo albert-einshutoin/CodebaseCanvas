@@ -12,7 +12,7 @@ Native Rust/Oxc Analyzer CLI
 Local graph.json
       |
       v
-React/Vite/Cytoscape.js Canvas
+React/Vite + native SVG Canvas
       ^
       |
 Cloudflare Workers Static Assets
@@ -29,7 +29,7 @@ The browser loads `graph.json` from a user-selected local file. Cloudflare serve
 | Serialization | Serde and `serde_json` |
 | Graph contract | Normalized JSON validated at the UI boundary |
 | Web application | React, TypeScript, and Vite |
-| Graph canvas | Cytoscape.js |
+| Graph canvas | Native SVG |
 | UI validation | Zod |
 | Unit tests | Rust built-in test harness and Vitest |
 | Browser test | Playwright |
@@ -42,7 +42,7 @@ Use Cargo for Rust dependencies and pnpm for the web application.
 
 Use a client-side React SPA built with Vite. Server-side rendering, React Server Components, and server actions are not required for an interactive code graph, so Next.js is not part of the PoC.
 
-Use Cytoscape.js because the product is a graph viewer and analysis tool rather than a node editor. Render only the relevant level of detail and reveal methods or unrelated nodes on demand.
+Module, Flow and selected relation views share [bounded SVG rendering](CANVAS.md). The projection selects canonical nodes and edges. Geometry computes their positions. The [optional loopback helper](adr/0056-local-source.md) serves local assets and supports explicit, permission-gated source inspection.
 
 ### Backend and infrastructure
 
@@ -68,6 +68,8 @@ Optional later:
 - LSP for deeper semantic relationships
 
 ## Architecture decision — PoC technology stack
+
+> Historical decision. The #56 local trial supersedes the canvas choice with native SVG and adds the optional local helper described above.
 
 **Date**: 2026-09-05  
 **Status**: accepted

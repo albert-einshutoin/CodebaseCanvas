@@ -1,10 +1,32 @@
 import { describe, it, expect } from 'vitest';
 import fixture from '../../../examples/nestjs-sample/expected-graph.json';
 import { SystemGraphSchema } from './graph';
-import { nodeDetails, sortedEvidence } from './nodeDetails';
+import { nodeDetails, relationDescription, sortedEvidence } from './nodeDetails';
 
 const graph = SystemGraphSchema.parse(fixture);
 const node = (name: string) => graph.nodes.find(n => n.name === name)!;
+it('describes parallel kinds, reverse directions and self relations without conflating their evidence', () => {
+  const from = node('AuthService'), to = node('TokenRepository');
+  const make = (a: typeof from, kind: 'imports' | 'injects', b: typeof to, line: number) => ({
+    id: canonicalId('edge', a.id, kind, b.id), from: a.id, kind, to: b.id,
+    evidence: [{ source: 'ast' as const, confidence: 'confirmed' as const, file: 'src/relations.ts', line }],
+    ...(kind === 'injects' ? { metadata: { semantics: 'requested_token' } } : {}),
+  });
+  const cases = [
+    [make(from, 'injects', to, 1), from, to, 'AuthService → Requests token [injects] → TokenRepository'],
+    [make(from, 'imports', to, 2), from, to, 'AuthService → Import binding use [imports] → TokenRepository'],
+    [make(to, 'imports', from, 3), to, from, 'TokenRepository → Import binding use [imports] → AuthService'],
+    [make(from, 'imports', from, 4), from, from, 'AuthService → Import binding use [imports] → AuthService'],
+  ] as const;
+  for (const [edge, a, b, title] of cases) {
+    expect(relationDescription(edge, a, b)).toBe(title);
+    const html = renderToStaticMarkup(createElement(NodeDetails, { copyKey: 'test', graph, edge, details: undefined, visibleIds: new Set<string>(), onNavigate: () => {}, onSelectRelation: () => {}, onClose: () => {} }));
+    expect(html).toContain(title);
+    expect(html).toContain(`src/relations.ts:${edge.evidence[0].line}`);
+    expect(html).toContain(`Relation evidence · ${title}`);
+    expect(html).toContain(edge.id);
+  }
+});
 describe('canonical node details', () => {
   it('keeps shared memberships, hidden methods and scoped skipped sites independent of projection', () => {
     const d = nodeDetails(graph, node('UsersService').id)!;
@@ -65,7 +87,7 @@ it('renders escaped text, optional absence, UTC provenance and guarded database 
   n.metadata = { fields: [null, { name: '<script>alert(1)</script>', type: 'String' }, { name: 'x', type: {} }, 2], unused: { bad: '<img src=x>' } };
   copy.metadata.analyzedAt = '2026-09-19T01:02:03Z';
   const valid = SystemGraphSchema.parse(copy);
-  const html = renderToStaticMarkup(createElement(NodeDetails, { graph: valid, details: nodeDetails(valid, n.id), visibleIds: new Set(graph.nodes.filter(n => n.kind !== 'method').map(n => n.id)), onNavigate: () => {}, onClose: () => {} }));
+  const html = renderToStaticMarkup(createElement(NodeDetails, { copyKey: 'test', graph: valid, details: nodeDetails(valid, n.id), visibleIds: new Set(graph.nodes.filter(n => n.kind !== 'method').map(n => n.id)), onNavigate: () => {}, onSelectRelation: () => {}, onClose: () => {} }));
   expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
   expect(html).not.toContain('<script>');
   expect(html).not.toContain('[object Object]');
@@ -84,8 +106,8 @@ it('labels static/instance methods and rejects invalid source/evidence/endpoint 
   const methods = d.methods.filter(n => n.name === 'find');
   expect(methods).toHaveLength(2);
   expect(methods.map(n => nodeDetails(graph, n.id)!.methodKind).sort()).toEqual(['instance', 'static']);
-  const html = renderToStaticMarkup(createElement(NodeDetails, { graph, details: d, visibleIds: new Set(graph.nodes.filter(n => n.kind !== 'method').map(n => n.id)), onNavigate: () => {}, onClose: () => {} }));
-  expect(html).toContain('Reveal &amp; go (show owner kind and expand method)');
+  const html = renderToStaticMarkup(createElement(NodeDetails, { copyKey: 'test', graph, details: d, visibleIds: new Set(graph.nodes.filter(n => n.kind !== 'method').map(n => n.id)), onNavigate: () => {}, onSelectRelation: () => {}, onClose: () => {} }));
+  expect(html).toContain('Open target scope &amp; go (breadcrumb keeps return scope)');
   expect(html).toContain('(static)'); expect(html).toContain('(instance)');
   for (const mutate of [
     (g: typeof graph) => { g.nodes[0].evidence = []; },
@@ -116,16 +138,16 @@ it.each([
       expect({ label: row.label, otherId: row.other.id, edge: row.edge }).toEqual({
         label, otherId, edge: { ...edge, evidence: sortedEvidence(edge.evidence) },
       });
-      const html = renderToStaticMarkup(createElement(NodeDetails, {
-        graph, details: d, visibleIds: new Set(graph.nodes.filter(n => n.kind !== 'method').map(n => n.id)), onNavigate: () => {}, onClose: () => {},
+      const html = renderToStaticMarkup(createElement(NodeDetails, { copyKey: 'test',
+        graph, details: d, visibleIds: new Set(graph.nodes.filter(n => n.kind !== 'method').map(n => n.id)), onNavigate: () => {}, onSelectRelation: () => {}, onClose: () => {},
       }));
       const section = html.split(`<section><h3>${incoming ? 'Incoming' : 'Outgoing'} relationships</h3>`)[1]?.split('</section>')[0];
       expect(section).toBeDefined();
       // Restrict the label/button assertion to the row containing this canonical edge ID.
-      const renderedRow = section!.split('<li><strong>').slice(1).find(part => part.includes(`<p>${edge.id}</p>`));
+      const renderedRow = section!.split('<li class="relation-row"').slice(1).find(part => part.includes(`<p>${edge.id}</p>`));
       expect(renderedRow).toBeDefined();
-      expect(renderedRow!.split('</button>')[0]).toContain(`${label}</strong><button`);
-      expect(renderedRow!.split('</button>')[0]).toContain(`<small>${otherId}</small>`);
+      expect(renderedRow!).toContain(`${label}</strong><button`);
+      expect(renderedRow!).toContain(`<details><summary>Node ID</summary><code>${otherId}</code></details>`);
     }
   }
   expect(JSON.stringify(graph)).toBe(before);
