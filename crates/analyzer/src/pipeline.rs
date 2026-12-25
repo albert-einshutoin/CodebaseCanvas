@@ -51,16 +51,13 @@ pub fn analyze(root: &RepositoryRoot, analyzed_at: &str) -> Result<Analysis, Str
     let prisma = prisma::analyze(root)?;
     let prisma_schemas = usize::from(prisma.selected_schema.is_some());
     prisma.apply(&mut builder, resolver.diagnostics())?;
-    let mut graph = builder.finish()?;
     let sites = modules
         .modules
         .into_iter()
         .flat_map(|m| m.sites)
         .chain(di.sites)
         .chain(calls.observations);
-    graph.schema_version = crate::SchemaVersion::V011;
-    graph.metadata.source_index = Some(crate::source_index::SourceIndex::new(&resolver, sites));
-    graph.validate()?;
+    let graph = builder.finish_indexed(crate::source_index::SourceIndex::new(&resolver, sites))?;
     Ok(Analysis {
         graph,
         typescript_sources,

@@ -292,6 +292,14 @@ impl GraphBuilder {
         Ok(())
     }
 
+    pub(crate) fn finish_indexed(
+        mut self,
+        index: crate::source_index::SourceIndex,
+    ) -> Result<SystemGraph, String> {
+        self.metadata.source_index = Some(index);
+        self.finish()
+    }
+
     pub fn finish(self) -> Result<SystemGraph, String> {
         if let Some(error) = self.first_error {
             return Err(error);
@@ -316,7 +324,11 @@ impl GraphBuilder {
             ..
         } = self;
         let graph = SystemGraph {
-            schema_version: crate::SchemaVersion::V01,
+            schema_version: if metadata.source_index.is_some() {
+                crate::SchemaVersion::V011
+            } else {
+                crate::SchemaVersion::V01
+            },
             metadata,
             nodes: nodes.into_values().collect(),
             edges: edges.into_values().collect(),
