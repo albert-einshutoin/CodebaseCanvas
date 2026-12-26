@@ -236,7 +236,7 @@ dd {
 .start-demo, .copy-context > button { color: white; background: #126456; border: 0; border-radius: .5rem; padding: .8rem 1.1rem; font: inherit; font-weight: 650; cursor: pointer; }
 .start-demo span { margin-left: 1rem; }
 .hint, .setup { font-size: .85rem; }
-summary { cursor: pointer; overflow-wrap: anywhere; }
+summary { cursor: pointer; overflow-wrap: anywhere; min-height: 24px; }
 .import-help[open] { border: 1px solid #879fa666; padding: 1rem; border-radius: .7rem; overflow-wrap: anywhere; }
 .import-help > summary { font-weight: 600; }
 .import-help[open] > summary, .import-help input { margin-bottom: .75rem; }

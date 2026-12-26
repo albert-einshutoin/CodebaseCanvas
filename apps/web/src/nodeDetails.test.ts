@@ -147,7 +147,8 @@ it.each([
       const renderedRow = section!.split('<li class="relation-row"').slice(1).find(part => part.includes(`<p>${edge.id}</p>`));
       expect(renderedRow).toBeDefined();
       expect(renderedRow!).toContain(`${label}</strong><button`);
-      expect(renderedRow!).toContain(`<details><summary>Node ID</summary><code>${otherId}</code></details>`);
+      expect(renderedRow!).toContain('<details><summary aria-label="Node ID for ');
+      expect(renderedRow!).toContain(`>Node ID</summary><code>${otherId}</code></details>`);
     }
   }
   expect(JSON.stringify(graph)).toBe(before);
