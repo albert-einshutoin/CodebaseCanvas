@@ -12,7 +12,7 @@
     "web:preview": "pnpm --filter @codebasecanvas/web preview",
     "web:deploy:check": "pnpm --filter @codebasecanvas/web deploy:check",
     "web:test": "pnpm --filter @codebasecanvas/web test",
-    "validation:test": "node --test docs/validation/evaluate-real-repo.test.mjs docs/validation/check-real-repo-ui.test.cjs",
+    "validation:test": "node --test docs/validation/evaluate-real-repo.test.mjs docs/validation/check-real-repo-ui.test.cjs docs/validation/issue56-score.test.mjs",
     "web:e2e:install": "pnpm --filter @codebasecanvas/web exec playwright install chromium",
     "web:e2e": "node --experimental-strip-types apps/web/e2e/run.ts",
     "bench:poc": "node --experimental-strip-types apps/web/e2e/benchmark.run.ts",
