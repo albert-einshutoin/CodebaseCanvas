@@ -212,7 +212,8 @@ test('embedded sample opens offline, distinguishes duplicate routes and preserve
   await page.goto('/');
   const requests: string[] = [];
   page.on('request', request => requests.push(request.url()));
-  await page.getByRole('button', { name: 'Try the NestJS sample' }).click();
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+  await page.getByRole('button', { name: 'Try the NestJS sample' }).press('Enter');
   await expect(page.getByText('Demo · NestJS sample')).toBeVisible();
   await expect(page.locator('.source-access')).toHaveCount(0);
   await expect(diagram(page)).toBeInViewport({ ratio: .9 });
@@ -220,7 +221,17 @@ test('embedded sample opens offline, distinguishes duplicate routes and preserve
   const results = page.locator('button[data-result-id]');
   await expect(results).toHaveCount(2);
   await expect(page.locator('.search-results code').first()).toBeHidden();
-  await results.filter({ hasText: 'handler: alias' }).click();
+  // Playwright's DOM snapshot flattens native summary elements into their group.
+  // Check the names that Chromium actually exposes to assistive technology.
+  const session = await page.context().newCDPSession(page);
+  const { nodes } = await session.send('Accessibility.getFullAXTree');
+  await session.detach();
+  const ids = nodes.filter(node => !node.ignored && node.role?.value === 'DisclosureTriangle')
+    .map(node => node.name?.value);
+  expect(ids).toContain('Node ID for GET /users · alias · L10');
+  expect(ids).toContain('Node ID for GET /users · list · L7');
+  await results.filter({ hasText: 'handler: alias' }).press('Enter');
+  await expect(diagram(page).getByRole('button', { name: 'GET /users · alias · L10 [endpoint]', exact: true })).toBeFocused();
   await expect(diagram(page).getByRole('button', { name: 'GET /users · alias · L10 [endpoint]', exact: true })).toBeInViewport();
   await expect(diagram(page).getByRole('button', { name: 'GET /users · list · L7 [endpoint]', exact: true })).toHaveCount(1);
   await page.getByText('Preview Markdown', { exact: true }).click();

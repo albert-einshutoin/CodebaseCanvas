@@ -36,7 +36,7 @@ export function NodeDetails({ details: d, graph, visibleIds, onNavigate, onSelec
     return <><button type="button" onClick={() => onNavigate(n.id)}>
       {navigationLabel(n, visibleIds, viewMode)}: {n.kind === 'endpoint' ? flowNodeName(n, index) : n.name}{kind ? ` (${kind})` : ''} [{n.kind}]
       <small>{sourcePosition(n)}</small>
-    </button><details><summary>Node ID</summary><code>{n.id}</code></details></>;
+    </button><details><summary aria-label={`Node ID for ${flowNodeName(n, index)}`}>Node ID</summary><code>{n.id}</code></details></>;
   }
   function targets(nodes: GraphNode[]) {
     return nodes.length ? <ul>{nodes.map(n => <li key={n.id}>{target(n)}</li>)}</ul> : <p>Not recorded in this snapshot.</p>;
@@ -48,7 +48,7 @@ export function NodeDetails({ details: d, graph, visibleIds, onNavigate, onSelec
         <ul>{rows.filter(r => r.edge.kind === kind).map(r => <li key={r.edge.id} className="relation-row" data-edge-id={r.edge.id}>
           <button type="button" className="relation-select" aria-pressed={edge?.id === r.edge.id} onClick={() => onSelectRelation(r.edge.id)}>Select relation: {description(r.edge)}</button>
           <strong>{r.label}</strong>{target(r.other)}
-          <details><summary>Canonical edge direction / ID</summary><p><code>{r.edge.from}</code> → {r.edge.kind} → <code>{r.edge.to}</code></p><p>{r.edge.id}</p></details>
+          <details><summary aria-label={`Canonical edge direction / ID for ${description(r.edge)}`}>Canonical edge direction / ID</summary><p><code>{r.edge.from}</code> → {r.edge.kind} → <code>{r.edge.to}</code></p><p>{r.edge.id}</p></details>
           <EvidenceList items={r.edge.evidence} label={`Edge evidence · ${description(r.edge)}`} />
         </li>)}</ul>
       </details>)}</section>;

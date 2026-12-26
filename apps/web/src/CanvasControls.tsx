@@ -1,3 +1,4 @@
+import { flowNodeName } from './flowGeometry';
 import { flowIndex } from './flowView';
 import { useMemo } from 'react';
 import type { SystemGraph } from './graph';
@@ -7,7 +8,8 @@ import { candidateDescription, defaultKinds, kindOptions, navigationLabel, searc
 type Props = { graph: SystemGraph; state: CanvasState; view: ViewProjection; neighborhood: Neighborhood; onChange: (action: CanvasAction) => void; searchOnly?: boolean };
 export function CanvasControls({ graph, state, view, neighborhood, onChange, searchOnly = false }: Props) {
   const index = useMemo(() => searchIndex(graph), [graph]);
-  const { nodes, memberships } = flowIndex(graph);
+  const flow = flowIndex(graph);
+  const { nodes, memberships } = flow;
   const results = useMemo(() => searchNodes(index, state.query), [index, state.query]);
   const anchor = nodes.get(state.neighborhoodAnchorId ?? '');
   return <><section className="view-controls" aria-label="Search, filters and dependency focus">
@@ -21,7 +23,7 @@ export function CanvasControls({ graph, state, view, neighborhood, onChange, sea
         {navigationLabel(node, view.visibleIds, searchOnly ? 'flow' : 'module')}: [{node.kind}] {node.name}
         <small>{candidateDescription(node, nodes)}</small>
         <small>{memberships.get(node.id)?.map(m => m.name).join(' · ')}</small>
-      </button><details><summary>Node ID</summary><code>{node.id}</code></details>
+      </button><details><summary aria-label={`Node ID for ${flowNodeName(node, flow)}`}>Node ID</summary><code>{node.id}</code></details>
     </li>)}</ul>}
     {!searchOnly && <details className="filter-disclosure"><summary>Kind filters within scope</summary><fieldset><legend>Visible node kinds</legend><div className="kind-options">{kindOptions.map(([kind, label]) => <label key={kind}>
       <input type="checkbox" checked={state.enabledKinds.has(kind)} onChange={event => {

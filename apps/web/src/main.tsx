@@ -1,4 +1,4 @@
-import demo from '../../../examples/nestjs-sample/expected-graph.json?raw';
+import demo from '../../../examples/nestjs-sample/expected-graph.json';
 import { useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
@@ -164,7 +164,7 @@ function App() {
         <p className="eyebrow">NestJS · Local code explorer</p>
         <h2>Trace an API from route to source.</h2>
         <p>Explore modules, follow dependencies and copy the evidence for a code change. Your graph stays in this browser.</p>
-        <button type="button" className="start-demo" onClick={() => void openGraph(new File([demo], 'nestjs-demo.json'), true)}>Try the NestJS sample <span aria-hidden="true">→</span></button>
+        <button type="button" className="start-demo" onClick={() => void openGraph(new File([JSON.stringify(demo)], 'nestjs-demo.json'), true)}>Try the NestJS sample <span aria-hidden="true">→</span></button>
         <p className="hint">A hand-authored demo. Start with <strong>POST /auth/login</strong>. No setup required.</p>
       </section>}
       <details open={state.kind !== 'loaded'} className="import-help"><summary>Open / replace local graph</summary>
