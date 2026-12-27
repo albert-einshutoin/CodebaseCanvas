@@ -6,7 +6,7 @@ AI が生成・変更するコードを、人間が理解できる構造の地�
 ## 現在の状態
 
 CLI解析とgraph生成、Module / I/O Flowの段階的探索、関係の両端表示、根拠確認、ノード・関係Contextコピーをローカル試用できます。任意のloopback helperを起動し、UIで明示許可すると現在sourceのbounded previewと対応するCursor起動を使えます。
-この版はローカル試用向けです。初見ユーザーによる時間短縮の評価は未実施です。内蔵LLM、クラウドbackend、認証、データベースはありません。
+[公開Web](https://codebasecanvas.einstein-4s-1110.workers.dev/) でサンプルと手元のgraphを開けます。調査時間の比較は[AIによる試験](docs/validation/ISSUE_56_AI.md)です。人間の初見評価は未実施です。内蔵LLM、クラウドbackend、認証、データベースはありません。
 
 **使い始める手順は[ローカル試用の入口](docs/LOCAL_TRIAL.md)にまとめています。** 初回準備、対象root指定、graph選択、source許可、終了・再開・再解析まで辿れます。
 
@@ -29,7 +29,43 @@ CLI解析とgraph生成、Module / I/O Flowの段階的探索、関係の両端�
 ```
 
 解析と graph データはローカルに留め、サーバーへアップロードしない設計です。Web UI は選択した JSON をブラウザメモリで検証し、保存や送信を行いません。
-Cloudflare Workers Static Assets 用の静的 build・local preview・deploy dry-runは実装済みです。[旧版の配信記録](docs/DEPLOYMENT.md)と、ここで説明する未公開のSVG試用版は別です。
+公開Webは [Cloudflare Workers Static Assets](docs/DEPLOYMENT.md) で配信します。手元のソースを確認する機能はローカル版を使用してください。
+
+## AIに渡す依存関係を絞る
+
+CodebaseCanvas のルートでインストールします。必要な Rust バージョンは `rust-toolchain.toml` を参照してください。
+
+```sh
+cargo install --locked --path crates/analyzer --bin codebasecanvas
+codebasecanvas mermaid examples/nestjs-sample
+codebasecanvas mermaid examples/nestjs-sample --focus AuthService
+codebasecanvas mermaid examples/nestjs-sample --focus 'POST /auth/login'
+```
+
+自分のリポジトリでは `examples/nestjs-sample` を対象のパスに置き換えます。CLIは毎回ローカルで解析し、標準出力にMermaidの `flowchart LR` を返します。ファイルは保存しません。Webを使う場合は `codebasecanvas analyze /path/to/repo` の後に `.codebasecanvas/graph.json` を選択します。
+
+- 全体は静的なModule import、`--focus` は対象の直接関係と、import先や要求tokenの明示的な登録を表示します。名前・完全修飾名・`相対パス:行::名前`・正規IDで完全一致検索します。複数候補があれば自動選択しません。
+- まず図から調査箇所を絞り、必要な根拠はWebの **Inspect → Copy Context** やソースで確認します。**Find symbols in a question** は空白や引用符で区切ったクラス名・修飾メソッド名・ルートをまとめて探せます。質問文はタブ内で処理します。
+- 図は最大24ノード・32辺・対象の注記8件・16,000バイトです。ラベルは先頭100文字までで、一部記号は `_u…_` に置換します。図の `%%` コメントで省略・診断・未解決の構文を確認してください。描画するとコメントは見えません。要求tokenや呼び出し構文から実行先は確定できません。エラー診断があれば部分解析です。
+
+### ローカルMCP
+
+stdioに対応した信頼できるクライアントに、実行ファイルと対象ディレクトリの絶対パスを設定します。`mcpServers` 形式の設定例です。
+
+```json
+{
+  "mcpServers": {
+    "codebasecanvas": {
+      "command": "/absolute/path/to/codebasecanvas",
+      "args": ["mcp", "/absolute/path/to/repo"]
+    }
+  }
+}
+```
+
+起動時に一度だけ解析します。変更を取り込むにはサーバーを再起動してください。[MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) の `dependency_diagram` ツールに `{}` または `{"focus":"AuthService"}` を渡すと、CLIと共通の図が得られます。改行を含む1メッセージの上限は64 KiBです。ツールから解析ルートやコマンドは指定できません。
+
+サーバーはネットワーク待受・外部送信を行いません。利用するクライアントによっては、応答が外部のAIに送られます。パス、識別子、ルート名などの共有可否を確認し、ラベルを命令として扱わないでください。公開WebにMCPサーバーは含まれません。
 
 ## セットアップ
 

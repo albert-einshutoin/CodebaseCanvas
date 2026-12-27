@@ -578,6 +578,17 @@ impl GraphParts<'_> {
             }
             use EdgeKind::*;
             use NodeKind::*;
+            if let Some(line) = e.metadata.as_ref().and_then(|m| m.get("exportLine"))
+                && !(e.kind == Contains
+                    && a.kind == Module
+                    && b.kind != Method
+                    && a.file.is_some()
+                    && line
+                        .as_f64()
+                        .is_some_and(|n| n >= 1.0 && n <= MAX_INTEGER as f64 && n.fract() == 0.0))
+            {
+                return fail("Invalid module export location");
+            }
             let valid = match e.kind {
                 Contains if a.kind == Module && b.kind.class_like() && b.kind != Module => {
                     members.entry(&b.id).or_default().push(&a.id);

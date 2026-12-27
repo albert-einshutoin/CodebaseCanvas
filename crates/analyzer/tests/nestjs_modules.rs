@@ -236,6 +236,22 @@ fn local_membership_exports_duplicates_and_order_are_static() {
         .map(|(a, b)| (a.into(), b.into()))
         .collect()
     );
+    let registration = |owner| {
+        g.edges
+            .iter()
+            .find(|e| e.from == node(&g, owner).id && e.to == node(&g, "Shared").id)
+            .unwrap()
+    };
+    assert_eq!(
+        registration("A").metadata.as_ref().unwrap()["exportLine"],
+        5
+    );
+    assert!(
+        registration("B")
+            .metadata
+            .as_ref()
+            .is_none_or(|m| !m.contains_key("exportLine"))
+    );
     assert_eq!(node(&g, "Shared").parent_id, None);
     assert_eq!(node(&g, "Solo").parent_id, Some(node(&g, "A").id.clone()));
     assert_eq!(node(&g, "ExportOnly").parent_id, None);

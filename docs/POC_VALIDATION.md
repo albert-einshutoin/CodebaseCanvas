@@ -120,6 +120,10 @@ Status: **TECHNICAL_AUDIT_RECORDED / HUMAN_NOT_RUN**。#30最終Decision: **NOT_
 
 Phase A の「#17 未接続」「本番 analyze 非0」は固定アプリ `e0a139a6c498ddccc7fb0ba18c74c69beb73935f` について計画した時点の記述であり、最新 main の仕様ではない。今回、Phase A の固定アプリ・課題・正解を差し替えず、#30 の GitHub checkbox や Decision も変更しない。
 
+## #56 の別試験
+
+[AIによる調査時間とMermaid入力長の比較](validation/ISSUE_56_AI.md) は人間の参加者を含まず、#30の正式判定には算入しない。
+
 ## 実 repo 人間評価の準備キット（2026-10-11 JST）
 
 **B-prep-1 / READY_FOR_REVIEW / Execution approval PENDING**。この追加工程は評価準備の完成に限定する。人間 UX・source-first 比較は **NOT_RUN / 参加者0名**、得点・時間・回答欄は空欄。#30 全体は **NOT_COMPLETE / 正式 Decision NOT_EVALUATED**、REVISE 案は未承認のまま。

@@ -178,11 +178,34 @@ test('current CLI graph loads into bounded navigation and supports search, evide
   expect(copied).toContain('TokenRepository');
   expect(copied).toContain(graph.metadata.analyzedAt);
   expect(copied).toContain(graph.metadata.analyzerVersion.replaceAll('.', '\\.'));
+  expect(copied).toContain('## Coverage at a glance');
+  expect(copied).toContain('Graph-wide: parsed_named_class_methods / same_class_only, 7 skipped calls.');
   expect(copied).toContain('Analysis scope / unknown');
   expect(copied).toMatch(/unsupported.*call.*injected.*receiver/);
   expect(copied).toContain('Selected node + included methods: diagnostics=1; skipped call sites=1');
   expect(copied).toContain('confirmed means a stated static fact');
   expect(Array.from(copied).length).toBeLessThanOrEqual(32_000);
+  expect(rejected).toEqual([]);
+});
+
+test('question search shows local evidence and resets with the graph', async ({ page }) => {
+  const rejected = await guardNetwork(page);
+  await page.goto('/');
+  await importGraph(page);
+  const summary = page.getByText('Find symbols in a question');
+  await summary.click();
+  const input = page.getByLabel('Question or issue text');
+  await input.fill('Inspect AuthService and GET /users');
+  await page.getByRole('button', { name: 'Find static evidence' }).click();
+  const result = page.getByRole('region', { name: 'Question evidence' });
+  await expect(result).toContainText('3 exact matches');
+  await expect(result).toContainText('Requested token');
+  await expect(result).toContainText('TokenRepository');
+  await result.getByRole('button', { name: /Inspect AuthService/ }).click();
+  await expect(page.getByRole('heading', { name: 'AuthService', exact: true })).toBeVisible();
+  await importGraph(page);
+  await expect(input).toHaveValue('');
+  await expect(result).toHaveCount(0);
   expect(rejected).toEqual([]);
 });
 

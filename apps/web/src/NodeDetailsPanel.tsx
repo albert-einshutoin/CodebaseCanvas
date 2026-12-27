@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { flowIndex } from './flowView';
 import { flowNodeName } from './flowGeometry';
 import { observationLabel, nodeIdentityDetails, type Diagnostic, type Evidence, type GraphEdge, type GraphNode, type SystemGraph } from './graph';
+import { Investigation } from './Investigation';
 import { CopyContext } from './CopyContext';
 import { SourceLocation } from './SourceInspection';
 import { navigationLabel } from './canvasView';
@@ -44,7 +45,7 @@ export function NodeDetails({ details: d, graph, visibleIds, onNavigate, onSelec
   function relations(title: string, rows: NodeDetailsModel['incoming']) {
     const kinds = [...new Set(rows.map(r => r.edge.kind))];
     return <section><h3>{title}</h3>{!rows.length && <p>Not recorded in this snapshot.</p>}{kinds.map(kind =>
-      <details key={kind} open><summary>{kind} ({rows.filter(r => r.edge.kind === kind).length})</summary>
+      <details key={kind} open><summary>{kind === 'contains' ? 'Registration / ownership' : kind} ({rows.filter(r => r.edge.kind === kind).length})</summary>
         <ul>{rows.filter(r => r.edge.kind === kind).map(r => <li key={r.edge.id} className="relation-row" data-edge-id={r.edge.id}>
           <button type="button" className="relation-select" aria-pressed={edge?.id === r.edge.id} onClick={() => onSelectRelation(r.edge.id)}>Select relation: {description(r.edge)}</button>
           <strong>{r.label}</strong>{target(r.other)}
@@ -75,12 +76,16 @@ export function NodeDetails({ details: d, graph, visibleIds, onNavigate, onSelec
       <h2>{d.node.name}</h2><p>Kind: {d.node.kind}{d.methodKind && ` (${d.methodKind})`}</p>
       {d.node.qualifiedName && <p>{d.node.qualifiedName}</p>}
       <p>{sourcePosition(d.node)}</p><SourceLocation value={d.node} label={`Declaration: ${d.node.name}`} /><details><summary>Canonical node ID</summary><code>{d.node.id}</code></details>
+      <Investigation graph={graph} details={d} />
       {!!d.sites.length && <section className="observations"><h3>Check next · source observations</h3>
         <p>Recorded syntax only. A request does not establish the runtime target.</p>
         <ul>{d.sites.map((site, i) => {
           const owner = nodes.get(site.nodeId)!;
           const position = { file: owner.file, line: site.line };
+          const reasons = (index.diagnostics.get(site.nodeId) ?? []).filter(item =>
+            item.file === owner.file && item.line === site.line);
           return <li key={i}><strong>{owner.name}</strong> · {observationLabel(site)}
+            {reasons.map((r, j) => <p key={j} className="observation-reason">{r.code} · {r.message}</p>)}
             <small>{sourcePosition(position)}</small><SourceLocation value={position} label={`${owner.name} · line ${site.line}`} />
           </li>;
         })}</ul></section>}

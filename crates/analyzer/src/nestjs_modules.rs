@@ -77,6 +77,18 @@ impl ModuleFindings {
             {
                 return Err("Module finding requires an existing module declaration".into());
             }
+            // Only annotate an existing registration. An export alone is not membership.
+            let mut exports = BTreeMap::new();
+            for entry in &module.entries {
+                if entry.field == ModuleField::Exports
+                    && let Ok(id) = &entry.target
+                {
+                    exports
+                        .entry(id)
+                        .and_modify(|line: &mut u64| *line = (*line).min(entry.site.line))
+                        .or_insert(entry.site.line);
+                }
+            }
             for entry in &module.entries {
                 let Ok(target) = &entry.target else { continue };
                 if builder
@@ -105,7 +117,13 @@ impl ModuleFindings {
                         end_line: None,
                         confidence: Confidence::Confirmed,
                     }],
-                    metadata: None,
+                    metadata: if kind == EdgeKind::Contains {
+                        exports.get(target).map(|line| {
+                            serde_json::Map::from_iter([("exportLine".into(), (*line).into())])
+                        })
+                    } else {
+                        None
+                    },
                 });
             }
         }

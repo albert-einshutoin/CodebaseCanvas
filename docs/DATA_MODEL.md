@@ -149,7 +149,7 @@ Class-like means module, controller, service, repository, or class. These are so
 | `depends_on` | Endpoint → Method | Declared route handler, owned by the exposing Controller |
 | `reads` / `writes` | Repository/Service → Database model | Reserved vocabulary; v0.1 validators reject both relations |
 
-Endpoint metadata requires `httpMethod`, normalized `path`, and `controllerMethodId`. Exactly one Controller exposes an endpoint and exactly one handler edge points to that method. Module exports remain resolver findings; they are not represented as `contains` or imports.
+Endpoint metadata requires `httpMethod`, normalized `path`, and `controllerMethodId`. Exactly one Controller exposes an endpoint and exactly one handler edge points to that method. Module exports never create membership or imports. An existing registration can carry an export location as described below.
 
 ### DI token boundary
 
@@ -163,6 +163,7 @@ The PoC does not derive `calls` from DI edges. Injected-receiver calls contribut
 
 - Keep one node per source declaration. Role classification changes `kind`, not identity.
 - Preserve all explicit Module → declaration membership edges.
+- A Module → registered declaration `contains` edge may include `metadata.exportLine` when the same target is explicitly listed in the same module's static exports. This positive safe integer is the first matching line in the source Module's file. A file is required. The field is invalid on all other edges. An export alone adds no edge. Absence carries no assertion about visibility or runtime resolution.
 - Set a class-like node's `parentId` to its containing Module only when exactly one distinct Module registers it. With zero or multiple memberships, omit it and show the node outside module groups; retain all membership edges in details.
 - A Method's parent is its owning declaration; an Endpoint's parent is its exposing Controller. Module import edges never set display parents.
 - `parentId` is a display/lexical hierarchy, not a replacement for membership edges. It must exist, cannot refer to itself, and cannot form a cycle.
