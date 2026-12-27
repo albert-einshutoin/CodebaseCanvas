@@ -39,6 +39,8 @@ CodebaseCanvas のルートでインストールします。必要な Rust バ�
 cargo install --locked --path crates/analyzer --bin codebasecanvas
 codebasecanvas mermaid examples/nestjs-sample
 codebasecanvas mermaid examples/nestjs-sample --focus AuthService
+codebasecanvas mermaid examples/nestjs-sample --focus AuthController --view summary
+codebasecanvas mermaid examples/nestjs-sample --focus AuthService --view impact
 codebasecanvas mermaid examples/nestjs-sample --focus 'POST /auth/login'
 ```
 
@@ -47,6 +49,16 @@ codebasecanvas mermaid examples/nestjs-sample --focus 'POST /auth/login'
 - 全体は静的なModule import、`--focus` は対象の直接関係と、import先や要求tokenの明示的な登録を表示します。名前・完全修飾名・`相対パス:行::名前`・正規IDで完全一致検索します。複数候補があれば自動選択しません。
 - まず図から調査箇所を絞り、必要な根拠はWebの **Inspect → Copy Context** やソースで確認します。**Find symbols in a question** は空白や引用符で区切ったクラス名・修飾メソッド名・ルートをまとめて探せます。質問文はタブ内で処理します。
 - 図は最大24ノード・32辺・対象の注記8件・16,000バイトです。ラベルは先頭100文字までで、一部記号は `_u…_` に置換します。図の `%%` コメントで省略・診断・未解決の構文を確認してください。描画するとコメントは見えません。要求tokenや呼び出し構文から実行先は確定できません。エラー診断があれば部分解析です。
+
+### クラス名が分かる質問の先読み
+
+`brief` は標準入力の質問とローカルMCPで取得した図を一緒に標準出力へ書き出します。質問ごとに同じ実行ファイルの `mcp` を子プロセスとして起動し、stdioで `dependency_diagram` を1回呼びます。モデル呼び出しや外部送信は行いません。対話の途中でツールを選ぶ往復を省きたい場合に使います。
+
+```sh
+printf '%s\n' 'AuthService の直接の依存を行番号付きで教えて' | codebasecanvas brief examples/nestjs-sample
+```
+
+対象プロジェクトのルートで、上記のディレクトリを `.` に変えて実行します。内容と共有先を確認し、出力を新しいCodexまたはClaude Codeの入力に貼り付けてください。対象は `Controller`、`Service`、`Repository`、`Module` で終わる1種類のASCII識別子です。複数候補やそれ以外の名前では `--focus` で1件を指定します。未解決・曖昧な対象、空入力や16 KiBを超える質問はエラーになります。クラスをまたぐ調査や連続した質問では下記のMCPを利用できます。
 
 ### ローカルMCP
 
@@ -63,7 +75,19 @@ stdioに対応した信頼できるクライアントに、実行ファイルと
 }
 ```
 
-起動時に一度だけ解析します。変更を取り込むにはサーバーを再起動してください。[MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) の `dependency_diagram` ツールに `{}` または `{"focus":"AuthService"}` を渡すと、CLIと共通の図が得られます。改行を含む1メッセージの上限は64 KiBです。ツールから解析ルートやコマンドは指定できません。
+[MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) の `dependency_diagram` を使います。1行の宣言位置が既知ならその行を直接読みます。複数の関係を追うときは下表の入力で調べ、必要な宣言と行番号が揃えばそのまま引用し、不足分だけソースで確認します。Webの **Inspect → Investigate with local MCP** には、Controller、Service、Repositoryの正規IDを使う入力例があります。
+
+| 調べたいこと | MCP入力 |
+|---|---|
+| Module間のimport | `{}` |
+| 静的ルート、ハンドラ、コンストラクタ引数と型、登録・公開の宣言 | `{"focus":"AuthController"}` |
+| 直接の依存元や登録元 | `{"focus":"AuthService","view":"impact"}` |
+| 従来の隣接関係と登録先 | `{"focus":"AuthService","view":"graph"}` |
+| 編集後に同じルートから再取得 | `{"focus":"AuthService","refresh":true}` |
+
+CLIの既定は `graph`、MCPの既定は `summary`。指定したController、Service、Repositoryを要約し、その他の対象は隣接関係を表示します。`impact` は直接入辺のみを対象にします。型引数を省いた型名と `this.x.y` は構文上の観測です。明示した `exports: []` は空と記載します。記載のない公開関係、実際に注入される実装、実行時の経路は未確定です。行番号は宣言元の相対ファイル内で1始まりです。エスケープ・省略されたラベルは原文で確認してください。
+
+起動時の解析結果をプロセス内で再利用します。変更後はUnixで `refresh: true` を指定するか、サーバーを再起動してください。Unixでは起動時のディレクトリを保持し、更新の前後に実体を照合します。同一ユーザーが同時に行うファイル移動の隔離は提供しません。更新時にはファイルを再検出して内容を照合し、パスと指紋が一致するファイルのResolverの構文・束縛情報を再利用します。ファイル間の解決と各認識器、graph検証は毎回やり直します。更新失敗時は古い結果を破棄します。改行を含む1メッセージの上限は64 KiBです。ツールから解析ルートやコマンドは指定できません。
 
 サーバーはネットワーク待受・外部送信を行いません。利用するクライアントによっては、応答が外部のAIに送られます。パス、識別子、ルート名などの共有可否を確認し、ラベルを命令として扱わないでください。公開WebにMCPサーバーは含まれません。
 
