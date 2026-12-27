@@ -317,6 +317,12 @@ fn mermaid_confines_graph_data_to_plain_labels_and_reports_limits() {
     assert!(result.contains("edges omitted 17"), "{result}");
     assert!(result.contains("hostile_u5d__u25__u25__u3c_tag_u3e_"));
     assert!(!result.contains("<tag>"));
+    fs::write(repo.0.join("broken.ts"), "class Broken {").unwrap();
+    let partial = cli(&["mermaid", repo.0.to_str().unwrap(), "--focus", "Many"]);
+    let text = String::from_utf8(partial.stdout).unwrap();
+    assert!(partial.status.success() && text.contains("edges omitted 18"));
+    assert!(text.contains("UNKNOWN snapshot"));
+    assert_eq!(text.matches("[\"").count(), 24);
 }
 
 #[test]
@@ -557,4 +563,242 @@ fn brief_uses_the_stdio_summary_and_refuses_to_guess() {
         assert!(!out.status.success() && out.stdout.is_empty(), "{invalid}");
     }
     assert!(!repo.output().exists());
+}
+
+#[test]
+fn gaps_stay_local_and_rails_is_never_silently_empty() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::create_dir(repo.0.join("config")).unwrap();
+    fs::write(
+        repo.0.join("config/routes.rb"),
+        b"get '/secret', to: 'private#index'",
+    )
+    .unwrap();
+    let out = repo.run();
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("Rails routes")
+    );
+    let g = repo.graph();
+    assert!(g.nodes.is_empty() && g.edges.is_empty());
+    assert!(
+        g.diagnostics
+            .iter()
+            .any(|d| d.code == "unsupported_rails_routes"
+                && d.file.as_deref() == Some("config/routes.rb"))
+    );
+    let out = cli(&["mermaid", path]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("Rails routes"));
+    fs::write(
+        repo.0.join("app.ts"),
+        "import {Injectable, Controller, Get} from '@nestjs/common';
+        @Injectable() class MixedService { work(key:string){ this[key](); this[key](); } }
+        @Controller('api') class ApiController {
+            @Get('good') good() {}
+            @Get('bad') bad(key:string) { this[key](); }
+        }
+        import { A, B, C, D, E } from './missing';",
+    )
+    .unwrap();
+    fs::write(repo.0.join("broken.ts"), "class Broken {").unwrap();
+    for view in ["summary", "graph", "impact"] {
+        for (name, expected, skipped) in [
+            ("MixedService", 2, 2),
+            ("GET /api/bad", 5, 1),
+            ("GET /api/good", 0, 0),
+        ] {
+            let out = cli(&["mermaid", path, "--focus", name, "--view", view]);
+            assert!(out.status.success());
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                text.lines().any(|line| line.starts_with("  coverage[")
+                    && line.contains("UNKNOWN snapshot")
+                    && line.contains("Rails routes")
+                    && line.contains("TS_PARSE_ERROR broken.ts")),
+                "{text}"
+            );
+            assert!(!text.contains("secret"));
+            if expected == 0 {
+                assert!(!text.contains("UNKNOWN focus"), "{text}");
+                assert!(text.contains("UNKNOWN file only"), "{text}");
+            } else {
+                assert!(text.contains(&format!("UNKNOWN focus unsupported_call_computed_target app.ts:{expected} / {skipped} skipped")), "{text}");
+                assert!(
+                    text.lines().any(|s| s.starts_with("  n0[")
+                        && s.contains("UNKNOWN focus unsupported_call_computed_target")),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn prompt_hook_is_opt_in_scoped_and_never_replaces_settings() {
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use std::process::Stdio;
+    let repo = Repo::new();
+    let project = repo.0.join("trusted folder");
+    fs::create_dir(&project).unwrap();
+    let path = project.to_str().unwrap();
+    fs::write(
+        project.join("app.ts"),
+        "import {Controller,Get} from '@nestjs/common';
+         @Controller('api') class ApiController { @Get('go') run(k:string) {this[k]()} }",
+    )
+    .unwrap();
+    for (client, file) in [
+        ("codex", ".codex/hooks.json"),
+        ("claude", ".claude/settings.local.json"),
+    ] {
+        let dest = project.join(file);
+        let preview = cli(&["init", path, "--client", client]);
+        assert!(
+            preview.status.success() && !dest.exists(),
+            "{:?}",
+            preview.stderr
+        );
+        let install = || cli(&["init", path, "--client", client, "--write"]);
+        let result = install();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        assert_eq!(fs::read(&dest).unwrap(), preview.stdout);
+        let config: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+        let cmd = config["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let auto = cli(&["init", path, "--client", client, "--auto"]);
+        let config: serde_json::Value = serde_json::from_slice(&auto.stdout).unwrap();
+        let auto_cmd = config["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let run = |command: &str, cwd: &Path, prompt: &str| {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", command])
+                .current_dir(&project)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let event = serde_json::json!({"hook_event_name":"UserPromptSubmit","cwd":cwd,"prompt":prompt,"session_id":"do-not-return"});
+            writeln!(child.stdin.take().unwrap(), "{event}").unwrap();
+            child.wait_with_output().unwrap()
+        };
+        for prompt in [
+            "ApiController check do-not-return",
+            "「GET /api/go」を調べて do-not-return",
+        ] {
+            let out = run(auto_cmd, &project, prompt);
+            assert!(out.status.success(), "{:?}", out.stderr);
+            let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let hook = &result["hookSpecificOutput"];
+            assert_eq!(hook["hookEventName"], "UserPromptSubmit");
+            let context = hook["additionalContext"].as_str().unwrap();
+            assert!(
+                context.contains("GET /api/go")
+                    && context.contains("unsupported_call_computed_target")
+                    && !context.contains("do-not-return"),
+                "{context}"
+            );
+        }
+        let explicit = run(cmd, &project, "cbc ApiController を調べて");
+        assert!(
+            explicit.status.success()
+                && String::from_utf8_lossy(&explicit.stdout).contains("flowchart")
+        );
+        let skip = run(cmd, &project, "ApiController を翻訳して");
+        assert!(skip.status.success() && skip.stdout.is_empty());
+        let skip = run(auto_cmd, &project, "Write some prose");
+        assert!(skip.status.success() && skip.stdout.is_empty());
+        let wrong = run(auto_cmd, &repo.0, "ApiController");
+        assert!(!wrong.status.success() && wrong.stdout.is_empty());
+        for question in [
+            "MissingService",
+            "external.ApiController",
+            "ApiController OtherModule",
+            "GET /api/go?token=x",
+        ] {
+            let out = run(auto_cmd, &project, question);
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                out.status.success() && text.contains("unknown") && !text.contains("flowchart"),
+                "{text}"
+            );
+        }
+        fs::create_dir_all(project.join("config")).unwrap();
+        fs::write(project.join("config/routes.rb"), "get '/beta'").unwrap();
+        let rails = run(auto_cmd, &project, "GET /beta");
+        assert!(
+            rails.status.success()
+                && String::from_utf8_lossy(&rails.stdout)
+                    .contains("Rails routes in config/routes.rb")
+        );
+        fs::write(&dest, "{}").unwrap();
+        assert!(!install().status.success());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "{}");
+    }
+    symlink(&project, repo.0.join(".codex")).unwrap();
+    assert!(
+        !cli(&[
+            "init",
+            repo.0.to_str().unwrap(),
+            "--client",
+            "codex",
+            "--write"
+        ])
+        .status
+        .success()
+    );
+    assert!(!project.join("hooks.json").exists());
+    assert!(!project.join(".codebasecanvas").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn default_mcp_request_sees_edits_and_discards_failed_snapshots() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let repo = Repo::new();
+    let file = repo.0.join("service.ts");
+    fs::write(&file, "class BeforeService {}").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codebasecanvas"))
+        .arg("mcp")
+        .arg(&repo.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    writeln!(input, "{}", json!({"id":1, "jsonrpc":"2.0", "method":"initialize", "params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})).unwrap();
+    assert!(lines.next().unwrap().unwrap().contains("serverInfo"));
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    let mut call = |args: Value| {
+        writeln!(input,"{}",json!({"id":2, "jsonrpc":"2.0","method":"tools/call","params":{"name":"dependency_diagram","arguments":args}})).unwrap();
+        let response: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        response["result"]["isError"].as_bool().unwrap()
+    };
+    assert!(!call(json!({"focus":"BeforeService"})));
+    fs::write(&file, "class AfterService {}").unwrap();
+    assert!(!call(json!({"focus":"BeforeService","refresh":false})));
+    assert!(!call(json!({"focus":"AfterService"})));
+    assert!(call(json!({"focus":"BeforeService"})));
+    fs::write(&file, [0xff]).unwrap();
+    assert!(call(json!({"focus":"AfterService"})));
+    assert!(call(json!({"focus":"AfterService","refresh":false})));
+    fs::write(&file, "class RestoredService {}").unwrap();
+    assert!(!call(json!({"focus":"RestoredService"})));
+    drop(input);
+    assert!(child.wait().unwrap().success());
 }

@@ -25,6 +25,21 @@ function Diagnostics({ items }: { items: Diagnostic[] }) {
   </li>)}</ul> : <p>No diagnostics recorded in this snapshot for this scope.</p>;
 }
 
+function Unknowns({ details }: { details: NodeDetailsModel }) {
+  const issues = details.diagnostics.concat(details.relatedDiagnostics.flatMap(group => group.diagnostics))
+    .filter(d => d.severity !== 'info');
+  const file = details.fileDiagnostics.find(d => d.severity !== 'info');
+  if (!issues.length && !file) return null;
+  return <section className="observations" aria-label="What remains unknown">
+    <h3>What remains unknown</h3>
+    {issues.slice(0, 2).map((d, i) => <p key={i}>{d.message} <strong>{sourcePosition(d)}</strong>
+      {d.skippedCount !== undefined && <> · {d.skippedCount} skipped</>}</p>)}
+    {issues.length > 2 && <p>{issues.length - 2} more in Related unknown / diagnostics.</p>}
+    {file && <p>Same file, attribution unknown · {file.message} {sourcePosition(file)}</p>}
+    <p>A missing edge cannot rule out a dependency. Check the source at the indicated locations.</p>
+  </section>;
+}
+
 type Props = { details: NodeDetailsModel | undefined; graph: SystemGraph; visibleIds: ReadonlySet<string>; onNavigate: (id: string) => void; onSelectRelation: (id: string) => void; onClose: () => void; viewMode?: 'module' | 'flow'; inspectRequest?: number; onReturn?: () => void; edge?: GraphEdge; copyKey: string };
 export function NodeDetails({ details: d, graph, visibleIds, onNavigate, onSelectRelation, onClose, viewMode = 'module', inspectRequest = 0, onReturn, edge, copyKey }: Props) {
   const panel = useRef<HTMLElement>(null);
@@ -76,6 +91,7 @@ export function NodeDetails({ details: d, graph, visibleIds, onNavigate, onSelec
       <h2>{d.node.name}</h2><p>Kind: {d.node.kind}{d.methodKind && ` (${d.methodKind})`}</p>
       {d.node.qualifiedName && <p>{d.node.qualifiedName}</p>}
       <p>{sourcePosition(d.node)}</p><SourceLocation value={d.node} label={`Declaration: ${d.node.name}`} /><details><summary>Canonical node ID</summary><code>{d.node.id}</code></details>
+      <Unknowns details={d} />
       <Investigation graph={graph} details={d} />
       {!!d.sites.length && <section className="observations"><h3>Check next · source observations</h3>
         <p>Recorded syntax only. A request does not establish the runtime target.</p>

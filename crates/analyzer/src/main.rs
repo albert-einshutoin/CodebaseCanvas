@@ -1,5 +1,6 @@
 mod brief;
 mod cli;
+mod hook;
 mod mcp;
 mod mermaid;
 mod output;
@@ -16,8 +17,19 @@ fn main() -> ExitCode {
     let Some(path) = arguments.get_one::<std::path::PathBuf>("repository") else {
         return ExitCode::FAILURE;
     };
-    if matches!(command, "mermaid" | "mcp" | "brief") {
+    if matches!(command, "mermaid" | "mcp" | "brief" | "hook" | "init") {
         let result = RepositoryRoot::open(path).and_then(|root| {
+            if command == "init" {
+                return hook::init(
+                    root.path(),
+                    arguments.get_one::<String>("client").expect("required"),
+                    arguments.get_flag("write"),
+                    arguments.get_flag("auto"),
+                );
+            }
+            if command == "hook" {
+                return hook::run(root.path(), arguments.get_flag("auto"));
+            }
             if command == "brief" {
                 return brief::run(
                     root.path(),
@@ -35,7 +47,8 @@ fn main() -> ExitCode {
                     .get_one::<String>("view")
                     .map(String::as_str)
                     .unwrap_or("graph"),
-            )?;
+            )
+            .map_err(|failure| failure.message)?;
             std::io::stdout()
                 .lock()
                 .write_all(diagram.as_bytes())
@@ -72,6 +85,14 @@ fn main() -> ExitCode {
             );
             if summary.errors > 0 {
                 println!("Partial analysis: error diagnostics are present; see graph.json");
+            }
+            if summary.rails_unknown {
+                println!("{}", codebasecanvas_analyzer::discovery::RAILS_NOTICE);
+            }
+            if summary.typescript_sources == 0 && summary.prisma_schemas == 0 {
+                println!(
+                    "Unknown: no supported TypeScript or Prisma inputs. An empty graph cannot establish absence of dependencies."
+                );
             }
             println!("Output: {}", summary.path.display());
             println!(
