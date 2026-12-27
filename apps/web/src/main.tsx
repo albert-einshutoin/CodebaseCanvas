@@ -11,6 +11,7 @@ import { directNeighborhood } from './canvasView';
 import { ScopeBreadcrumb, ScopeNavigation } from './ScopeNavigation';
 import { componentKinds, projectNavigation, scopeKey, scopeLabel } from './navigation';
 import { FlowView, type DiagramReturnRequest } from './FlowDiagram';
+import { TaskLookup } from './TaskLookup';
 import { flowIndex, initialFlowState, projectFlow, projectRelation, transitionFlowState, type FlowAction } from './flowView';
 import { initialCanvasState, transitionCanvasState, type CanvasAction } from './canvasState';
 import { readGraphFile, type SystemGraph } from './graph';
@@ -171,10 +172,11 @@ function App() {
         <label htmlFor="graph-file">Choose graph.json</label>
         <input id="graph-file" type="file" accept=".json,application/json" onChange={event => void handleFileChange(event)} />
         <details className="setup"><summary>Analyze your own project</summary>
-          <p>From a CodebaseCanvas checkout with Rust installed, run</p>
+          <p>First add <code>.codebasecanvas/</code> to the target repository’s <code>.gitignore</code>. From a CodebaseCanvas checkout with Rust installed, run</p>
           <pre>cargo run --locked -p codebasecanvas-analyzer -- analyze "&lt;absolute repository path&gt;"</pre>
           <p>Choose <code>&lt;repo&gt;/.codebasecanvas/graph.json</code> above. On macOS, press ⌘⇧G in the file picker to enter the path.</p>
-          <p>Keep <code>.codebasecanvas/</code> out of Git. This file contains project structure, dependency names and file fingerprints. Re-run analysis after changes.</p>
+          <p>This file contains structure, names and file fingerprints. Re-run after changes.</p>
+          <p>For a smaller AI input, use the same CLI with <code>mermaid &lt;repo&gt; --focus &quot;ClassName&quot;</code>. Inspect labels and file paths before sharing.</p>
           <p>For source previews, follow <code>docs/LOCAL_TRIAL.md</code> to start the optional local helper. Permission is scoped to that session.</p>
         </details>
       </details>
@@ -201,6 +203,8 @@ function App() {
             <button type="button" aria-pressed={mode === 'flow'} onClick={() => changeMode('flow')}>I/O Flow View</button>
             {mode === 'module' && selectedNode?.kind === 'endpoint' && <button type="button" onClick={openEndpointInFlow}>Open selected endpoint in Flow</button>}
           </div>
+          <TaskLookup key={canvasState.generation} graph={state.graph}
+            select={node => changeCanvas({ type: 'navigate', id: node.id, generation: canvasState.generation })} />
           <div className="graph-workspace flow-workspace">
           <div className="exploration-controls" hidden={relationOriginEdgeId !== null}>
           <CanvasControls searchOnly={mode === 'flow'} graph={state.graph} state={{ ...canvasState, selectedNodeId: selectedId }} view={activeView!} neighborhood={neighborhood} onChange={changeCanvas} />

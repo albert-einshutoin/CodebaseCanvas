@@ -148,6 +148,9 @@ export function graphSemanticError(g: Pick<SystemGraph, 'metadata' | 'nodes' | '
     if (!a || !b) return `Dangling edge: ${e.id}`;
     if (edgeIds.has(e.id) || e.id !== canonicalId('edge', e.from, e.kind, e.to)) return `Invalid or duplicate edge ID: ${e.id}`;
     edgeIds.add(e.id);
+    const exported = e.metadata?.exportLine;
+    if (exported !== undefined && (e.kind !== 'contains' || a.kind !== 'module' || !a.file || b.kind === 'method'
+      || typeof exported !== 'number' || !Number.isSafeInteger(exported) || exported < 1)) return 'Invalid module export location';
     let valid = false;
     switch (e.kind) {
       case 'contains':

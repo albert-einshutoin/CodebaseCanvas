@@ -7,6 +7,22 @@ const NOTICE_RESERVE = 6500;
 export const codePoints = (text: string) => Array.from(text).length;
 type Omission = { section: string; candidates: number; included: number; items: number; nodes: number; characters: number };
 
+function exportLocation(edge: GraphEdge, refs: Map<string, string>) {
+  const line = edge.metadata?.exportLine;
+  return line === undefined ? '' : `; exports in ${refs.get(edge.from)} file at line=${line}`;
+}
+
+function withSummary(markdown: string, omissions: Omission[], shortened: number, scope: string) {
+  const omitted = omissions.filter(row => row.included < row.candidates)
+    .map(row => `${row.section} ${row.candidates - row.included}`);
+  // Insert at the first fixed heading, never at a location selected by graph data.
+  const at = markdown.indexOf('\n## Snapshot\n');
+  const summary = `\n## Coverage at a glance\n${scope}\nOmitted rows by section: ${omitted.join('; ') || 'none'}. Shortened fields: ${shortened}. See Truncation for counts and limits.\n`;
+  const result = markdown.slice(0, at) + summary + markdown.slice(at);
+  if (codePoints(result) > CONTEXT_LIMITS.codePoints) throw new Error('Context exceeds its output budget.');
+  return result;
+}
+
 /** Graph data is quoted, single-line and escaped, never interpreted as template syntax. */
 function field(value: string, shortened: () => void, limit = 160) {
   const points = Array.from(value);
@@ -85,7 +101,7 @@ export function generateContextMarkdown(input: unknown, id: string | null) {
   }
   for (const group of context.sections) section(group.key, group.title, group.items, item => item.nodes.map(n => n.id), item =>
     `${item.label}: ${item.nodes.map(n => admittedNodes.has(n.id) ? refs.get(n.id) : describe(n)).join(' | via ')}${item.edges.length ? '; original edges: ' : ''}`
-      + item.edges.map(e => `${edgeRefs.get(e.id)} (${refs.get(e.from)} -> ${e.kind} -> ${refs.get(e.to)}; edge evidence confidences=${evidenceConfidences(e.evidence)};)`).join(' | '),
+      + item.edges.map(e => `${edgeRefs.get(e.id)} (${refs.get(e.from)} -> ${e.kind} -> ${refs.get(e.to)}; edge evidence confidences=${evidenceConfidences(e.evidence)}${exportLocation(e, refs)};)`).join(' | '),
     item => { for (const e of item.edges) admittedEdges.add(e.id); });
 
   const includedNodes = orderedNodes.filter(n => admittedNodes.has(n.id));
@@ -113,6 +129,7 @@ export function generateContextMarkdown(input: unknown, id: string | null) {
   budget = bodyLimit;
   section('edgeEvidence', 'Edge relationship evidence (each path leg remains separate)', edgeEvidence, () => [], renderEvidence);
   section('nodeEvidence', 'Node declaration evidence', nodeEvidence, () => [], renderEvidence);
+  const beforeLookups = shortenedFields;
   // Leave half the remaining lookup space for edges on dense components.
   budget = Math.floor((bodyLimit + codePoints(markdown)) / 2);
   section('nodeIds', 'Canonical node IDs', includedNodes.filter(n => n.id !== selected.id), () => [],
@@ -137,7 +154,8 @@ export function generateContextMarkdown(input: unknown, id: string | null) {
     + `Tool notice: ${admittedNodes.size - 1} distinct related node IDs included (maximum 200; selected component excluded; intermediate nodes included). Maximum 50 items per fixed section. Omission priority: section item limit, then distinct node limit, then character budget; each omitted item counted once.\n`
     + omissions.filter(o => o.candidates > 0).map(o => `- ${o.section}: candidates=${o.candidates}; included=${o.included}; omitted=${o.items + o.nodes + o.characters} (items=${o.items}, nodes=${o.nodes}, characters=${o.characters}).\n`).join('')
     + `Data field shortenings=${shortenedFields} (separate from omitted items; marked prefixes are not complete values). Complete document limit: 32000 Unicode code points, including escaped data and all notices.\n`;
-  if (codePoints(markdown) > CONTEXT_LIMITS.codePoints) throw new Error('Context exceeds its output budget.');
+  markdown = withSummary(markdown, omissions, shortenedFields,
+    `Selected node + included methods: ${totals.rows} diagnostics, ${totals.skipped} skipped calls. Included evidence rows: ${includedItems.nodeEvidence} node, ${includedItems.edgeEvidence} edge. Shortened fields in canonical ID tables: ${shortenedFields - beforeLookups}, elsewhere: ${beforeLookups}. Graph-wide: ${calls.scope} / ${calls.mode}, ${calls.skippedCalls} skipped calls.`);
   return { markdown, omissions, relatedNodeIds: [...admittedNodes].filter(id => id !== selected.id), includedItems, shortenedFields };
 }
 
@@ -176,7 +194,7 @@ export function generateRelationContextMarkdown(input: unknown, id: string | nul
       + (n.kind === 'endpoint' ? `; HTTP=${data(String(n.metadata!.httpMethod))}; route=${data(String(n.metadata!.path))}` : '')
       + `; node evidence confidences=${evidenceConfidences(n.evidence)}`;
   };
-  const describeEdge = (e: GraphEdge) => `${edgeRefs.get(e.id)}: ${refs.get(e.from)} -> ${e.kind} -> ${refs.get(e.to)}; meaning=${relationshipLabel(e, nodes.get(e.from)!, nodes.get(e.to)!, false)}; canonical edge ID=${identity(e.id)}; edge evidence confidences=${evidenceConfidences(e.evidence)}`;
+  const describeEdge = (e: GraphEdge) => `${edgeRefs.get(e.id)}: ${refs.get(e.from)} -> ${e.kind} -> ${refs.get(e.to)}; meaning=${relationshipLabel(e, nodes.get(e.from)!, nodes.get(e.to)!, false)}; canonical edge ID=${identity(e.id)}; edge evidence confidences=${evidenceConfidences(e.evidence)}${exportLocation(e, refs)}`;
   const diagnostics = sortedDiagnostics(graph.diagnostics.filter(d => d.relatedNodeId !== undefined && endpointIds.has(d.relatedNodeId)));
   const files = new Set(endpoints.flatMap(n => n.file === undefined ? [] : [n.file]));
   const fileNotices = sortedDiagnostics(graph.diagnostics.filter(d => d.relatedNodeId === undefined && d.file !== undefined && files.has(d.file)));
@@ -233,6 +251,7 @@ export function generateRelationContextMarkdown(input: unknown, id: string | nul
     + `Tool notice: ${admitted.size} distinct node IDs included (maximum 200, endpoints included). One selected relation. Maximum 50 items per fixed section. Omission priority: section item limit, then distinct node limit, then character budget; each omitted item counted once.\n`
     + omissions.map(o => `- ${o.section}: candidates=${o.candidates}; included=${o.included}; omitted=${o.items + o.nodes + o.characters} (items=${o.items}, nodes=${o.nodes}, characters=${o.characters}).\n`).join('')
     + `Data field shortenings=${shortenedFields}. Canonical IDs are limited to 2048 Unicode code points; other fields to 160. Marked prefixes are not complete values or unique canonical identities. No tail slicing. Complete document limit: 32000 Unicode code points, including escaped data and all notices.\n`;
-  if (codePoints(markdown) > CONTEXT_LIMITS.codePoints) throw new Error('Context exceeds its output budget.');
+  markdown = withSummary(markdown, omissions, shortenedFields,
+    `Relation endpoints: ${totals.rows} diagnostic rows. Graph-wide: ${calls.scope} / ${calls.mode}, ${calls.skippedCalls} skipped calls.`);
   return { markdown, omissions, endpointIds: [...endpointIds], includedItems, shortenedFields };
 }

@@ -282,3 +282,20 @@ summary { cursor: pointer; overflow-wrap: anywhere; min-height: 24px; }
   .flow-viewport { height: clamp(20rem, 100vh - 20rem, 42rem); }
   .exploration-controls, .node-details { height: calc(100vh - 10rem); max-height: none; }
 }
+
+.investigation { margin-block: .85rem; padding: .85rem; border: 1px solid #39887980; border-radius: .7rem; background: #2197810b; }
+.investigation h3, .investigation dl, .investigation dd { margin: 0; }
+.investigation p, .observation-reason { font-size: .86rem; margin: .4rem 0; }
+.investigation dl > div { border-top: 1px solid #39887950; padding: .45rem 0; }
+.investigation dt { font-size: .79rem; font-weight: 650; }
+.investigation dd { font: .83rem/1.5 ui-monospace, monospace; }
+.observation-reason { padding-inline-start: .55rem; border-inline-start: .18rem solid #d59136; }
+
+.task-lookup { margin-block: .65rem; font-size: .9rem; overflow-wrap: anywhere; }
+.task-lookup:not([open]) { margin-block: .1rem; }
+.task-lookup summary { font-weight: 650; cursor: pointer; }
+.task-lookup textarea { display: block; box-sizing: border-box; width: 100%; max-width: 54rem; padding: .65rem; font: inherit; }
+.task-lookup button { margin: .5rem .45rem 0 0; padding: .5rem .8rem; max-width: 100%; overflow-wrap: anywhere; cursor: pointer; }
+.task-matches { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); }
+.task-matches article { min-width: 0; }
+.task-matches p { margin-block: .3rem; }
