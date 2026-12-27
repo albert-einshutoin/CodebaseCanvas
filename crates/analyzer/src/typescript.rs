@@ -156,6 +156,7 @@ impl<'a> Visit<'a> for ExportCollector {
 struct Collector<'a> {
     file: &'a str,
     source: &'a str,
+    lines: LineIndex,
     exported: &'a BTreeSet<(Vec<String>, String)>,
     resolver: Option<&'a crate::resolver::ImportResolver>,
     scope: LexicalScope,
@@ -170,6 +171,7 @@ impl<'a> Collector<'a> {
         Self {
             file,
             source,
+            lines: LineIndex::new(source),
             exported,
             resolver: None,
             scope: LexicalScope::default(),
@@ -206,8 +208,8 @@ impl<'a> Collector<'a> {
         Evidence {
             source: EvidenceSource::Ast,
             file: self.file.to_owned(),
-            line: Some(line_at(self.source, span.start)),
-            end_line: Some(end_line(self.source, span)),
+            line: Some(self.lines.at(span.start)),
+            end_line: Some(self.lines.at(span.end.saturating_sub(1))),
             confidence: Confidence::Confirmed,
         }
     }
@@ -268,7 +270,7 @@ impl<'a> Collector<'a> {
                     severity: Severity::Warning,
                     message: "Anonymous class expression was not added to the graph".to_owned(),
                     file: Some(self.file.to_owned()),
-                    line: Some(line_at(self.source, class.span.start)),
+                    line: Some(self.lines.at(class.span.start)),
                     related_node_id: None,
                     skipped_count: None,
                 });
@@ -281,7 +283,7 @@ impl<'a> Collector<'a> {
                 severity: Severity::Warning,
                 message: "Anonymous class declaration was not added to the graph".to_owned(),
                 file: Some(self.file.to_owned()),
-                line: Some(line_at(self.source, class.span.start)),
+                line: Some(self.lines.at(class.span.start)),
                 related_node_id: None,
                 skipped_count: None,
             });
@@ -299,8 +301,8 @@ impl<'a> Collector<'a> {
             name,
             qualified_name: Some(context.qualified_name.clone()),
             file: Some(self.file.to_owned()),
-            line: Some(line_at(self.source, class.span.start)),
-            end_line: Some(end_line(self.source, class.span)),
+            line: Some(self.lines.at(class.span.start)),
+            end_line: Some(self.lines.at(class.span.end.saturating_sub(1))),
             parent_id: None,
             evidence: vec![self.evidence(class.span)],
             metadata: self.declaration_metadata(self.is_exported(id.name.as_str())),
@@ -330,8 +332,8 @@ impl<'a> Collector<'a> {
             name: name.clone(),
             qualified_name: Some(self.qualified_name(&name)),
             file: Some(self.file.to_owned()),
-            line: Some(line_at(self.source, interface.span.start)),
-            end_line: Some(end_line(self.source, interface.span)),
+            line: Some(self.lines.at(interface.span.start)),
+            end_line: Some(self.lines.at(interface.span.end.saturating_sub(1))),
             parent_id: None,
             evidence: vec![self.evidence(interface.span)],
             metadata: self.declaration_metadata(self.is_exported(&name)),
@@ -351,7 +353,7 @@ impl<'a> Collector<'a> {
                 severity: Severity::Warning,
                 message: "Computed class method name was not added to the graph".to_owned(),
                 file: Some(self.file.to_owned()),
-                line: Some(line_at(self.source, method.span.start)),
+                line: Some(self.lines.at(method.span.start)),
                 related_node_id: Some(owner.id.clone()),
                 skipped_count: None,
             });
@@ -371,8 +373,8 @@ impl<'a> Collector<'a> {
             name: name.clone(),
             qualified_name: Some(format!("{}.{}", owner.qualified_name, name)),
             file: Some(self.file.to_owned()),
-            line: Some(line_at(self.source, method.span.start)),
-            end_line: Some(end_line(self.source, method.span)),
+            line: Some(self.lines.at(method.span.start)),
+            end_line: Some(self.lines.at(method.span.end.saturating_sub(1))),
             parent_id: Some(owner.id.clone()),
             evidence: vec![evidence.clone()],
             metadata: None,
@@ -494,38 +496,44 @@ fn export_name(name: &ModuleExportName<'_>) -> Option<String> {
     }
 }
 
-pub(crate) fn line_at(source: &str, offset: u32) -> u64 {
-    let bytes = source.as_bytes();
-    let end = (offset as usize).min(bytes.len());
-    let mut line = 1;
-    let mut index = 0;
-    while index < end {
-        match bytes[index] {
-            b'\n' => {
-                line += 1;
-                index += 1;
-            }
-            b'\r' => {
-                line += 1;
-                index += 1;
-                if index < end && bytes[index] == b'\n' {
-                    index += 1;
-                }
-            }
-            0xE2 if index + 2 < end && bytes[index + 1] == 0x80 => {
-                if matches!(bytes[index + 2], 0xA8 | 0xA9) {
-                    line += 1;
-                    index += 3;
-                } else {
-                    index += 1;
-                }
-            }
-            _ => index += 1,
-        }
-    }
-    line
+// Byte positions immediately after each JS line break. Count CRLF at CR,
+// including queries whose offset is between the two bytes.
+fn line_starts(source: &str) -> impl Iterator<Item = usize> {
+    source.char_indices().filter_map(|(i, c)| match c {
+        '\n' if i > 0 && source.as_bytes()[i - 1] == b'\r' => None,
+        '\n' | '\r' | '\u{2028}' | '\u{2029}' => Some(i + c.len_utf8()),
+        _ => None,
+    })
 }
 
-fn end_line(source: &str, span: Span) -> u64 {
-    line_at(source, span.end.saturating_sub(1))
+pub(crate) fn line_at(source: &str, offset: u32) -> u64 {
+    let end = source.floor_char_boundary(offset as usize);
+    1 + line_starts(&source[..end]).count() as u64
+}
+
+// Dense visitors used to rescan the entire prefix for every declaration and
+// call. Keep the index local to a single file and release it after the pass.
+pub(crate) struct LineIndex(Vec<usize>);
+
+impl LineIndex {
+    pub(crate) fn new(source: &str) -> Self {
+        Self(line_starts(source).collect())
+    }
+
+    pub(crate) fn at(&self, offset: u32) -> u64 {
+        1 + self.0.partition_point(|&start| start <= offset as usize) as u64
+    }
+}
+
+#[test]
+fn line_offsets_include_partial_terminators_and_out_of_range_positions() {
+    let source = "x\r\n\u{2028}y\u{2029}\r\n\n";
+    let lines = LineIndex::new(source);
+    for (i, expected) in [1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 5, 5, 6, 6]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(line_at(source, i as u32), expected);
+        assert_eq!(lines.at(i as u32), expected);
+    }
 }

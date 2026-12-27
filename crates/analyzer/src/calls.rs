@@ -3,7 +3,7 @@ use crate::{
     CallAnalysis, CallMode, CallScope, Confidence, Diagnostic, EdgeKind, Evidence, EvidenceSource,
     GraphBuilder, GraphEdge, NodeKind, Severity,
     resolver::{ImportResolver, SourceSite},
-    typescript::{LexicalScope, line_at},
+    typescript::{LexicalScope, LineIndex},
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
@@ -163,7 +163,7 @@ pub fn analyze(resolver: &ImportResolver, builder: &GraphBuilder) -> Result<Call
         }
         let mut collector = Collector {
             file,
-            source,
+            lines: LineIndex::new(source),
             resolver,
             builder,
             result: &mut result,
@@ -182,7 +182,7 @@ pub fn analyze(resolver: &ImportResolver, builder: &GraphBuilder) -> Result<Call
 }
 struct Collector<'s> {
     file: &'s str,
-    source: &'s str,
+    lines: LineIndex,
     resolver: &'s ImportResolver,
     builder: &'s GraphBuilder,
     result: &'s mut CallFindings,
@@ -237,7 +237,7 @@ impl<'a> Visit<'a> for Collector<'_> {
                 }
                 BodyCollector {
                     file: self.file,
-                    source: self.source,
+                    lines: &self.lines,
                     caller: &caller,
                     owner: &owner,
                     static_: m.r#static,
@@ -424,7 +424,7 @@ impl<'a> Visit<'a> for Writes<'_> {
 }
 struct BodyCollector<'s> {
     file: &'s str,
-    source: &'s str,
+    lines: &'s LineIndex,
     caller: &'s str,
     owner: &'s str,
     static_: bool,
@@ -522,6 +522,7 @@ impl<'a> Visit<'a> for BodyCollector<'_> {
     }
     fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
         let target = self.target(c);
+        let line = self.lines.at(c.span.start);
         if matches!(target, Err("injected_receiver"))
             && let Expression::StaticMemberExpression(member) = &c.callee
             && let Expression::StaticMemberExpression(receiver) = &member.object
@@ -531,7 +532,7 @@ impl<'a> Visit<'a> for BodyCollector<'_> {
                 .observations
                 .push(crate::source_index::Observation {
                     node_id: self.caller.into(),
-                    line: line_at(self.source, c.span.start),
+                    line,
                     detail: crate::source_index::Detail::ReceiverCall {
                         receiver: receiver.property.name.to_string(),
                         method: member.property.name.to_string(),
@@ -544,7 +545,7 @@ impl<'a> Visit<'a> for BodyCollector<'_> {
                 file: self.file.into(),
                 start: c.span.start,
                 end: c.span.end,
-                line: line_at(self.source, c.span.start),
+                line,
             },
             target,
         );

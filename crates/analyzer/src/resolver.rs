@@ -3,7 +3,7 @@ use crate::{
     Confidence, Diagnostic, EdgeKind, Evidence, EvidenceSource, GraphBuilder, GraphEdge, GraphNode,
     NodeKind, Severity,
     discovery::{RepositoryRoot, discover},
-    typescript::{LexicalScope, line_at},
+    typescript::{LexicalScope, LineIndex},
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -41,12 +41,20 @@ pub struct SourceSite {
     pub line: u64,
 }
 impl SourceSite {
-    fn new(file: &str, source: &str, span: Span) -> Self {
+    fn start(file: &str) -> Self {
+        Self {
+            file: file.into(),
+            start: 0,
+            end: 0,
+            line: 1,
+        }
+    }
+    fn new(file: &str, lines: &LineIndex, span: Span) -> Self {
         Self {
             file: file.into(),
             start: span.start,
             end: span.end,
-            line: line_at(source, span.start),
+            line: lines.at(span.start),
         }
     }
     fn evidence(&self) -> Evidence {
@@ -444,7 +452,7 @@ struct FileFacts {
 }
 struct Collector<'s> {
     file: &'s str,
-    source: &'s str,
+    lines: &'s LineIndex,
     scoping: &'s Scoping,
     scope: LexicalScope,
     consumers: Vec<Option<String>>,
@@ -481,7 +489,7 @@ impl Collector<'_> {
                 symbol,
                 Declaration {
                     id: id.clone(),
-                    site: SourceSite::new(self.file, self.source, span),
+                    site: SourceSite::new(self.file, self.lines, span),
                     kind,
                 },
             );
@@ -575,7 +583,7 @@ impl<'a> Visit<'a> for Collector<'_> {
         let reference = self.scoping.get_reference(reference_id);
         if let Some(symbol) = reference.symbol_id() {
             self.references.push(RawReference {
-                site: SourceSite::new(self.file, self.source, i.span),
+                site: SourceSite::new(self.file, self.lines, i.span),
                 symbol,
                 consumer: self.consumers.last().cloned().flatten(),
             });
@@ -583,7 +591,7 @@ impl<'a> Visit<'a> for Collector<'_> {
             // A type-only import can be lexically visible but invalid as a value.
             // Retain the exact scoped site for diagnostics, without resolving it.
             self.missing_value_references
-                .push((SourceSite::new(self.file, self.source, i.span), symbol));
+                .push((SourceSite::new(self.file, self.lines, i.span), symbol));
         }
     }
 }
@@ -612,15 +620,16 @@ fn parse_file(file: &str, source: &str) -> FileFacts {
     }
     if facts.failed {
         facts.diagnostics.push(diagnostic(
-            &SourceSite::new(file, source, Span::new(0, 0)),
+            &SourceSite::start(file),
             &UnresolvedReason::ParseIncomplete,
         ));
         return facts;
     }
     let scoping = semantic.semantic.scoping();
+    let lines = LineIndex::new(source);
     let mut collector = Collector {
         file,
-        source,
+        lines: &lines,
         scoping,
         scope: LexicalScope::default(),
         consumers: vec![],
@@ -641,7 +650,7 @@ fn parse_file(file: &str, source: &str) -> FileFacts {
             ImportImportName::NamespaceObject => ("*".into(), true),
         };
         facts.imports.push(RawImport {
-            site: SourceSite::new(file, source, entry.local_name.span),
+            site: SourceSite::new(file, &lines, entry.local_name.span),
             specifier: entry.module_request.name.to_string(),
             exported,
             local: Some(entry.local_name.name.to_string()),
@@ -661,7 +670,7 @@ fn parse_file(file: &str, source: &str) -> FileFacts {
         if symbol.is_none() {
             facts.failed = true;
             facts.diagnostics.push(diagnostic(
-                &SourceSite::new(file, source, exported.span),
+                &SourceSite::new(file, &lines, exported.span),
                 &UnresolvedReason::ParseIncomplete,
             ));
         }
@@ -673,7 +682,7 @@ fn parse_file(file: &str, source: &str) -> FileFacts {
                     .any(|import| import.symbol == Some(symbol))
         }) {
             facts.diagnostics.push(diagnostic(
-                &SourceSite::new(file, source, exported.span),
+                &SourceSite::new(file, &lines, exported.span),
                 &UnresolvedReason::UnsupportedExport,
             ));
         }
@@ -692,7 +701,7 @@ fn parse_file(file: &str, source: &str) -> FileFacts {
     {
         if let Some(request) = &entry.module_request {
             facts.reexports.push((
-                SourceSite::new(file, source, entry.span),
+                SourceSite::new(file, &lines, entry.span),
                 request.name.to_string(),
             ));
         }
@@ -708,7 +717,7 @@ fn parse_file(file: &str, source: &str) -> FileFacts {
                     .any(|entry| entry.module_request.span == occurrence.span)
             {
                 facts.imports.push(RawImport {
-                    site: SourceSite::new(file, source, occurrence.span),
+                    site: SourceSite::new(file, &lines, occurrence.span),
                     specifier: request.to_string(),
                     exported: String::new(),
                     local: None,
@@ -978,7 +987,7 @@ fn check_config(
     let path = root.resolve(file)?;
     let source =
         fs::read_to_string(&path).map_err(|_| "resolver config cannot be read".to_owned())?;
-    let site = SourceSite::new(file, &source, Span::new(0, 0));
+    let site = SourceSite::start(file);
     // Oxc 11.24.3 drops moduleSuffixes during typed deserialization. Inspect
     // the same JSONC structurally before that information is lost.
     let mut json = source.trim_start_matches('\u{feff}').as_bytes().to_vec();
