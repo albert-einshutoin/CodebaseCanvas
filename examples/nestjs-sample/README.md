@@ -45,7 +45,7 @@ Rust/Web の本番契約 validator が期待 graph を受理することを検�
 
 同じ UsersService 宣言を AuthModule と UsersModule に登録しているため、node は1件、membership は2件、parentId はありません。単独登録された Controller/Service/Repository は登録 Module を parent とします。MockUsersService は Injectable ではないため generic class のままです。Repository role は Injectable と名前末尾の補助規則による `best_effort` evidence、宣言自体と静的 membership は `confirmed` です。
 
-Module exports は resolver findings に留め、追加の contains/imports edge にしません。import edge は実際に binding を使う class/method に付けます。Decorator は装飾対象、constructor type は class、method decorator/return type は method が consumer です。`sharedProviders` の file-level 初期化だけから UnsupportedModule → UsersService を推測しません。forwardRef 内の UsersModule binding は imports の根拠ですが、depends_on の根拠にはしません。
+Module exports は追加の contains/imports edge を作りません。明示的な登録と同じ宣言の export は既存の contains に `metadata.exportLine` を記録します。AuthModule の AuthService は10行目、UsersModule の UsersService は9行目です。AuthModule の UsersService は exports に列挙されず、この欄はありません。import edge は実際に binding を使う class/method に付けます。Decorator は装飾対象、constructor type は class、method decorator/return type は method が consumer です。`sharedProviders` の file-level 初期化だけから UnsupportedModule → UsersService を推測しません。forwardRef 内の UsersModule binding は imports の根拠ですが、depends_on の根拠にはしません。
 
 Scoped declaration は #3 の ID 規則に従う期待値です。#7 の能力 gate で名前・scope の識別を実証します。対応できない場合は gate を失敗させ、範囲変更をレビューしてから期待値を改訂します。異なる宣言を同じ node にまとめてテストを通してはいけません。Constructor、arrow function、namespace 自体は method/class node として追加しません。
 
