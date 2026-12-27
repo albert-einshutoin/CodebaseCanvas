@@ -57,6 +57,7 @@ pub struct ModuleEntry {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModuleFinding {
+    pub empty_exports_line: Option<u64>,
     pub(crate) sites: Vec<crate::source_index::Observation>,
     pub module_id: String,
     pub site: SourceSite,
@@ -355,6 +356,7 @@ impl<'a> Visit<'a> for Collector<'_> {
                 .collect();
             if !calls.is_empty() {
                 let mut finding = ModuleFinding {
+                    empty_exports_line: None,
                     sites: vec![],
                     module_id: declaration.id.clone(),
                     site: self.site(calls[0].span),
@@ -410,6 +412,10 @@ impl<'a> Visit<'a> for Collector<'_> {
                                     continue;
                                 }
                                 if let Expression::ArrayExpression(array) = &p.value {
+                                    if field == ModuleField::Exports && array.elements.is_empty() {
+                                        finding.empty_exports_line =
+                                            Some(line_at(self.source, array.span.start));
+                                    }
                                     for entry in &array.elements {
                                         self.entry(
                                             &mut finding,

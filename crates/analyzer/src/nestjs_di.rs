@@ -16,6 +16,8 @@ use oxc_span::{SourceType, Span};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiFinding {
+    /// Nominal syntax only, even if the requested token cannot be resolved.
+    pub annotation: Option<(String, String)>,
     pub consumer_id: String,
     pub parameter_index: usize,
     pub site: SourceSite,
@@ -276,12 +278,14 @@ impl Collector<'_> {
         index: usize,
         span: Span,
         target: Result<String, String>,
+        annotation: Option<(String, String)>,
     ) {
         if let Err(code) = &target {
             self.diagnostic(consumer, span, code);
         }
         let line = line_at(self.source, span.start);
         self.result.parameters.push(DiFinding {
+            annotation,
             consumer_id: consumer.into(),
             parameter_index: index,
             site: SourceSite {
@@ -337,6 +341,15 @@ impl<'a> Visit<'a> for Collector<'_> {
                 self.diagnostic(&id, class.span, code);
             } else if let Some(constructor) = constructors.first() {
                 for (index, p) in constructor.value.params.items.iter().enumerate() {
+                    let annotation = if let BindingPattern::BindingIdentifier(name) = &p.pattern
+                        && let Some(annotation) = &p.type_annotation
+                        && let TSType::TSTypeReference(reference) = &annotation.type_annotation
+                        && let TSTypeName::IdentifierReference(ty) = &reference.type_name
+                    {
+                        Some((name.name.to_string(), ty.name.to_string()))
+                    } else {
+                        None
+                    };
                     // Keep the unsupported token diagnostic: a decorator is not a resolved provider.
                     if let [d] = p.decorators.as_slice()
                         && let Expression::CallExpression(call) = &d.expression
@@ -360,7 +373,7 @@ impl<'a> Visit<'a> for Collector<'_> {
                             },
                         });
                     }
-                    self.parameter(&id, index, p.span, self.token(p));
+                    self.parameter(&id, index, p.span, self.token(p), annotation);
                 }
                 if let Some(rest) = &constructor.value.params.rest {
                     let code = self
@@ -371,6 +384,7 @@ impl<'a> Visit<'a> for Collector<'_> {
                         constructor.value.params.items.len(),
                         rest.span,
                         Err(code.into()),
+                        None,
                     );
                 }
             }

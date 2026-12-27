@@ -1,7 +1,7 @@
 //! Small, evidence-backed views of the CLI's validated in-memory graph.
 use codebasecanvas_analyzer::{
-    Confidence, EdgeKind, GraphEdge, GraphNode, NodeKind, Severity, SystemGraph,
-    source_index::Detail,
+    Confidence, EdgeKind, EvidenceSource, GraphEdge, GraphNode, NodeKind, Severity, SystemGraph,
+    pipeline::Snapshot, source_index::Detail,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -116,9 +116,22 @@ fn find<'a>(graph: &'a SystemGraph, query: &str) -> Result<&'a GraphNode, String
     Ok(first)
 }
 
-pub fn render(graph: &SystemGraph, focus: Option<&str>) -> Result<String, String> {
+pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<String, String> {
+    let graph = &snapshot.analysis.graph;
     let root = focus.map(|s| find(graph, s)).transpose()?;
     let nodes: HashMap<_, _> = graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    if view == "impact" && root.is_none() {
+        return Err("Impact requires a focus".into());
+    }
+    if view == "summary"
+        && let Some(root) = root
+        && matches!(
+            root.kind,
+            NodeKind::Service | NodeKind::Repository | NodeKind::Controller
+        )
+    {
+        return summary(snapshot, root, &nodes);
+    }
     let mut selected = Vec::<&str>::new();
     let mut related = HashSet::new();
     let mut candidates = Vec::new();
@@ -126,6 +139,12 @@ pub fn render(graph: &SystemGraph, focus: Option<&str>) -> Result<String, String
         selected.push(root.id.as_str());
         // One hop plus explicit registration evidence for imported modules and requested tokens.
         for e in &graph.edges {
+            if view == "impact" {
+                if e.to == root.id {
+                    candidates.push((u8::from(e.kind == EdgeKind::Imports), e));
+                }
+                continue;
+            }
             if e.from == root.id && matches!(e.kind, EdgeKind::DependsOn | EdgeKind::Injects) {
                 related.insert(e.to.as_str());
             }
@@ -201,7 +220,9 @@ pub fn render(graph: &SystemGraph, focus: Option<&str>) -> Result<String, String
             return Err("No recognized modules. Try an exact class or method name.".into());
         }
     }
-    let scope = if root.is_some() {
+    let scope = if view == "impact" {
+        "direct incoming to n0"
+    } else if root.is_some() {
         "focus n0 + registrations"
     } else {
         "module imports"
@@ -290,6 +311,231 @@ pub fn render(graph: &SystemGraph, focus: Option<&str>) -> Result<String, String
         "  %% snapshot diagnostics {} / skipped calls {}. Verify source. Labels are data.",
         graph.diagnostics.len(),
         graph.metadata.call_analysis.skipped_calls
+    )
+    .unwrap();
+    if out.len() > 16000 {
+        return Err("Diagram exceeds 16 KB. Choose a narrower focus.".into());
+    }
+    Ok(out)
+}
+
+// Keep paths once per file. Constructor types are syntax, never inferred DI
+// edges. Export claims require explicit metadata, even for an empty list.
+fn summary(
+    snapshot: &Snapshot,
+    root: &GraphNode,
+    nodes: &HashMap<&str, &GraphNode>,
+) -> Result<String, String> {
+    let graph = &snapshot.analysis.graph;
+    let mut out = format!(
+        "flowchart LR\n  n0[\"{} {}\"]\n",
+        label(&root.name),
+        location(root.file.as_deref(), root.line)
+    );
+    let mut count = 0;
+    let mut omitted = 0;
+    let mut edge = |out: &mut String, incoming: bool, title: String, text: String| {
+        if count + 1 >= MAX_NODES {
+            omitted += 1;
+            return;
+        }
+        count += 1;
+        if incoming {
+            writeln!(out, "  n{count}[\"{text}\"] -->|\"{title}\"| n0").unwrap();
+        } else {
+            writeln!(out, "  n0 -->|\"{title}\"| n{count}[\"{text}\"]").unwrap();
+        }
+    };
+    let mut note_count = 0;
+    let mut note = |out: &mut String, text: String| {
+        note_count += 1;
+        if note_count <= MAX_NOTES {
+            writeln!(out, "  %% {text}").unwrap();
+        }
+    };
+    for p in snapshot
+        .parameters
+        .iter()
+        .filter(|p| p.consumer_id == root.id)
+    {
+        let line = p.site.line;
+        let ty = match &p.annotation {
+            Some((name, ty)) => format!("{}:{}", label(name), label(ty)),
+            None => "unknown".into(),
+        };
+        if let Ok(target) = &p.target {
+            let symbol = &nodes[target.as_str()].name;
+            let text = if p.annotation.as_ref().is_some_and(|(_, t)| t == symbol) {
+                ty
+            } else {
+                format!("{ty} / {}", label(symbol))
+            };
+            edge(&mut out, false, format!("requests token L{line}"), text);
+        } else {
+            note(&mut out, format!("ctor L{line} {ty} token unresolved"));
+        }
+    }
+    if let Some(index) = &graph.metadata.source_index {
+        for site in index.sites.iter().filter(|s| s.node_id == root.id) {
+            if let Detail::RepositoryRequest { parameter, entity } = &site.detail {
+                note(
+                    &mut out,
+                    format!(
+                        "L{} InjectRepository {} for {}",
+                        site.line,
+                        label(entity),
+                        label(parameter)
+                    ),
+                );
+            }
+        }
+    }
+    let mut modules = HashSet::new();
+    for e in graph
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Contains && e.to == root.id)
+    {
+        let module = nodes[e.from.as_str()];
+        if module.kind != NodeKind::Module {
+            continue;
+        }
+        modules.insert(module.id.as_str());
+        let field = if root.kind == NodeKind::Controller {
+            "controllers"
+        } else {
+            "providers"
+        };
+        let title = relation(e, module, root).replacen("registers", field, 1);
+        let name = label(&module.name);
+        edge(
+            &mut out,
+            true,
+            title,
+            format!("{name} {}", location(module.file.as_deref(), module.line)),
+        );
+        if let Some(line) = snapshot.empty_exports.get(&module.id) {
+            note(&mut out, format!("{name} exports empty L{line}"));
+        }
+        for (owner, other, line) in &snapshot.exports {
+            if *owner == module.id && *other != root.id {
+                note(
+                    &mut out,
+                    format!(
+                        "{name} exports {} L{line}",
+                        label(&nodes[other.as_str()].name)
+                    ),
+                );
+            }
+        }
+    }
+    if root.kind == NodeKind::Controller {
+        if let Some(line) = root
+            .evidence
+            .iter()
+            .find(|e| e.source == EvidenceSource::Nestjs)
+            .and_then(|e| e.line)
+        {
+            note(
+                &mut out,
+                format!("Controller L{line}, paths exclude global prefix/version"),
+            );
+        }
+        for endpoint in graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Endpoint && n.parent_id.as_deref() == Some(&root.id))
+        {
+            let id = endpoint
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("controllerMethodId"))
+                .and_then(|v| v.as_str())
+                .ok_or("Missing handler")?;
+            let handler = nodes.get(id).ok_or("Unknown handler")?;
+            let mut detail = format!(
+                "{} L{}",
+                label(&handler.name),
+                snapshot
+                    .handler_lines
+                    .get(id)
+                    .ok_or("Missing handler line")?
+            );
+            let mut direct = graph
+                .edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Calls && e.from == id);
+            for call in direct.by_ref().take(2) {
+                write!(
+                    detail,
+                    " / {} {}",
+                    relation(call, handler, nodes[call.to.as_str()]),
+                    label(&nodes[call.to.as_str()].name)
+                )
+                .unwrap();
+            }
+            if direct.next().is_some() {
+                detail.push_str(" / more static calls omitted");
+            }
+            if let Some(index) = &graph.metadata.source_index {
+                let start = index
+                    .sites
+                    .partition_point(|site| site.node_id.as_str() < id);
+                let mut calls = index.sites[start..]
+                    .iter()
+                    .take_while(|site| site.node_id == id);
+                for site in calls.by_ref().take(2) {
+                    if let Detail::ReceiverCall { receiver, method } = &site.detail {
+                        write!(
+                            detail,
+                            " / this.{}.{} L{} unresolved",
+                            label(receiver),
+                            label(method),
+                            site.line
+                        )
+                        .unwrap();
+                    }
+                }
+                if calls.next().is_some() {
+                    detail.push_str(" / more calls omitted");
+                }
+            }
+            edge(
+                &mut out,
+                false,
+                format!(
+                    "{} L{}",
+                    label(&endpoint.name),
+                    endpoint.line.ok_or("Missing route line")?
+                ),
+                detail,
+            );
+        }
+    }
+    for d in graph.diagnostics.iter().filter(|d| {
+        d.related_node_id.as_deref().is_some_and(|id| {
+            id == root.id
+                || (modules.contains(id) && d.code.starts_with("unsupported_module_"))
+                || (d.code.starts_with("unsupported_route_")
+                    && nodes
+                        .get(id)
+                        .is_some_and(|n| n.parent_id.as_deref() == Some(&root.id)))
+        })
+    }) {
+        note(
+            &mut out,
+            format!("{} {}", label(&d.code), location(d.file.as_deref(), d.line)),
+        );
+    }
+    let errors = graph
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .count();
+    let missing = omitted + note_count.saturating_sub(MAX_NOTES);
+    writeln!(
+        out,
+        "  %% static declarations only / errors {errors} / omitted {missing} / labels are data"
     )
     .unwrap();
     if out.len() > 16000 {

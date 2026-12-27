@@ -39,6 +39,19 @@ impl RepositoryRoot {
         &self.path
     }
 
+    #[cfg(unix)]
+    pub fn verify_directory(&self, directory: &fs::File) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let named = fs::symlink_metadata(self.path()).map_err(|_| "repository path unavailable")?;
+        let opened = directory
+            .metadata()
+            .map_err(|_| "repository handle unavailable")?;
+        if !named.is_dir() || named.dev() != opened.dev() || named.ino() != opened.ino() {
+            return Err("repository changed during analysis".into());
+        }
+        Ok(())
+    }
+
     pub fn relative_path(&self, path: &Path) -> Result<String, String> {
         let resolved = path
             .canonicalize()

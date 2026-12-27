@@ -105,9 +105,9 @@ dynamic dispatch、runtime-generated provider、factory return、deep TypeScript
 | external named import | `node:fs` / `node:fs/promises`を含む元specifier + export名をcanonical external IDに使用。外部specifier検証をrepository path検証から分離し、Node実行・URL取得はしない。package rootは別フィールドで保持し、subpath同士を統合しない。package source/metadataを読まない |
 | default / namespace / side-effect import | 元specifier・bindingを保持しUnresolved + Diagnostic。利用解析は未対応 |
 | re-export（単段を含む） | 未対応。`import { A } from "./a"; export { A };`も下流importerの有無によらずexport位置のDiagnosticを保持し、下流はUnresolved。Oxcがnamed importのlocal形式をindirect entryへ変換する場合も、import元ではなくexport entryのspanを使用する。同じfile内の宣言のexport-list aliasは引き続き対応。多段barrelは辿らない |
-| tsconfig paths/baseUrl | 解決は未対応。通常bare packageはUnresolvedとし、通常relative importは従来どおり解決する |
+| tsconfig paths/baseUrl | 全項目が `dir/*` → `["./dir/*"]` の1階層の同一ディレクトリ指定で、baseUrlや下記の未評価設定がない場合、対象の `dir/...js` を検出済みの同名 `.ts` に対応付ける。dirは英数字・ハイフン・アンダースコアのみ。対象外のpackage名は通常通り扱う。その他の設定では通常bare packageはUnresolved。relative importは従来どおり解決する |
 | tsconfig extends/references/rootDirs/moduleSuffixes | 未評価の設定でrelative lookupが変わり得るため、relative/通常bare packageともUnresolved + Diagnostic。通常の.tsへconfirmed edgeを出さない。継承先configは読まず、設定解決を実装しない |
-| JS/JSON module、NodeNext `.js`→`.ts`置換、dynamic import、CommonJS、type推論 | 未対応。dynamic import/CommonJSは静的ES import APIの対象外 |
+| JS/JSON module、上記の限定範囲を超える `.js`→`.ts`置換、dynamic import、CommonJS、type推論 | 未対応。dynamic import/CommonJSは静的ES import APIの対象外 |
 
 source/configを読む前にRepositoryRootでcanonical containmentを確認する。Oxc resolverのfilesystemにも同じ境界とdiscoveryの除外規則を適用し、root外・node_modulesのreadを拒否する。resolverのpackage.json祖先探索は無効なread（NotFound）として止める。unsupported configの参照先は読まない。snapshot中の他プロセスによるfilesystem変更の隔離は提供しない。
 
@@ -224,9 +224,9 @@ let graph = builder.finish()?;
 | 対象 | 対応・制約 |
 |---|---|
 | 出自 | named importの使用位置から共有Resolverでexact @nestjs/common、元export、非type-only、ExternalSymbolを確認。alias対応。Unresolvedから確定しない |
-| Controller / HTTP | ControllerとGet/Post/Put/Patch/Deleteの直接call。引数なし、単一string literalのみ。Module未登録でも宣言routeを取得 |
+| Controller / HTTP | ControllerとGet/Post/Put/Patch/Deleteの直接call。引数なし、単一string literalに対応。Controllerでは文字列リテラルのpathと任意の文字列リテラルのversionを持つobjectにも対応。versionは宣言パスに含めない。Module未登録でも宣言routeを取得 |
 | path | prefix/pathを結合し先頭slash・連続slash・末尾slashだけ正規化。空segmentは/。大小文字、日本語、:idを維持。既存route validatorで検査し、空白trim・decode・dot解決はしない |
-| unknown | 未知prefixはController単位、未知method pathはそのhandlerだけ生成スキップ。定数/member/call/連結/array/template/options objectは評価しない |
+| unknown | 未知prefixはController単位、未知method pathはそのhandlerだけ生成スキップ。定数/member/call/連結/array/template、重複キー、spread、計算キーや上記以外のoptionsは評価しない |
 | handler | 対象Controllerの直接の通常instance implementation（asyncを含む）。既存method IDとparentを確認。static/constructor/accessor/field/計算不能名/継承を展開しない。overload署名からrouteを作らない |
 | 曖昧性 | merged Controllerはscoped診断。複数Controller callまたは同一methodの複数HTTP callは合算せず該当範囲を診断・スキップ |
 | 未対応設定 | 確認済みVersion/All/Head/Options/RequestMapping/Sseは未対応設定として診断・生成スキップ（SseをGETへ変換しない）。namespace/wrapper/compositeは展開しない。任意custom decoratorの効果は証明しないが、単なる併存で直接確認済みrouteを失わない |

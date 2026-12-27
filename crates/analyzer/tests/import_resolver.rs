@@ -738,3 +738,79 @@ fn exact_reference_lookup_matches_linear_search_across_files_and_byte_offsets() 
     );
     assert_eq!(references, r.references().collect::<Vec<_>>());
 }
+
+#[test]
+fn identity_aliases_use_only_discovered_typescript_and_do_not_guess_remaps() {
+    let repo = Repo::new();
+    repo.put("src/tool.ts", "export class Tool {}");
+    repo.put(
+        "main.ts",
+        "import {Tool as A} from 'src/tool.js';
+        import {Tool as B} from 'src/../src/tool.js';
+        import {Tool as C} from 'src/tool';
+        import {Injectable} from '@nestjs/common';",
+    );
+    repo.put(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"src/*":["./src/*"],"more/*":["./more/*"]}}}"#,
+    );
+    let r = repo.resolve();
+    assert!(
+        matches!(&r.imports()[0].resolution, Resolution::LocalSymbol{file,..} if file=="src/tool.ts")
+    );
+    assert!(
+        r.imports()[1..3]
+            .iter()
+            .all(|i| matches!(i.resolution, Resolution::Unresolved { .. }))
+    );
+    assert!(matches!(
+        r.imports()[3].resolution,
+        Resolution::ExternalSymbol { .. }
+    ));
+    for config in [
+        r#"{"compilerOptions":{"paths":{"src/*":["./src/*"],"*":["./src/*"]}}}"#,
+        r#"{"compilerOptions":{"paths":{"src/*":["./src/*","./lib/*"]}}}"#,
+        r#"{"compilerOptions":{"paths":{"src/*":["./src/*"]},"baseUrl":"."}}"#,
+        r#"{"compilerOptions":{"paths":{"src/*":["./src/*"]},"moduleSuffixes":[".native",""]}}"#,
+    ] {
+        repo.put("tsconfig.json", config);
+        assert!(
+            repo.resolve()
+                .imports()
+                .iter()
+                .all(|i| matches!(i.resolution, Resolution::Unresolved { .. }))
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn identity_alias_checks_symlink_boundaries_and_canonical_keys() {
+    use codebasecanvas_analyzer::resolver::UnresolvedReason;
+    use std::os::unix::fs::symlink;
+    let repo = Repo::new();
+    let outside = Repo::new();
+    repo.put(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"src/*":["./src/*"]}}}"#,
+    );
+    repo.put("lib/tool.ts", "export class Tool {}");
+    outside.put("other.ts", "export class Other {}");
+    fs::create_dir(repo.0.join("src")).unwrap();
+    symlink(repo.0.join("lib/tool.ts"), repo.0.join("src/tool.ts")).unwrap();
+    symlink(outside.0.join("other.ts"), repo.0.join("src/other.ts")).unwrap();
+    repo.put(
+        "main.ts",
+        "import {Tool} from 'src/tool.js'; import {Other} from 'src/other.js';",
+    );
+    let r = repo.resolve();
+    assert!(
+        matches!(&r.imports()[0].resolution,Resolution::LocalSymbol{file,..} if file=="lib/tool.ts")
+    );
+    assert!(matches!(
+        &r.imports()[1].resolution,
+        Resolution::Unresolved {
+            reason: UnresolvedReason::BoundaryViolation
+        }
+    ));
+}

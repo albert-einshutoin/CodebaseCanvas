@@ -8,6 +8,7 @@ use crate::{
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     CallExpression, Class, ClassElement, Decorator, Expression, MethodDefinitionKind,
+    ObjectPropertyKind, PropertyKind,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -154,6 +155,37 @@ fn literal_path(call: &CallExpression<'_>) -> Option<String> {
         return Some(value.value.to_string());
     }
     None
+}
+// Version metadata is not part of the declared path. Reject computed or
+// duplicate keys because they can replace the literal we would report.
+fn controller_path(call: &CallExpression<'_>) -> Option<String> {
+    let Some(Expression::ObjectExpression(obj)) =
+        call.arguments.first().and_then(|a| a.as_expression())
+    else {
+        return literal_path(call);
+    };
+    if call.arguments.len() != 1 {
+        return None;
+    }
+    let mut path = None;
+    let mut version = false;
+    for item in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = item else {
+            return None;
+        };
+        if p.computed || p.method || p.kind != PropertyKind::Init {
+            return None;
+        }
+        let Expression::StringLiteral(s) = &p.value else {
+            return None;
+        };
+        match p.key.static_name()?.as_ref() {
+            "path" if path.is_none() => path = Some(s.value.to_string()),
+            "version" if !version => version = true,
+            _ => return None,
+        }
+    }
+    path
 }
 fn normalize(prefix: &str, path: &str) -> Option<String> {
     let joined = format!("{prefix}/{path}");
@@ -303,7 +335,7 @@ impl Collector<'_> {
             self.diagnostic(class.span, &controller_id, "ambiguous");
             return;
         }
-        let Some(prefix) = literal_path(controller_call) else {
+        let Some(prefix) = controller_path(controller_call) else {
             self.diagnostic(controller_call.span, &controller_id, "path");
             return;
         };
@@ -388,7 +420,11 @@ impl Collector<'_> {
                 path,
                 normalized_path,
                 controller_site: self.site(controller_call.span),
-                handler_site: self.site(element.span()),
+                // A method's element span starts at its first decorator.
+                handler_site: self.site(Span::new(
+                    method.expect("validated method").key.span().start,
+                    element.span().end,
+                )),
                 evidence: vec![Evidence {
                     source: EvidenceSource::Nestjs,
                     file: self.file.into(),

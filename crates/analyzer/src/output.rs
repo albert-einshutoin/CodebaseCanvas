@@ -47,16 +47,7 @@ impl Repository {
         #[cfg(unix)]
         {
             use std::io::Write;
-            use std::os::unix::fs::MetadataExt;
-            let named = std::fs::symlink_metadata(self.root.path())
-                .map_err(|error| format!("repository {:?}: {error}", self.root.path()))?;
-            let opened = self
-                .directory
-                .metadata()
-                .map_err(|error| format!("repository {:?}: {error}", self.root.path()))?;
-            if !named.is_dir() || named.dev() != opened.dev() || named.ino() != opened.ino() {
-                return Err("repository changed during analysis".into());
-            }
+            self.root.verify_directory(&self.directory)?;
             unix::atomic_write(&self.directory, |file| file.write_all(json.as_bytes()))
                 .map_err(|error| format!("output in {:?}: {error}", self.root.path()))?;
             Ok(self.root.path().join(".codebasecanvas/graph.json"))
