@@ -7,6 +7,13 @@ pub fn command() -> Command {
         .version(env!("CARGO_PKG_VERSION"))
         .about("Analyze a local repository into a validated SystemGraph")
         .subcommand_required(true)
+        .subcommand(Command::new("mermaid")
+            .about("Print static module imports or a focused Mermaid diagram without writing files")
+            .arg(Arg::new("repository").required(true).value_parser(value_parser!(PathBuf)))
+            .arg(Arg::new("focus").long("focus").value_name("SYMBOL").help("Exact name, qualified name, file:line::name or canonical ID")))
+        .subcommand(Command::new("mcp")
+            .about("Serve dependency_diagram over stdio for a fixed, read-only snapshot")
+            .arg(Arg::new("repository").required(true).value_parser(value_parser!(PathBuf))))
         .arg_required_else_help(true)
         .subcommand(
             Command::new("analyze")

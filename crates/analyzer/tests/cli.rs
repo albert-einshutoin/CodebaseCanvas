@@ -259,3 +259,108 @@ fn real_cli_rejects_unsafe_output_directory_and_target() {
         1
     );
 }
+
+#[test]
+fn mermaid_is_scoped_read_only_and_never_guesses() {
+    let repo = Repo::new();
+    repo.copy_fixture();
+    let path = repo.0.to_str().unwrap();
+    let diagram = |focus| cli(&["mermaid", path, "--focus", focus]);
+    let result = diagram("AuthService");
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let view = String::from_utf8(result.stdout).unwrap();
+    assert!(view.starts_with("flowchart LR\n"));
+    assert!(view.contains("requests token") && view.contains("TokenRepository"));
+    assert!(view.contains("exports L") && view.contains("static only"));
+    assert!(!view.contains(repo.0.to_str().unwrap()));
+    for bad in ["", "nonexistent", "GET /users"] {
+        let result = diagram(bad);
+        assert!(!result.status.success(), "{bad}");
+        assert!(result.stdout.is_empty());
+    }
+    assert!(!repo.output().exists());
+}
+
+#[test]
+fn ambiguous_diagram_offers_reusable_ids_for_escaped_paths() {
+    let repo = Repo::new();
+    for name in ["@a.ts", "@b.ts"] {
+        fs::write(repo.0.join(name), "export class Same {}").unwrap();
+    }
+    let diagram = |focus| cli(&["mermaid", repo.0.to_str().unwrap(), "--focus", focus]);
+    let failure = diagram("Same");
+    assert!(!failure.status.success());
+    let message = String::from_utf8(failure.stderr).unwrap();
+    let ids = message
+        .lines()
+        .filter_map(|s| s.split_once(" | ").map(|(_, id)| id))
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    assert!(ids.into_iter().all(|id| diagram(id).status.success()));
+}
+
+#[test]
+fn mermaid_confines_graph_data_to_plain_labels_and_reports_limits() {
+    let repo = Repo::new();
+    let methods = (0..40)
+        .map(|i| format!("method{i}() {{}}"))
+        .collect::<String>();
+    fs::write(
+        repo.0.join("hostile]%%<tag>.ts"),
+        format!("export class Many {{ {methods} }}"),
+    )
+    .unwrap();
+    let out = cli(&["mermaid", repo.0.to_str().unwrap(), "--focus", "Many"]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let result = String::from_utf8(out.stdout).unwrap();
+    assert!(result.contains("edges omitted 17"), "{result}");
+    assert!(result.contains("hostile_u5d__u25__u25__u3c_tag_u3e_"));
+    assert!(!result.contains("<tag>"));
+}
+
+#[test]
+fn stdio_serves_one_fixed_snapshot_and_rejects_path_parameters() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let repo = Repo::new();
+    repo.copy_fixture();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codebasecanvas"))
+        .arg("mcp")
+        .arg(&repo.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(br#"invalid
+{"jsonrpc":"2.0","id":1,"method":"tools/list"}
+{"jsonrpc":"2.0","id":"i","method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"client","version":"1"},"capabilities":{}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"focus":"AuthService","repo":".."}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"focus":"absent"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"focus":"AuthService"}}}
+"#).unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 7);
+    assert_eq!(replies[0]["error"]["code"], -32700);
+    assert_eq!(replies[1]["error"]["code"], -32002);
+    assert_eq!(replies[2]["id"], "i");
+    assert_eq!(
+        replies[3]["result"]["tools"][0]["name"],
+        "dependency_diagram"
+    );
+    assert_eq!(replies[4]["error"]["code"], -32602);
+    assert_eq!(replies[5]["result"]["isError"], true);
+    let text = replies[6]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("flowchart LR") && text.contains("requests token"));
+    assert!(!repo.output().exists());
+}
