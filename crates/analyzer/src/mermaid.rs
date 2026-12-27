@@ -1,7 +1,10 @@
 //! Small, evidence-backed views of the CLI's validated in-memory graph.
 use codebasecanvas_analyzer::{
-    Confidence, EdgeKind, EvidenceSource, GraphEdge, GraphNode, NodeKind, Severity, SystemGraph,
-    pipeline::Snapshot, source_index::Detail,
+    Confidence, Diagnostic, EdgeKind, EvidenceSource, GraphEdge, GraphNode, NodeKind, Severity,
+    SystemGraph,
+    discovery::{RAILS_NOTICE, RAILS_UNKNOWN},
+    pipeline::Snapshot,
+    source_index::Detail,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -71,7 +74,21 @@ fn relation(edge: &GraphEdge, from: &GraphNode, to: &GraphNode) -> String {
     text
 }
 
-fn find<'a>(graph: &'a SystemGraph, query: &str) -> Result<&'a GraphNode, String> {
+// Keep a machine-readable category separate from details such as project paths.
+pub struct Failure {
+    pub reason: &'static str,
+    pub message: String,
+}
+impl From<&'static str> for Failure {
+    fn from(message: &'static str) -> Self {
+        Self {
+            reason: "unavailable",
+            message: message.into(),
+        }
+    }
+}
+
+fn find<'a>(graph: &'a SystemGraph, query: &str) -> Result<&'a GraphNode, Failure> {
     if query.trim().is_empty() {
         return Err("Provide an exact symbol name, qualified name or ID".into());
     }
@@ -89,9 +106,11 @@ fn find<'a>(graph: &'a SystemGraph, query: &str) -> Result<&'a GraphNode, String
                     n.name
                 ) == query)
     });
-    let first = matches
-        .next()
-        .ok_or("No exact match in this snapshot. Use the module overview or a declared name.")?;
+    let first = matches.next().ok_or_else(|| Failure {
+        reason: "no_match",
+        message: "No exact match in this snapshot. Use the module overview or a declared name."
+            .into(),
+    })?;
     if let Some(second) = matches.next() {
         // Escaped display paths may be lossy. Only offer complete, reusable IDs as selectors.
         let mut message = String::from(
@@ -111,15 +130,178 @@ fn find<'a>(graph: &'a SystemGraph, query: &str) -> Result<&'a GraphNode, String
             )
             .unwrap();
         }
-        return Err(message);
+        return Err(Failure {
+            reason: "ambiguous",
+            message,
+        });
     }
     Ok(first)
 }
 
-pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<String, String> {
+struct Coverage {
+    marker: String,
+    notes: String,
+    node_limit: usize,
+    errors: usize,
+}
+
+// Count attributed diagnostics independently of the display budget. A file
+// warning can affect resolution without being attributable to this symbol.
+fn gaps(
+    graph: &SystemGraph,
+    root: Option<&GraphNode>,
+    nodes: &HashMap<&str, &GraphNode>,
+) -> Coverage {
+    let handler = root
+        .filter(|r| r.kind == NodeKind::Endpoint)
+        .and_then(|r| r.metadata.as_ref()?.get("controllerMethodId")?.as_str());
+    let mut count = 0;
+    let mut marker = String::new();
+    let mut notes = String::new();
+    let mut previous = None;
+    let mut record = |scope: &str, d: &Diagnostic| {
+        count += 1;
+        if count == 1 {
+            marker = format!(" / UNKNOWN {scope} {}", label(&d.code));
+            if let Some(line) = d.line {
+                write!(marker, " L{line}").unwrap();
+            }
+        }
+        if count <= 4 {
+            // Group only consecutive rows with the same scope, code and raw
+            // file. Escaped or shortened display paths may collide.
+            let key = (scope.to_owned(), d.code.clone(), d.file.clone());
+            if previous.as_ref() == Some(&key)
+                && let Some(line) = d.line
+            {
+                notes.pop();
+                write!(notes, ", L{line}").unwrap();
+            } else {
+                write!(
+                    notes,
+                    "  %% UNKNOWN {scope} {} {}",
+                    label(&d.code),
+                    location(d.file.as_deref(), d.line)
+                )
+                .unwrap();
+            }
+            previous = Some(key);
+            if let Some(skipped) = d.skipped_count {
+                write!(notes, " / {skipped} skipped").unwrap();
+            }
+            notes.push('\n');
+        }
+    };
+    for d in &graph.diagnostics {
+        if d.severity == Severity::Info {
+            continue;
+        }
+        if let Some(id) = d.related_node_id.as_deref() {
+            if let Some(r) = root {
+                if id == r.id
+                    || Some(id) == handler
+                    || nodes.get(id).is_some_and(|n| {
+                        n.kind == NodeKind::Method && n.parent_id.as_deref() == Some(&r.id)
+                    })
+                {
+                    record("focus", d);
+                }
+            } else if nodes.get(id).is_some_and(|n| n.kind == NodeKind::Module) {
+                record("module", d);
+            }
+        }
+    }
+    // A busy import section must never push the handler's own reason out
+    // of either the rendered label or the first four diagnostic rows.
+    if let Some(file) = root.and_then(|r| r.file.as_ref()) {
+        for d in &graph.diagnostics {
+            if d.related_node_id.is_none()
+                && d.file.as_ref() == Some(file)
+                && d.severity != Severity::Info
+                && d.code != RAILS_UNKNOWN
+            {
+                record("file only", d);
+            }
+        }
+    }
+    if count > 4 {
+        writeln!(notes, "  %% {} diagnostic rows omitted", count - 4).unwrap();
+    }
+    if count > 1 {
+        write!(marker, " and {} more", count - 1).unwrap();
+    }
+    let mut snapshot = String::new();
+    if graph.diagnostics.iter().any(|d| d.code == RAILS_UNKNOWN) {
+        snapshot.push_str(" / Rails routes not analyzed");
+    }
+    let failures = graph
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error);
+    let errors = failures.clone().count();
+    // Prefer the parse failure itself over secondary import fallout.
+    if let Some(d) = failures.min_by_key(|d| d.code != "TS_PARSE_ERROR") {
+        write!(
+            snapshot,
+            " / errors {errors} / {} {}",
+            label(&d.code),
+            location(d.file.as_deref(), d.line)
+        )
+        .unwrap();
+    }
+    if root.is_none() {
+        snapshot.push_str(&marker);
+    }
+    let node_limit = if snapshot.is_empty() {
+        MAX_NODES
+    } else {
+        writeln!(notes, "  coverage[\"UNKNOWN snapshot{snapshot}\"]").unwrap();
+        MAX_NODES - 1
+    };
+    Coverage {
+        marker,
+        notes,
+        node_limit,
+        errors,
+    }
+}
+
+pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<String, Failure> {
     let graph = &snapshot.analysis.graph;
-    let root = focus.map(|s| find(graph, s)).transpose()?;
+    let unavailable = |mut failure: Failure| {
+        let mut message = format!("Unknown: {}", failure.message);
+        if graph.diagnostics.iter().any(|d| d.code == RAILS_UNKNOWN) {
+            write!(message, " {RAILS_NOTICE}").unwrap();
+            if failure.reason == "no_match" {
+                failure.reason = "no_match_rails";
+            }
+        }
+        if let Some(d) = graph
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .min_by_key(|d| d.code != "TS_PARSE_ERROR")
+        {
+            write!(
+                message,
+                " Partial snapshot: {} {}",
+                label(&d.code),
+                location(d.file.as_deref(), d.line)
+            )
+            .unwrap();
+            if failure.reason == "no_match" {
+                failure.reason = "partial";
+            }
+        }
+        failure.message = message;
+        failure
+    };
+    let root = focus
+        .map(|s| find(graph, s))
+        .transpose()
+        .map_err(unavailable)?;
     let nodes: HashMap<_, _> = graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let coverage = gaps(graph, root, &nodes);
     if view == "impact" && root.is_none() {
         return Err("Impact requires a focus".into());
     }
@@ -130,7 +312,7 @@ pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<St
             NodeKind::Service | NodeKind::Repository | NodeKind::Controller
         )
     {
-        return summary(snapshot, root, &nodes);
+        return summary(snapshot, root, &nodes, &coverage);
     }
     let mut selected = Vec::<&str>::new();
     let mut related = HashSet::new();
@@ -190,7 +372,7 @@ pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<St
                 selected.len() - 1
             });
         }
-        if selected.len() > MAX_NODES {
+        if selected.len() > coverage.node_limit {
             selected.truncate(start);
             continue;
         }
@@ -210,14 +392,16 @@ pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<St
             if selected.contains(&n.id.as_str()) {
                 continue;
             }
-            if selected.len() < MAX_NODES {
+            if selected.len() < coverage.node_limit {
                 selected.push(&n.id);
             } else {
                 missing_modules += 1;
             }
         }
         if selected.is_empty() {
-            return Err("No recognized modules. Try an exact class or method name.".into());
+            return Err(unavailable(
+                "No recognized modules. Try an exact class or method name.".into(),
+            ));
         }
     }
     let scope = if view == "impact" {
@@ -227,11 +411,7 @@ pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<St
     } else {
         "module imports"
     };
-    let errors = graph
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .count();
+    let errors = coverage.errors;
     let mut out = format!(
         "flowchart LR\n  %% {} | {scope} | static only, no runtime guarantees | errors {errors} | edges omitted {} | modules omitted {missing_modules}\n",
         graph.metadata.analyzed_at,
@@ -241,9 +421,18 @@ pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<St
         let n = nodes[id];
         let name = label(n.qualified_name.as_deref().unwrap_or(&n.name));
         let loc = location(n.file.as_deref(), n.line);
-        writeln!(out, "  n{i}[\"{name} / {:?} / {loc}\"]", n.kind).unwrap();
+        let status = if i == 0 && root.is_some() {
+            coverage.marker.as_str()
+        } else {
+            ""
+        };
+        writeln!(out, "  n{i}[\"{name} / {:?} / {loc}{status}\"]", n.kind).unwrap();
     }
     out.push_str(&links);
+    out.push_str(&coverage.notes);
+    if candidates.is_empty() {
+        out.push_str("  %% No edges recorded in this view. Other dependencies remain unknown.\n");
+    }
     if let Some(root) = root {
         let mut count = 0;
         let mut note = |line: Option<u64>, text: String| {
@@ -294,14 +483,6 @@ pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<St
                 note(Some(site.line), text);
             }
         }
-        for d in graph
-            .diagnostics
-            .iter()
-            .filter(|d| d.related_node_id.as_deref() == Some(root.id.as_str()))
-            .take(MAX_NOTES + 1)
-        {
-            note(d.line, label(&d.code));
-        }
         if count > MAX_NOTES {
             out.push_str("  %% more focus notes omitted\n");
         }
@@ -325,17 +506,19 @@ fn summary(
     snapshot: &Snapshot,
     root: &GraphNode,
     nodes: &HashMap<&str, &GraphNode>,
-) -> Result<String, String> {
+    coverage: &Coverage,
+) -> Result<String, Failure> {
     let graph = &snapshot.analysis.graph;
+    let Coverage { marker, notes, .. } = coverage;
     let mut out = format!(
-        "flowchart LR\n  n0[\"{} {}\"]\n",
+        "flowchart LR\n  n0[\"{} {}{marker}\"]\n",
         label(&root.name),
         location(root.file.as_deref(), root.line)
     );
     let mut count = 0;
     let mut omitted = 0;
     let mut edge = |out: &mut String, incoming: bool, title: String, text: String| {
-        if count + 1 >= MAX_NODES {
+        if count + 1 >= coverage.node_limit {
             omitted += 1;
             return;
         }
@@ -353,11 +536,15 @@ fn summary(
             writeln!(out, "  %% {text}").unwrap();
         }
     };
-    for p in snapshot
+    let parameters = snapshot
         .parameters
         .iter()
-        .filter(|p| p.consumer_id == root.id)
-    {
+        .filter(|p| p.consumer_id == root.id);
+    let count = parameters.clone().count();
+    if count > 0 {
+        writeln!(out, "  %% Constructor implementation parameters: {count} (name:type, generic arguments omitted). Token resolution is separate.").unwrap();
+    }
+    for p in parameters {
         let line = p.site.line;
         let ty = match &p.annotation {
             Some((name, ty)) => format!("{}:{}", label(name), label(ty)),
@@ -365,14 +552,17 @@ fn summary(
         };
         if let Ok(target) = &p.target {
             let symbol = &nodes[target.as_str()].name;
-            let text = if p.annotation.as_ref().is_some_and(|(_, t)| t == symbol) {
-                ty
-            } else {
-                format!("{ty} / {}", label(symbol))
+            let text = match &p.annotation {
+                None => label(symbol),
+                Some((_, t)) if t == symbol => ty,
+                Some(_) => format!("{ty} / token {}", label(symbol)),
             };
             edge(&mut out, false, format!("requests token L{line}"), text);
         } else {
-            note(&mut out, format!("ctor L{line} {ty} token unresolved"));
+            note(
+                &mut out,
+                format!("constructor L{line} {ty} token unresolved"),
+            );
         }
     }
     if let Some(index) = &graph.metadata.source_index {
@@ -381,7 +571,7 @@ fn summary(
                 note(
                     &mut out,
                     format!(
-                        "L{} InjectRepository {} for {}",
+                        "L{} TypeORM InjectRepository export, entity argument {} on constructor parameter {}",
                         site.line,
                         label(entity),
                         label(parameter)
@@ -512,26 +702,18 @@ fn summary(
             );
         }
     }
+    out.push_str(notes);
     for d in graph.diagnostics.iter().filter(|d| {
-        d.related_node_id.as_deref().is_some_and(|id| {
-            id == root.id
-                || (modules.contains(id) && d.code.starts_with("unsupported_module_"))
-                || (d.code.starts_with("unsupported_route_")
-                    && nodes
-                        .get(id)
-                        .is_some_and(|n| n.parent_id.as_deref() == Some(&root.id)))
-        })
+        d.related_node_id
+            .as_deref()
+            .is_some_and(|id| modules.contains(id) && d.code.starts_with("unsupported_module_"))
     }) {
         note(
             &mut out,
             format!("{} {}", label(&d.code), location(d.file.as_deref(), d.line)),
         );
     }
-    let errors = graph
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .count();
+    let errors = coverage.errors;
     let missing = omitted + note_count.saturating_sub(MAX_NOTES);
     writeln!(
         out,

@@ -3,6 +3,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const RAILS_UNKNOWN: &str = "unsupported_rails_routes";
+pub const RAILS_NOTICE: &str =
+    "Unknown: config/routes.rb is present. Rails routes and controller actions are not analyzed.";
+
 const EXCLUDED_DIRS: &[&str] = &[
     ".git",
     ".codebasecanvas",
@@ -245,6 +249,17 @@ fn walk(
                 diagnostics,
                 kind,
             )?;
+        } else if kind == FileKind::TypeScript
+            && metadata.is_file()
+            && resolved.ends_with("config/routes.rb")
+        {
+            // A conventional path is a coverage warning, never evidence of a route.
+            diagnostics.push(diagnostic(
+                RAILS_UNKNOWN,
+                Severity::Warning,
+                RAILS_NOTICE,
+                Some(&root.relative_path(&resolved)?),
+            ));
         } else if metadata.is_file()
             && resolved
                 .file_name()

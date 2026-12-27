@@ -17,6 +17,13 @@ const render = (g = graph) => renderToStaticMarkup(createElement(AnalysisPanel, 
 }));
 
 describe('whole snapshot diagnostics', () => {
+  it('shows unsupported Rails coverage and avoids claiming an empty project', () => {
+    const empty = valid([{ severity: 'warning', code: 'unsupported_rails_routes', file: 'config/routes.rb', message: 'Unknown' }]);
+    const html = render(SystemGraphSchema.parse({ ...empty, nodes: [], edges: [] }));
+    expect(html).toContain('Rails coverage unknown');
+    expect(html).toContain('Dependencies unknown');
+    expect(render()).not.toContain('Rails coverage unknown');
+  });
   it('retains every fixture field and separates global counters from local details', () => {
     const model = graphDiagnostics(graph);
     expect(model.counts).toEqual({ info: 0, warning: 15, error: 0 });

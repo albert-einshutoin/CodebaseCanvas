@@ -8,6 +8,23 @@ pub struct Repository {
 }
 
 impl Repository {
+    #[cfg(unix)]
+    pub fn create_hook(&self, client: &str, config: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        let (dir, name) = match client {
+            "codex" => (".codex", "hooks.json"),
+            "claude" => (".claude", "settings.local.json"),
+            _ => return Err("Invalid client".into()),
+        };
+        self.root.verify_directory(&self.directory)?;
+        unix::publish(&self.directory, dir, name, |file| file.write_all(config))
+            .map_err(|e| format!("Cannot create {dir}/{name}: {e}. Existing settings are never replaced. Run init without --write to inspect the hook."))?;
+        eprintln!(
+            "Created {dir}/{name}. Review the command and trust settings in {client} before use."
+        );
+        Ok(())
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         // Capture the selected directory before resolving any symlink/canonical path.
         let before =
@@ -88,8 +105,8 @@ mod unix {
         }
     }
 
-    fn check_directory(root: &File, directory: &OwnedFd) -> io::Result<()> {
-        let named = fs::statat(root, DIRECTORY, AtFlags::SYMLINK_NOFOLLOW)?;
+    fn check_directory(root: &File, dir: &str, directory: &OwnedFd) -> io::Result<()> {
+        let named = fs::statat(root, dir, AtFlags::SYMLINK_NOFOLLOW)?;
         let opened = fs::fstat(directory)?;
         if FileType::from_raw_mode(named.st_mode) != FileType::Directory
             || named.st_dev != opened.st_dev
@@ -104,14 +121,25 @@ mod unix {
         root: &File,
         write: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<()> {
-        match fs::mkdirat(root, DIRECTORY, Mode::RWXU) {
+        publish(root, DIRECTORY, TARGET, write)
+    }
+
+    pub(super) fn publish(
+        root: &File,
+        dir: &str,
+        target: &str,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        match fs::mkdirat(root, dir, Mode::RWXU) {
             Ok(()) | Err(Errno::EXIST) => {}
             Err(error) => return Err(error.into()),
         }
         // All later operations use the opened directory, never re-follow a path symlink.
-        let directory = fs::openat(root, DIRECTORY, DIR_FLAGS, Mode::empty())?;
-        check_directory(root, &directory)?;
-        check_target(&directory)?;
+        let directory = fs::openat(root, dir, DIR_FLAGS, Mode::empty())?;
+        check_directory(root, dir, &directory)?;
+        if dir == DIRECTORY {
+            check_target(&directory)?;
+        }
         let mut temporary = None;
         for _ in 0..16 {
             let name = format!(
@@ -136,11 +164,13 @@ mod unix {
         let (name, mut file) =
             temporary.ok_or_else(|| io::Error::other("temporary output names exhausted"))?;
         let result = (|| {
-            check_directory(root, &directory)?;
+            check_directory(root, dir, &directory)?;
             write(&mut file)?;
             file.sync_all()?;
-            check_directory(root, &directory)?;
-            check_target(&directory)?;
+            check_directory(root, dir, &directory)?;
+            if dir == DIRECTORY {
+                check_target(&directory)?;
+            }
             let named = fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
             let opened = fs::fstat(&file)?;
             if FileType::from_raw_mode(named.st_mode) != FileType::RegularFile
@@ -149,8 +179,19 @@ mod unix {
             {
                 return Err(io::Error::other("temporary output changed during save"));
             }
-            // rename replaces a target symlink itself; it never writes to its referent.
-            fs::renameat(&directory, name.as_str(), &directory, TARGET)?;
+            if dir == DIRECTORY {
+                fs::renameat(&directory, name.as_str(), &directory, target)?;
+            } else {
+                // Atomic create-only publication, even if another client writes first.
+                fs::linkat(
+                    &directory,
+                    name.as_str(),
+                    &directory,
+                    target,
+                    AtFlags::empty(),
+                )?;
+                fs::unlinkat(&directory, name.as_str(), AtFlags::empty())?;
+            }
             Ok(())
         })();
         if let Err(error) = result {

@@ -28,6 +28,10 @@ export function AnalysisPanel({ graph, generation, visibleIds, onNavigate }: Pro
     <h2>Analysis snapshot</h2>
     <p>In file: {graph.nodes.length} nodes · {graph.edges.length} edges · {model.rows.length} diagnostics</p>
     <p>info: {model.counts.info} · warning: {model.counts.warning} · error: {model.counts.error}</p>
+    {model.codes.includes('unsupported_rails_routes') && <p className="observations">
+      <strong>Rails coverage unknown.</strong> This snapshot reports a config/routes.rb file. Rails routes and actions were not analyzed.
+    </p>}
+    {graph.nodes.length === 0 && <p className="observations"><strong>Dependencies unknown.</strong> An empty graph does not establish that the project has no dependencies.</p>}
     {model.counts.error > 0 && <p className="error"><strong>Graph may be incomplete.</strong> Analyzer error diagnostics are recorded in this validated snapshot.</p>}
     <p>Analyzed at (UTC): <time dateTime={graph.metadata.analyzedAt}>{graph.metadata.analyzedAt}</time>.
       This is a snapshot; after source changes, re-run analysis and choose the graph again.</p>

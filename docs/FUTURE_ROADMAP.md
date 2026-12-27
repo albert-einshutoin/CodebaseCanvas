@@ -2,6 +2,14 @@
 
 This file is intentionally non-binding for the PoC.
 
+## Framework coverage after NestJS
+
+Planned targets include TypeScript and JavaScript, React and Next.js, Express and Fastify, **Ruby on Rails**, Python and FastAPI, Go, and Rust. Expand only after measuring accuracy and usefulness on unfamiliar NestJS projects.
+
+For Rails, start with literal HTTP routes in `config/routes.rb` and unambiguous controller action declarations. Require source locations for both ends. Track resource expansion, namespaces, engines, concerns and Active Record separately. Dynamic dispatch, conditional routing and unverified autoloading stay unknown. Do not boot the application or evaluate project Ruby.
+
+Currently the analyzer reports `unsupported_rails_routes` when it encounters a conventional `config/routes.rb` file. This records a coverage gap. No Rails routes or actions are inferred. Absence of this notice cannot exclude a Rails component.
+
 ## v0.1 — System Canvas
 - Repository analysis
 - Architecture visualization
@@ -31,7 +39,7 @@ This file is intentionally non-binding for the PoC.
 - Change coupling
 
 ## v0.5 — Agent Integration
-- MCP server
+- Local MCP server and optional prompt prefetch (available for current static coverage)
 - Query graph from coding agents
 - Retrieve scoped context
 - No bundled LLM required

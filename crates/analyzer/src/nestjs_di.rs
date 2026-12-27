@@ -162,6 +162,26 @@ impl Collector<'_> {
         }
     }
     fn token(&self, p: &FormalParameter<'_>) -> Result<String, String> {
+        // Only the explicit value is authoritative. Never infer a different
+        // token from the annotation when a decorator cannot be resolved.
+        if let [decorator] = p.decorators.as_slice()
+            && self.origin(decorator) == Some("Inject")
+            && let Expression::CallExpression(call) = &decorator.expression
+            && !call.optional
+            && call.type_arguments.is_none()
+            && let [argument] = call.arguments.as_slice()
+            && let Some(Expression::Identifier(id)) = argument.as_expression()
+            && matches!(&p.pattern, BindingPattern::BindingIdentifier(_))
+            && p.initializer.is_none()
+        {
+            return self.class_token(id.span.start).map_err(|reason| {
+                if reason == "unsupported_di_reference" {
+                    "unsupported_di_custom_token".into()
+                } else {
+                    reason
+                }
+            });
+        }
         if let Some(code) = self.decorators(&p.decorators) {
             return Err(code.into());
         }
@@ -180,9 +200,10 @@ impl Collector<'_> {
         if reference.type_arguments.is_some() {
             return Err("unsupported_di_type".into());
         }
-        let (target, kind) = if let Some(reference) =
-            self.resolver.at_reference(self.file, id.span.start)
-        {
+        self.class_token(id.span.start)
+    }
+    fn class_token(&self, start: u32) -> Result<String, String> {
+        let (target, kind) = if let Some(reference) = self.resolver.at_reference(self.file, start) {
             let binding = self.resolver.import_for(reference);
             // An established interface is intrinsically type-only; keep the oracle's
             // more specific reason ahead of the general type-only export guard.
@@ -208,7 +229,7 @@ impl Collector<'_> {
                 Resolution::Unresolved { .. } => return Err("unsupported_di_reference".into()),
             }
         } else {
-            let Some((id, kind)) = self.resolver.local_reference(self.file, id.span.start) else {
+            let Some((id, kind)) = self.resolver.local_reference(self.file, start) else {
                 return Err("unsupported_di_reference".into());
             };
             (id, *kind)
@@ -231,7 +252,7 @@ impl Collector<'_> {
     fn diagnostic(&mut self, consumer: &str, span: Span, code: &str) {
         let reason = match code {
             "unsupported_di_custom_token" => {
-                "Explicit NestJS Inject token forms are outside this PoC; type annotation is not a fallback."
+                "Unknown injection token. Only a single class identifier in a verified @Inject is supported."
             }
             "unsupported_di_decorator" => {
                 "NestJS parameter decorator is outside this PoC; type annotation is not a fallback."

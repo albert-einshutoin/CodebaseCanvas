@@ -108,6 +108,11 @@ it('labels static/instance methods and rejects invalid source/evidence/endpoint 
   expect(methods.map(n => nodeDetails(graph, n.id)!.methodKind).sort()).toEqual(['instance', 'static']);
   const html = renderToStaticMarkup(createElement(NodeDetails, { copyKey: 'test', graph, details: d, visibleIds: new Set(graph.nodes.filter(n => n.kind !== 'method').map(n => n.id)), onNavigate: () => {}, onSelectRelation: () => {}, onClose: () => {} }));
   expect(html).toContain('Open target scope &amp; go (breadcrumb keeps return scope)');
+  const unknowns = html.split('aria-label="What remains unknown"')[1]?.split('</section>')[0];
+  expect(unknowns).toContain('A missing edge cannot rule out a dependency');
+  const reason = d.relatedDiagnostics.flatMap(group => group.diagnostics)[0];
+  expect(unknowns).toContain(sourcePosition(reason));
+  expect(unknowns).toContain(reason.message);
   expect(html).toContain('(static)'); expect(html).toContain('(instance)');
   for (const mutate of [
     (g: typeof graph) => { g.nodes[0].evidence = []; },

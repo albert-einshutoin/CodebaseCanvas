@@ -3,6 +3,8 @@ use codebasecanvas_analyzer::{Severity, discovery::RepositoryRoot, pipeline::Ana
 use std::path::PathBuf;
 
 pub fn command() -> Command {
+    let auto = Arg::new("auto").long("auto").action(clap::ArgAction::SetTrue)
+        .help("Add project metadata to every matching prompt, even outside investigations. Default: only prompts starting with 'cbc '");
     Command::new("codebasecanvas")
         .version(env!("CARGO_PKG_VERSION"))
         .about("Analyze a local repository into a validated SystemGraph")
@@ -12,12 +14,22 @@ pub fn command() -> Command {
             .arg(Arg::new("view").long("view").value_parser(["summary","graph","impact"]).help("Class summary, full graph neighborhood (default), or direct incoming edges"))
             .arg(Arg::new("repository").required(true).value_parser(value_parser!(PathBuf)))
             .arg(Arg::new("focus").long("focus").value_name("SYMBOL").help("Exact name, qualified name, file:line::name or canonical ID")))
+        .subcommand(Command::new("init")
+            .about("Preview a project prompt hook for a trusted repository. Matching prompts add local MCP evidence to your AI client's input")
+            .arg(auto.clone())
+            .arg(Arg::new("repository").required(true).value_parser(value_parser!(PathBuf)))
+            .arg(Arg::new("client").long("client").required(true).value_parser(["codex","claude"]))
+            .arg(Arg::new("write").long("write").action(clap::ArgAction::SetTrue).help("Create new project settings only. Authorizes automatic sharing of matching dependency metadata with this client")))
+        .subcommand(Command::new("hook")
+            .about("Read a UserPromptSubmit event on stdin and return local MCP context for this trusted repository")
+            .arg(auto)
+            .arg(Arg::new("repository").required(true).value_parser(value_parser!(PathBuf))))
         .subcommand(Command::new("brief")
-            .about("Read a question on stdin and print it with local MCP evidence for one named class")
+            .about("Read a question on stdin and print it with local MCP evidence for one named class or HTTP route")
             .arg(Arg::new("repository").required(true).value_parser(value_parser!(PathBuf)))
             .arg(Arg::new("focus").long("focus").value_name("SYMBOL").help("Specify the exact symbol if the question does not name a single class")))
         .subcommand(Command::new("mcp")
-            .about("Serve dependency_diagram over stdio for a fixed, read-only snapshot")
+            .about("Serve dependency_diagram over stdio for a fixed repository. Refresh on each request on Unix")
             .arg(Arg::new("repository").required(true).value_parser(value_parser!(PathBuf))))
         .arg_required_else_help(true)
         .subcommand(
@@ -40,6 +52,7 @@ pub struct Summary {
     pub info: usize,
     pub warnings: usize,
     pub errors: usize,
+    pub rails_unknown: bool,
 }
 
 pub fn analyze(
@@ -56,6 +69,10 @@ pub fn analyze(
         prisma_schemas: analysis.prisma_schemas,
         nodes: graph.nodes.len(),
         edges: graph.edges.len(),
+        rails_unknown: graph
+            .diagnostics
+            .iter()
+            .any(|d| d.code == codebasecanvas_analyzer::discovery::RAILS_UNKNOWN),
         info: graph
             .diagnostics
             .iter()

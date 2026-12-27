@@ -153,7 +153,7 @@ Endpoint metadata requires `httpMethod`, normalized `path`, and `controllerMetho
 
 ### DI token boundary
 
-Every `injects` edge has `metadata.semantics: "requested_token"`. A resolved constructor reference must denote a runtime class value, not an interface or type-only import. Custom `@Inject` arguments and ambiguous tokens remain unsupported with diagnostics.
+Every `injects` edge has `metadata.semantics: "requested_token"`. A resolved constructor reference must denote a runtime class value. A single verified NestJS parameter decorator `@Inject(C)` can request a uniquely bound local class value, including a direct import alias. It takes precedence over any annotation. Strings, computed expressions, ambiguous bindings, interfaces, type-only references and unsupported decorator combinations remain unknown with diagnostics. A rejected decorator never authorizes inferring a token from its parameter type.
 
 For `{ provide: UsersService, useClass: MockUsersService }`, a constructor requesting `UsersService` may have a confirmed requested-token edge to `UsersService`; no edge asserts that a `UsersService` implementation executes. UI/context labels must say “Requests token” / “Requested by”. Module visibility, provider overrides, and runtime availability are not proven by this edge.
 

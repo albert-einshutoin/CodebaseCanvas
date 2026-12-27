@@ -456,7 +456,6 @@ fn explicit_inject_precedes_resolvable_or_invalid_type() {
     for expr in [
         "Wire('CACHE')",
         "Wire(SYMBOL)",
-        "Wire(Good)",
         "Wire(forwardRef(() => Good))",
         "Wire()",
         "Wire",
@@ -479,6 +478,43 @@ fn explicit_inject_precedes_resolvable_or_invalid_type() {
             assert!(findings.parameters[0].target.is_err());
             assert!(findings.parameters[1].target.is_ok());
         }
+    }
+}
+#[test]
+fn explicit_class_token_uses_only_the_verified_argument() {
+    let repo = Repo::new(
+        "import {Injectable, Inject as Wire} from '@nestjs/common';
+         import {Value as Imported} from './tokens';
+         class Token {} class Annotation {}
+         @Injectable() class Consumer {
+           constructor(@Wire(Token) a: Annotation, @Wire(Imported) b: Missing) {}
+         }",
+    );
+    repo.write("tokens.ts", "export class Value {}");
+    let g = graph(&repo.resolver());
+    assert!(di_codes(&g).is_empty());
+    let edges = injects(&g);
+    assert_eq!(edges.len(), 2);
+    for expected in [id("main.ts", &[], "Token"), id("tokens.ts", &[], "Value")] {
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.to == expected && e.evidence[0].line == Some(5))
+        );
+    }
+    for token in [
+        "import type {Value as Token} from './tokens';",
+        "declare class Token {}",
+        "const Token = choose();",
+    ] {
+        let repo = Repo::new(&format!(
+            "import {{Inject, Injectable}} from '@nestjs/common'; {token} class Annotation {{}}
+             @Injectable() class Consumer {{ constructor(@Inject(Token) a: Annotation) {{}} }}"
+        ));
+        repo.write("tokens.ts", "export class Value {}");
+        let g = graph(&repo.resolver());
+        assert!(injects(&g).is_empty(), "{token}");
+        assert_eq!(di_codes(&g).len(), 1);
     }
 }
 #[test]

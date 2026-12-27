@@ -38,6 +38,7 @@ pub struct Session {
     #[cfg(unix)]
     directory: std::fs::File,
     cache: crate::resolver::ParseCache,
+    requested: bool,
     current: Option<Snapshot>,
 }
 impl Session {
@@ -53,15 +54,16 @@ impl Session {
             .map_err(|_| "cannot pin repository directory")?
             .into()
         };
-        let mut session = Self {
+        // Pin immediately, analyze at first lookup. A client can wait for
+        // arbitrarily long between initialization and its first tool call.
+        Ok(Self {
             #[cfg(unix)]
             directory,
             root,
             cache: Default::default(),
+            requested: false,
             current: None,
-        };
-        session.load()?;
-        Ok(session)
+        })
     }
     fn load(&mut self) -> Result<(), String> {
         #[cfg(unix)]
@@ -74,13 +76,18 @@ impl Session {
         Ok(())
     }
     pub fn get(&mut self, refresh: bool) -> Result<&Snapshot, String> {
-        if refresh {
+        if refresh || !self.requested {
+            self.requested = true;
             // A failed refresh must not leave an older answer available.
             self.current = None;
-            #[cfg(unix)]
-            self.load()?;
             #[cfg(not(unix))]
-            return Err("Refresh requires Unix directory identity. Restart the server.".into());
+            if refresh {
+                return Err("Refresh requires Unix directory identity. Restart the server.".into());
+            }
+            self.load()?;
+        } else {
+            #[cfg(unix)]
+            self.root.verify_directory(&self.directory)?;
         }
         self.current
             .as_ref()
