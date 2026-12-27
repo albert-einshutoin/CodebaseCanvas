@@ -15,7 +15,84 @@ pub struct Analysis {
 }
 
 pub fn analyze(root: &RepositoryRoot, analyzed_at: &str) -> Result<Analysis, String> {
-    let resolver = ImportResolver::analyze(root)?;
+    Ok(snapshot(root, analyzed_at)?.analysis)
+}
+
+/// Keep declaration evidence together with its graph, without adding syntax
+/// to the wire format or rereading files after parsing.
+pub struct Snapshot {
+    pub analysis: Analysis,
+    pub parameters: Vec<nestjs_di::DiFinding>,
+    pub handler_lines: std::collections::BTreeMap<String, u64>,
+    pub empty_exports: std::collections::BTreeMap<String, u64>,
+    pub exports: Vec<(String, String, u64)>,
+}
+
+pub fn snapshot(root: &RepositoryRoot, analyzed_at: &str) -> Result<Snapshot, String> {
+    assemble(root, analyzed_at, ImportResolver::analyze(root)?)
+}
+
+/// Read-only, single-root cache, confined to the lifetime of one stdio session.
+pub struct Session {
+    root: RepositoryRoot,
+    #[cfg(unix)]
+    directory: std::fs::File,
+    cache: crate::resolver::ParseCache,
+    current: Option<Snapshot>,
+}
+impl Session {
+    pub fn open(root: RepositoryRoot) -> Result<Self, String> {
+        #[cfg(unix)]
+        let directory = {
+            use rustix::fs::{Mode, OFlags, open};
+            open(
+                root.path(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| "cannot pin repository directory")?
+            .into()
+        };
+        let mut session = Self {
+            #[cfg(unix)]
+            directory,
+            root,
+            cache: Default::default(),
+            current: None,
+        };
+        session.load()?;
+        Ok(session)
+    }
+    fn load(&mut self) -> Result<(), String> {
+        #[cfg(unix)]
+        self.root.verify_directory(&self.directory)?;
+        let resolver = ImportResolver::analyze_cached(&self.root, Some(&mut self.cache))?;
+        let snapshot = assemble(&self.root, &utc_now()?, resolver)?;
+        #[cfg(unix)]
+        self.root.verify_directory(&self.directory)?;
+        self.current = Some(snapshot);
+        Ok(())
+    }
+    pub fn get(&mut self, refresh: bool) -> Result<&Snapshot, String> {
+        if refresh {
+            // A failed refresh must not leave an older answer available.
+            self.current = None;
+            #[cfg(unix)]
+            self.load()?;
+            #[cfg(not(unix))]
+            return Err("Refresh requires Unix directory identity. Restart the server.".into());
+        }
+        self.current
+            .as_ref()
+            .ok_or_else(|| "No valid snapshot. Retry with refresh=true.".into())
+    }
+}
+
+fn assemble(
+    root: &RepositoryRoot,
+    analyzed_at: &str,
+    resolver: ImportResolver,
+) -> Result<Snapshot, String> {
     let typescript_sources = resolver.sources().count();
     let root_name = root
         .path()
@@ -42,7 +119,8 @@ pub fn analyze(root: &RepositoryRoot, analyzed_at: &str) -> Result<Analysis, Str
     }
     let modules = nestjs_modules::analyze(&resolver, &builder)?;
     modules.apply(&mut builder)?;
-    nestjs_routes::analyze(&resolver, &builder)?.apply(&mut builder)?;
+    let routes = nestjs_routes::analyze(&resolver, &builder)?;
+    routes.apply(&mut builder)?;
     let di = nestjs_di::analyze(&resolver, &builder)?;
     di.apply(&mut builder)?;
     let calls = calls::analyze(&resolver, &builder)?;
@@ -51,6 +129,21 @@ pub fn analyze(root: &RepositoryRoot, analyzed_at: &str) -> Result<Analysis, Str
     let prisma = prisma::analyze(root)?;
     let prisma_schemas = usize::from(prisma.selected_schema.is_some());
     prisma.apply(&mut builder, resolver.diagnostics())?;
+    let mut exports = Vec::new();
+    for module in &modules.modules {
+        for entry in &module.entries {
+            if entry.field == nestjs_modules::ModuleField::Exports
+                && let Ok(id) = &entry.target
+            {
+                exports.push((module.module_id.clone(), id.clone(), entry.site.line));
+            }
+        }
+    }
+    let empty_exports = modules
+        .modules
+        .iter()
+        .filter_map(|m| m.empty_exports_line.map(|line| (m.module_id.clone(), line)))
+        .collect();
     let sites = modules
         .modules
         .into_iter()
@@ -58,10 +151,20 @@ pub fn analyze(root: &RepositoryRoot, analyzed_at: &str) -> Result<Analysis, Str
         .chain(di.sites)
         .chain(calls.observations);
     let graph = builder.finish_indexed(crate::source_index::SourceIndex::new(&resolver, sites))?;
-    Ok(Analysis {
-        graph,
-        typescript_sources,
-        prisma_schemas,
+    Ok(Snapshot {
+        handler_lines: routes
+            .routes
+            .into_iter()
+            .map(|r| (r.handler_id, r.handler_site.line))
+            .collect(),
+        parameters: di.parameters,
+        empty_exports,
+        exports,
+        analysis: Analysis {
+            graph,
+            typescript_sources,
+            prisma_schemas,
+        },
     })
 }
 

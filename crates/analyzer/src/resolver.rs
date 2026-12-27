@@ -177,6 +177,12 @@ impl ImportResolver {
     }
 
     pub fn analyze(root: &RepositoryRoot) -> Result<Self, String> {
+        Self::analyze_cached(root, None)
+    }
+    pub(crate) fn analyze_cached(
+        root: &RepositoryRoot,
+        mut cache: Option<&mut ParseCache>,
+    ) -> Result<Self, String> {
         let discovered = discover(root)?;
         let mut result = Self {
             sources: BTreeMap::new(),
@@ -214,8 +220,16 @@ impl ImportResolver {
             let path = root.resolve(&file)?;
             let source = fs::read_to_string(path)
                 .map_err(|_| "resolver source cannot be read".to_owned())?;
-            files.insert(file.clone(), parse_file(&file, &source));
+            let facts = if let Some(cache) = cache.as_deref_mut() {
+                cache.get(&file, &source)
+            } else {
+                Arc::new(parse_file(&file, &source))
+            };
+            files.insert(file.clone(), facts);
             result.sources.insert(file, source);
+        }
+        if let Some(cache) = cache {
+            cache.0.retain(|path, _| files.contains_key(path));
         }
         for (file, facts) in &files {
             result.diagnostics.extend(facts.diagnostics.clone());
@@ -250,7 +264,7 @@ impl ImportResolver {
                     &files,
                     file,
                     raw,
-                    unsupported_config,
+                    &unsupported_config,
                 );
                 let type_only = raw.type_only
                     || matches!(
@@ -398,6 +412,23 @@ struct RawReference {
     site: SourceSite,
     symbol: SymbolId,
     consumer: Option<String>,
+}
+// Only file-local facts can be reused. Recompute cross-file bindings after
+// every refresh, including changes to exports, aliases and the file set.
+#[derive(Default)]
+pub(crate) struct ParseCache(BTreeMap<String, (String, Arc<FileFacts>)>);
+impl ParseCache {
+    fn get(&mut self, file: &str, source: &str) -> Arc<FileFacts> {
+        let hash = crate::source_index::digest(source.as_bytes());
+        if let Some((previous, facts)) = self.0.get(file)
+            && previous == &hash
+        {
+            return Arc::clone(facts);
+        }
+        let facts = Arc::new(parse_file(file, source));
+        self.0.insert(file.to_owned(), (hash, Arc::clone(&facts)));
+        facts
+    }
 }
 #[derive(Default)]
 struct FileFacts {
@@ -721,16 +752,37 @@ fn resolve_target(
     root: &RepositoryRoot,
     filesystem: &RootFileSystem,
     resolver: &ResolverGeneric<RootFileSystem>,
-    files: &BTreeMap<String, FileFacts>,
+    files: &BTreeMap<String, Arc<FileFacts>>,
     file: &str,
     raw: &RawImport,
-    config: ConfigImpact,
+    config: &ConfigImpact,
 ) -> Resolution {
     let unresolved = |reason| Resolution::Unresolved { reason };
     if files[file].failed || (raw.local.is_some() && raw.symbol.is_none()) {
         return unresolved(UnresolvedReason::ParseIncomplete);
     }
-    if is_relative(&raw.specifier) {
+    // TypeScript substitutes a .ts source for a .js import. Only follow an
+    // explicit identity mapping, and only into the discovered source set.
+    let alias = raw
+        .specifier
+        .split_once('/')
+        .is_some_and(|(dir, _)| config.identity.iter().any(|d| d == dir));
+    if alias && !is_external_specifier(&raw.specifier) {
+        return unresolved(UnresolvedReason::BoundaryViolation);
+    }
+    let target = if alias {
+        let Some(stem) = raw.specifier.strip_suffix(".js") else {
+            return unresolved(UnresolvedReason::UnsupportedConfig);
+        };
+        let path = root.path().join(format!("{stem}.ts"));
+        if filesystem.candidate(&path).is_err() {
+            return unresolved(UnresolvedReason::BoundaryViolation);
+        }
+        let Ok(target) = root.relative_path(&path) else {
+            return unresolved(UnresolvedReason::MissingModule);
+        };
+        Some(target)
+    } else if is_relative(&raw.specifier) {
         if checked_request(filesystem, file, &raw.specifier).is_err() {
             return unresolved(UnresolvedReason::BoundaryViolation);
         }
@@ -750,6 +802,11 @@ fn resolve_target(
         let Ok(target) = root.relative_path(resolved.path()) else {
             return unresolved(UnresolvedReason::BoundaryViolation);
         };
+        Some(target)
+    } else {
+        None
+    };
+    if let Some(target) = target {
         let Some(target_facts) = files.get(&target) else {
             return unresolved(UnresolvedReason::MissingModule);
         };
@@ -902,10 +959,11 @@ fn checked_request(
     )
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct ConfigImpact {
     bare: bool,
     relative: bool,
+    identity: Vec<String>,
 }
 
 fn check_config(
@@ -943,8 +1001,9 @@ fn check_config(
         || !config.references.is_empty()
         || config.compiler_options.root_dirs.is_some()
         || module_suffixes;
-    let impact = ConfigImpact {
+    let mut impact = ConfigImpact {
         relative,
+        identity: Vec::new(),
         bare: relative
             || config.compiler_options.base_url.is_some()
             || config.compiler_options.paths.is_some(),
@@ -989,6 +1048,30 @@ fn check_config(
         }
     }
     let violation = candidates.iter().any(|p| filesystem.candidate(p).is_err());
+    // A wildcard, remapping, baseUrl or inherited option can also shadow
+    // package imports. In those cases retain the conservative diagnostic.
+    if !violation
+        && !relative
+        && config.compiler_options.base_url.is_none()
+        && let Some(paths) = raw["compilerOptions"]["paths"].as_object()
+        && !paths.is_empty()
+        && let Some(identity) = paths
+            .iter()
+            .map(|(key, value)| {
+                let dir = key.strip_suffix("/*")?;
+                (!dir.is_empty()
+                    && dir
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    && *value == serde_json::json!([format!("./{key}")]))
+                .then(|| dir.to_owned())
+            })
+            .collect::<Option<Vec<_>>>()
+    {
+        impact.bare = false;
+        impact.identity = identity;
+        return Ok(impact);
+    }
     diagnostics.push(diagnostic(
         &site,
         &if violation {

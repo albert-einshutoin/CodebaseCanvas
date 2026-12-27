@@ -1,3 +1,4 @@
+mod brief;
 mod cli;
 mod mcp;
 mod mermaid;
@@ -15,15 +16,25 @@ fn main() -> ExitCode {
     let Some(path) = arguments.get_one::<std::path::PathBuf>("repository") else {
         return ExitCode::FAILURE;
     };
-    if command == "mermaid" || command == "mcp" {
+    if matches!(command, "mermaid" | "mcp" | "brief") {
         let result = RepositoryRoot::open(path).and_then(|root| {
-            let graph = pipeline::analyze(&root, &pipeline::utc_now()?)?.graph;
-            if command == "mcp" {
-                return mcp::serve(&graph).map_err(|e| e.to_string());
+            if command == "brief" {
+                return brief::run(
+                    root.path(),
+                    arguments.get_one::<String>("focus").map(String::as_str),
+                );
             }
+            if command == "mcp" {
+                return mcp::serve(pipeline::Session::open(root)?).map_err(|e| e.to_string());
+            }
+            let snapshot = pipeline::snapshot(&root, &pipeline::utc_now()?)?;
             let diagram = mermaid::render(
-                &graph,
+                &snapshot,
                 arguments.get_one::<String>("focus").map(String::as_str),
+                arguments
+                    .get_one::<String>("view")
+                    .map(String::as_str)
+                    .unwrap_or("graph"),
             )?;
             std::io::stdout()
                 .lock()

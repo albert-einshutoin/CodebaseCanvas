@@ -379,7 +379,7 @@ fn unknown_paths_are_scoped_and_never_become_empty_segments() {
     let repo = Repo::new(
         "import {Controller,Get} from '@nestjs/common'; const PREFIX='x'; const PATHS={user:'x'};
          @Controller(PREFIX) class Dynamic { @Get() lost() {} }
-         @Controller({path:'x'}) class Options { @Get() lost() {} }
+         @Controller({path:PREFIX}) class Options { @Get() lost() {} }
          @Controller('safe') class C {
            @Get('ok') ok() {}
            @Get(PREFIX) constant() {}
@@ -675,4 +675,19 @@ fn sse_provenance_and_unknowns_do_not_guess() {
     assert!(!r.diagnostics().is_empty());
     assert!(r.diagnostics().iter().all(|d| g.diagnostics.contains(d)));
     check_diagnostics(&g);
+}
+#[test]
+fn controller_literal_options_exclude_version_and_reject_overrides() {
+    let repo = Repo::new(
+        "import {Controller,Get} from '@nestjs/common';
+        @Controller({path:'x'}) class Plain { @Get() read() {} }
+        @Controller({version:'1',path:'y'}) class V { @Get('list') read() {} }
+        @Controller({path:'z',...opts}) class Spread { @Get() read() {} }
+        @Controller({path:'a',path:'b'}) class Twice { @Get() read() {} }
+        @Controller({path:'bad',version:computed}) class Dynamic { @Get() read() {} }
+        @Controller({['path']:'bad'}) class Computed { @Get() read() {} }",
+    );
+    let g = graph(&repo.resolver(), true);
+    assert_eq!(routes(&g), ["GET /x".into(), "GET /y/list".into()].into());
+    assert_eq!(route_diagnostics(&g).len(), 4);
 }

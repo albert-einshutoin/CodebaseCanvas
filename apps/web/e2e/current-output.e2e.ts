@@ -168,6 +168,11 @@ test('current CLI graph loads into bounded navigation and supports search, evide
   await controls.getByRole('button', { name: 'Clear focus' }).click();
   await expect(page.getByRole('searchbox', { name: 'Search symbols' })).toHaveValue('AuthService');
   await page.evaluate(() => navigator.clipboard.writeText('E2E_SENTINEL'));
+  const mcp = details.getByText('Investigate with local MCP', { exact: true });
+  await mcp.click();
+  await expect(details.getByLabel('Declarations and dependencies')).toHaveValue(JSON.stringify({ focus: authId }));
+  await expect(details.getByLabel('Direct dependents')).toHaveValue(JSON.stringify({ focus: authId, view: 'impact' }));
+  await mcp.click();
   await details.getByRole('button', { name: 'Copy Context for AuthService' }).click();
   await expect(details).toContainText('Copied Context for AuthService.');
   const copied = await page.evaluate(() => navigator.clipboard.readText());

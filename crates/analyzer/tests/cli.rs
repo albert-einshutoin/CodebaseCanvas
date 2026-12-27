@@ -341,6 +341,9 @@ fn stdio_serves_one_fixed_snapshot_and_rejects_path_parameters() {
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"focus":"AuthService","repo":".."}}}
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"focus":"absent"}}}
 {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"focus":"AuthService"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"focus":"AuthService","view":"impact","refresh":true}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"view":"arbitrary"}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"refresh":"../other"}}}
 "#).unwrap();
     drop(input);
     let output = child.wait_with_output().unwrap();
@@ -350,7 +353,7 @@ fn stdio_serves_one_fixed_snapshot_and_rejects_path_parameters() {
         .lines()
         .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(replies.len(), 7);
+    assert_eq!(replies.len(), 10);
     assert_eq!(replies[0]["error"]["code"], -32700);
     assert_eq!(replies[1]["error"]["code"], -32002);
     assert_eq!(replies[2]["id"], "i");
@@ -362,5 +365,196 @@ fn stdio_serves_one_fixed_snapshot_and_rejects_path_parameters() {
     assert_eq!(replies[5]["result"]["isError"], true);
     let text = replies[6]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("flowchart LR") && text.contains("requests token"));
+    #[cfg(unix)]
+    assert!(
+        replies[7]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("direct incoming")
+    );
+    assert_eq!(replies[8]["error"]["code"], -32602);
+    assert_eq!(replies[9]["error"]["code"], -32602);
+    assert!(!repo.output().exists());
+}
+
+#[test]
+fn summary_distinguishes_handlers_types_and_explicit_exports() {
+    let repo = Repo::new();
+    let file = repo.0.join("example.ts");
+    fs::write(
+        &file,
+        "import { Controller, Get, Injectable, Module } from '@nestjs/common';\n\
+        @Injectable() class Dependency { work() {} }\n\
+        @Injectable() class Store { constructor(private settings: Configuration<string>) {} }\n\
+        @Module({providers:[Store], exports:[]}) class Feature {}\n\
+        @Controller({path:'things',version:'2'}) class C {\n\
+          constructor(private readonly d: Dependency) {}\n\
+          @Get(':key')\n\
+          fetch() { return this.d.work(); }\n\
+        }",
+    )
+    .unwrap();
+    let render = |name: &str, view: &str| {
+        let output = cli(&[
+            "mermaid",
+            repo.0.to_str().unwrap(),
+            "--focus",
+            name,
+            "--view",
+            view,
+        ]);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let summary = render("C", "summary");
+    assert!(
+        summary.contains("GET /things/:key L7")
+            && summary.contains("fetch L8 / this.d.work L8 unresolved"),
+        "{summary}"
+    );
+    assert!(summary.contains("Controller L5") && summary.contains("d:Dependency"));
+    let store = render("Store", "summary");
+    assert!(store.contains("settings:Configuration token unresolved"));
+    assert!(!store.contains("requests token"));
+    assert!(store.contains("providers L4") && store.contains("Feature exports empty L4"));
+    let impact = render("Dependency", "impact");
+    assert!(impact.contains("direct incoming") && impact.contains("requests token L6"));
+    assert!(!impact.contains("work") && !impact.contains("Feature"));
+    assert!(
+        !cli(&["mermaid", repo.0.to_str().unwrap(), "--view", "impact"])
+            .status
+            .success()
+    );
+    assert!(!repo.output().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn refresh_updates_unchanged_consumers_and_never_returns_stale_data_on_failure() {
+    use codebasecanvas_analyzer::{EdgeKind, discovery::RepositoryRoot, pipeline::Session};
+    let repo = Repo::new();
+    fs::write(repo.0.join("consumer.ts"),"import { Injectable } from '@nestjs/common'; import {Dep} from './dep'; @Injectable() class C { constructor(private dep:Dep) {} }").unwrap();
+    let dep = repo.0.join("dep.ts");
+    fs::write(&dep, "export class Dep {}").unwrap();
+    let mut session = Session::open(RepositoryRoot::open(&repo.0).unwrap()).unwrap();
+    let injected = |s: &mut Session, refresh| {
+        s.get(refresh)
+            .unwrap()
+            .analysis
+            .graph
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::Injects)
+    };
+    assert!(injected(&mut session, false));
+    fs::write(&dep, "export class New {}").unwrap();
+    assert!(injected(&mut session, false));
+    assert!(!injected(&mut session, true));
+    fs::write(&dep, [0xff]).unwrap();
+    assert!(session.get(true).is_err());
+    assert!(session.get(false).is_err());
+    fs::write(&dep, "export class Dep {}").unwrap();
+    assert!(injected(&mut session, true));
+    fs::remove_file(&dep).unwrap();
+    assert!(!injected(&mut session, true));
+}
+
+#[cfg(unix)]
+#[test]
+fn refresh_rejects_another_directory_at_the_original_path() {
+    use codebasecanvas_analyzer::{discovery::RepositoryRoot, pipeline::Session};
+    let repo = Repo::new();
+    let path = repo.0.join("root");
+    fs::create_dir(&path).unwrap();
+    let mut session = Session::open(RepositoryRoot::open(&path).unwrap()).unwrap();
+    fs::rename(&path, repo.0.join("moved")).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(matches!(session.get(true), Err(e) if e.contains("repository changed")));
+    assert!(session.get(false).is_err());
+}
+
+#[test]
+fn brief_uses_the_stdio_summary_and_refuses_to_guess() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("app.ts"),
+        "import {Controller,Get,Injectable,Module} from '@nestjs/common';
+        @Module({}) class Child {}
+        @Injectable() class ApiService {}
+        @Module({imports:[Child],providers:[ApiService],exports:[Child,TOKEN]}) class Feature {}
+        @Controller('api') class ApiController {
+            @Get('known') get() {return this.helper()}
+            helper() {return true}
+            @Get(PREFIX) other() {}
+        } @Injectable() class 顧客ApiService {
+        }",
+    )
+    .unwrap();
+    let path = repo.0.to_str().unwrap();
+    let brief = |question: &str, extra: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_codebasecanvas"))
+            .args(["brief", path])
+            .args(extra)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(question.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let question = "ApiController のルートと呼出し先を確認して";
+    let out = brief(question, &[]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let result = String::from_utf8(out.stdout).unwrap();
+    let expected = cli(&[
+        "mermaid",
+        path,
+        "--focus",
+        "ApiController",
+        "--view",
+        "summary",
+    ]);
+    assert!(expected.status.success());
+    assert!(
+        result.starts_with(question)
+            && result.contains(&String::from_utf8(expected.stdout).unwrap())
+    );
+    assert!(
+        result.contains("unsupported_route_path")
+            && result.contains("static call")
+            && result.contains("helper"),
+        "{result}"
+    );
+    let out = brief("dependencies?", &["--focus", "ApiService"]);
+    let result = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        result.contains("Feature exports Child L4")
+            && result.contains("unsupported_module_reference"),
+        "{result}"
+    );
+    assert!(
+        brief("dependencies?", &["--focus", "顧客ApiService"])
+            .status
+            .success()
+    );
+    for invalid in [
+        "",
+        "Which file?",
+        "「顧客ApiService」の依存は？",
+        "ApiService and ApiController?",
+        "MissingController?",
+        "ApiService\0",
+    ] {
+        let out = brief(invalid, &[]);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{invalid}");
+    }
     assert!(!repo.output().exists());
 }
