@@ -158,6 +158,7 @@ fn gaps(
     let mut count = 0;
     let mut marker = String::new();
     let mut notes = String::new();
+    let mut previous = None;
     let mut record = |scope: &str, d: &Diagnostic| {
         count += 1;
         if count == 1 {
@@ -167,13 +168,24 @@ fn gaps(
             }
         }
         if count <= 4 {
-            write!(
-                notes,
-                "  %% UNKNOWN {scope} {} {}",
-                label(&d.code),
-                location(d.file.as_deref(), d.line)
-            )
-            .unwrap();
+            // Group only consecutive rows with the same scope, code and raw
+            // file. Escaped or shortened display paths may collide.
+            let key = (scope.to_owned(), d.code.clone(), d.file.clone());
+            if previous.as_ref() == Some(&key)
+                && let Some(line) = d.line
+            {
+                notes.pop();
+                write!(notes, ", L{line}").unwrap();
+            } else {
+                write!(
+                    notes,
+                    "  %% UNKNOWN {scope} {} {}",
+                    label(&d.code),
+                    location(d.file.as_deref(), d.line)
+                )
+                .unwrap();
+            }
+            previous = Some(key);
             if let Some(skipped) = d.skipped_count {
                 write!(notes, " / {skipped} skipped").unwrap();
             }
@@ -499,7 +511,7 @@ fn summary(
     let graph = &snapshot.analysis.graph;
     let Coverage { marker, notes, .. } = coverage;
     let mut out = format!(
-        "flowchart LR\n  n0[\"{} {}{marker}\"]\n{notes}",
+        "flowchart LR\n  n0[\"{} {}{marker}\"]\n",
         label(&root.name),
         location(root.file.as_deref(), root.line)
     );
@@ -524,11 +536,15 @@ fn summary(
             writeln!(out, "  %% {text}").unwrap();
         }
     };
-    for p in snapshot
+    let parameters = snapshot
         .parameters
         .iter()
-        .filter(|p| p.consumer_id == root.id)
-    {
+        .filter(|p| p.consumer_id == root.id);
+    let count = parameters.clone().count();
+    if count > 0 {
+        writeln!(out, "  %% Constructor implementation parameters: {count} (name:type, generic arguments omitted). Token resolution is separate.").unwrap();
+    }
+    for p in parameters {
         let line = p.site.line;
         let ty = match &p.annotation {
             Some((name, ty)) => format!("{}:{}", label(name), label(ty)),
@@ -543,7 +559,10 @@ fn summary(
             };
             edge(&mut out, false, format!("requests token L{line}"), text);
         } else {
-            note(&mut out, format!("ctor L{line} {ty} token unresolved"));
+            note(
+                &mut out,
+                format!("constructor L{line} {ty} token unresolved"),
+            );
         }
     }
     if let Some(index) = &graph.metadata.source_index {
@@ -552,7 +571,7 @@ fn summary(
                 note(
                     &mut out,
                     format!(
-                        "L{} InjectRepository {} for {}",
+                        "L{} TypeORM InjectRepository export, entity argument {} on constructor parameter {}",
                         site.line,
                         label(entity),
                         label(parameter)
@@ -683,6 +702,7 @@ fn summary(
             );
         }
     }
+    out.push_str(notes);
     for d in graph.diagnostics.iter().filter(|d| {
         d.related_node_id
             .as_deref()

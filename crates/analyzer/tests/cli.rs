@@ -397,7 +397,9 @@ fn summary_distinguishes_handlers_types_and_explicit_exports() {
           constructor(private readonly d: Dependency) {}\n\
           @Get(':key')\n\
           fetch() { return this.d.work(); }\n\
-        }",
+        }\n\
+        import { InjectRepository as Repo } from '@nestjs/typeorm';\n\
+        @Injectable() class DataService { constructor(@Repo(Article) private db: Repository<Article>) {} }",
     )
     .unwrap();
     let render = |name: &str, view: &str| {
@@ -420,9 +422,18 @@ fn summary_distinguishes_handlers_types_and_explicit_exports() {
     );
     assert!(summary.contains("Controller L5") && summary.contains("d:Dependency"));
     let store = render("Store", "summary");
+    assert!(store.contains("Constructor implementation parameters: 1"));
     assert!(store.contains("settings:Configuration token unresolved"));
     assert!(!store.contains("requests token"));
     assert!(store.contains("providers L4") && store.contains("Feature exports empty L4"));
+    let alias = render("DataService", "summary");
+    assert!(
+        alias.contains(
+            "TypeORM InjectRepository export, entity argument Article on constructor parameter db"
+        ),
+        "{alias}"
+    );
+    assert!(!alias.contains("@InjectRepository"));
     let impact = render("Dependency", "impact");
     assert!(impact.contains("direct incoming") && impact.contains("requests token L6"));
     assert!(!impact.contains("work") && !impact.contains("Feature"));
@@ -634,6 +645,38 @@ fn gaps_stay_local_and_rails_is_never_silently_empty() {
             }
         }
     }
+}
+
+#[test]
+fn summary_keeps_line_and_skip_counts_when_compacting_repeated_gaps() {
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("work.ts"),
+        "import { Injectable } from '@nestjs/common';
+        class Store {}
+        @Injectable() class ReportService {
+            constructor(private store: Store) {}
+            first(k: string) { this[k](); this[k](); }
+            second(k: string) { this[k](); }
+        }",
+    )
+    .unwrap();
+    let out = cli(&[
+        "mermaid",
+        repo.0.to_str().unwrap(),
+        "--view",
+        "summary",
+        "--focus",
+        "ReportService",
+    ]);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let (declarations, gaps) = text.split_once("  %% UNKNOWN focus ").unwrap();
+    assert!(declarations.contains("requests token L4") && declarations.contains("store:Store"));
+    assert!(
+        gaps.starts_with("unsupported_call_computed_target work.ts:5 / 2 skipped, L6 / 1 skipped"),
+        "{text}"
+    );
 }
 
 #[cfg(unix)]
