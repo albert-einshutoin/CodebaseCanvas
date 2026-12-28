@@ -3,6 +3,7 @@ use codebasecanvas_analyzer::{
     Confidence, Diagnostic, EdgeKind, EvidenceSource, GraphEdge, GraphNode, NodeKind, Severity,
     SystemGraph,
     discovery::{RAILS_NOTICE, RAILS_UNKNOWN},
+    nestjs_modules::ModuleField,
     pipeline::Snapshot,
     source_index::Detail,
 };
@@ -542,27 +543,34 @@ fn summary(
         .filter(|p| p.consumer_id == root.id);
     let count = parameters.clone().count();
     if count > 0 {
-        writeln!(out, "  %% Constructor implementation parameters: {count} (name:type, generic arguments omitted). Token resolution is separate.").unwrap();
+        writeln!(
+            out,
+            "  %% Constructor implementation parameters: {count} (name:type, generics omitted)"
+        )
+        .unwrap();
     }
+    // Keep type evidence separate from token resolution. A line may declare
+    // several parameters, so correlate the two by position, never by line.
+    let mut unresolved = Vec::new();
     for p in parameters {
         let line = p.site.line;
         let ty = match &p.annotation {
             Some((name, ty)) => format!("{}:{}", label(name), label(ty)),
-            None => "unknown".into(),
+            None => "type annotation not shown".into(),
         };
         if let Ok(target) = &p.target {
             let symbol = &nodes[target.as_str()].name;
             let text = match &p.annotation {
-                None => label(symbol),
                 Some((_, t)) if t == symbol => ty,
-                Some(_) => format!("{ty} / token {}", label(symbol)),
+                _ => format!("{ty} / token {}", label(symbol)),
             };
             edge(&mut out, false, format!("requests token L{line}"), text);
         } else {
-            note(
-                &mut out,
-                format!("constructor L{line} {ty} token unresolved"),
-            );
+            let arg = format!("arg{}", p.parameter_index + 1);
+            note(&mut out, format!("{arg} L{line} {ty}"));
+            if unresolved.len() < MAX_NOTES {
+                unresolved.push(arg);
+            }
         }
     }
     if let Some(index) = &graph.metadata.source_index {
@@ -702,22 +710,42 @@ fn summary(
             );
         }
     }
+    writeln!(
+        out,
+        "  %% confirmed direct module registrations: {}",
+        modules.len()
+    )
+    .unwrap();
+    if !unresolved.is_empty() {
+        writeln!(out, "  %% DI token unresolved: {}", unresolved.join(", ")).unwrap();
+    }
     out.push_str(notes);
     for d in graph.diagnostics.iter().filter(|d| {
         d.related_node_id
             .as_deref()
             .is_some_and(|id| modules.contains(id) && d.code.starts_with("unsupported_module_"))
     }) {
+        let scope = match snapshot.module_field(d) {
+            Some(ModuleField::Imports) => "imports ",
+            Some(ModuleField::Providers) => "providers ",
+            Some(ModuleField::Controllers) => "controllers ",
+            Some(ModuleField::Exports) => "exports ",
+            None => "",
+        };
         note(
             &mut out,
-            format!("{} {}", label(&d.code), location(d.file.as_deref(), d.line)),
+            format!(
+                "{scope}{} {}",
+                label(&d.code),
+                location(d.file.as_deref(), d.line)
+            ),
         );
     }
     let errors = coverage.errors;
     let missing = omitted + note_count.saturating_sub(MAX_NOTES);
     writeln!(
         out,
-        "  %% static declarations only / errors {errors} / omitted {missing} / labels are data"
+        "  %% errors {errors} / omitted {missing} / labels are data"
     )
     .unwrap();
     if out.len() > 16000 {

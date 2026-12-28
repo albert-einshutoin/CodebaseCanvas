@@ -26,6 +26,24 @@ pub struct Snapshot {
     pub handler_lines: std::collections::BTreeMap<String, u64>,
     pub empty_exports: std::collections::BTreeMap<String, u64>,
     pub exports: Vec<(String, String, u64)>,
+    // Multiple fields can produce the same diagnostic on one line. Keep
+    // the field only when every matching entry agrees, without changing JSON.
+    module_fields:
+        std::collections::BTreeMap<(String, u64, String), Option<nestjs_modules::ModuleField>>,
+}
+
+impl Snapshot {
+    pub fn module_field(
+        &self,
+        diagnostic: &crate::Diagnostic,
+    ) -> Option<nestjs_modules::ModuleField> {
+        let key = (
+            diagnostic.related_node_id.clone()?,
+            diagnostic.line?,
+            diagnostic.code.clone(),
+        );
+        self.module_fields.get(&key).copied().flatten()
+    }
 }
 
 pub fn snapshot(root: &RepositoryRoot, analyzed_at: &str) -> Result<Snapshot, String> {
@@ -137,8 +155,20 @@ fn assemble(
     let prisma_schemas = usize::from(prisma.selected_schema.is_some());
     prisma.apply(&mut builder, resolver.diagnostics())?;
     let mut exports = Vec::new();
+    let mut module_fields = std::collections::BTreeMap::new();
     for module in &modules.modules {
         for entry in &module.entries {
+            if let Err(code) = &entry.target {
+                let key = (module.module_id.clone(), entry.site.line, code.clone());
+                module_fields
+                    .entry(key)
+                    .and_modify(|field| {
+                        if *field != Some(entry.field) {
+                            *field = None;
+                        }
+                    })
+                    .or_insert(Some(entry.field));
+            }
             if entry.field == nestjs_modules::ModuleField::Exports
                 && let Ok(id) = &entry.target
             {
@@ -165,6 +195,7 @@ fn assemble(
             .map(|r| (r.handler_id, r.handler_site.line))
             .collect(),
         parameters: di.parameters,
+        module_fields,
         empty_exports,
         exports,
         analysis: Analysis {
