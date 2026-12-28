@@ -52,6 +52,9 @@ codebasecanvas mermaid examples/nestjs-sample --focus 'POST /auth/login'
 
 ### 分からない箇所を確認する
 
+- `summary` の `confirmed direct module registrations` は、解析対象の中で `providers` または `controllers` に対象を直接登録すると確認できたモジュール数です。表示を省略した登録も数え、再公開だけのモジュールは除きます。0件でも動的な登録の有無は不明です。
+- モジュールの未解決項目は、原因を一つのフィールドに絞れるときに `imports` などのフィールド名を添えます。同じモジュールの同じ行で複数のフィールドが同じ診断を出した場合は、フィールド名を推測しません。
+- `type annotation not shown` は型注釈をこの図に表示できない場合に出ます。`DI token unresolved` には要求先を解決できなかった引数を宣言順の番号で示します。たとえば `arg2 L15 config:Configuration` と `DI token unresolved: arg2` があれば、15行目の第2引数の型名は確認でき、実行時の注入先は不明です。
 - `UNKNOWN focus` は選択した宣言、その直下のメソッド、または選択したルートのハンドラの診断です。たとえば `unsupported_call_computed_target src/users.ts:42` なら、42行目の動的な呼び出し先が不明です。同じメソッドで同じ理由の呼び出しが複数ある場合は最初の行と件数を示します。Web の **What remains unknown** で理由と位置を確認できます。
 - `UNKNOWN file only` は同じファイルにある、対象への帰属が不明な診断です。図では対象に関する診断を別枠で最大4件、残りは件数で示します。`UNKNOWN snapshot` は Rails 未解析や解析エラーなど全体の注意点です。`omitted` は表示上の省略です。診断や辺が0件でも依存がないとは断定できません。
 - NestJS のコンストラクタで `@Inject(Token)` の単一引数が一意なクラス値に解決できるときは、その要求先を記録します。文字列、式、型だけの参照、出自不明のデコレータは未解決のままにし、別の型注釈から補いません。実際に注入された実装は不明です。
