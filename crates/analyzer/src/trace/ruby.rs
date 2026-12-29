@@ -31,12 +31,34 @@ impl Bindings {
         file: &str,
         s: &str,
     ) -> Result<(), String> {
+        let tree = parser.parse(s, None).ok_or("Cannot parse Ruby input")?;
+        let root = tree.root_node();
+        // Collect lexical conflicts independently. Even an unsupported outer
+        // namespace or a branch skipped by the recognizer can shadow a model.
+        let mut scope = vec![(root, false, false)];
+        while let Some((node, nested, lhs)) = scope.pop() {
+            let namespace = matches!(node.kind(), "module" | "class");
+            let declaration = if namespace {
+                node.child_by_field_name("name")
+            } else if matches!(node.kind(), "assignment" | "operator_assignment") {
+                node.child_by_field_name("left")
+            } else {
+                None
+            };
+            if lhs && node.kind() == "constant" {
+                self.nested_constants.insert(text(node, s).into());
+            }
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                let defines = Some(child) == declaration
+                    && (nested || !namespace || child.kind() != "constant");
+                scope.push((child, nested || namespace, lhs || defines));
+            }
+        }
         if file == "config/routes.rb" {
             self.routes = crate::catalog::rails_facts(parser, file, s)?;
             return Ok(());
         }
-        let tree = parser.parse(s, None).ok_or("Cannot parse Ruby input")?;
-        let root = tree.root_node();
         if root.has_error() {
             out.unknown(file, 1, file, "Ruby parse error");
             return Ok(());
@@ -47,12 +69,6 @@ impl Bindings {
             let attr = |key| n.child_by_field_name(key).map(|c| text(c, s));
             match n.kind() {
                 "module" | "class" => {
-                    if let Some(raw) = attr("name")
-                        && (!class.is_empty() || raw.contains("::"))
-                        && let Some(leaf) = raw.rsplit("::").next()
-                    {
-                        self.nested_constants.insert(leaf.to_owned());
-                    }
                     let Some(name) = attr("name").filter(|v| ident(v)) else {
                         out.unknown(file, line, &owner, "dynamic Ruby namespace");
                         continue;
@@ -84,14 +100,6 @@ impl Bindings {
                                     .push(table.into());
                             }
                         }
-                    }
-                }
-                "assignment" if !class.is_empty() => {
-                    if let Some(name) = attr("left")
-                        .filter(|name| name.starts_with(|c: char| c.is_ascii_uppercase()))
-                    {
-                        self.nested_constants
-                            .insert(name.rsplit("::").next().unwrap_or(name).to_string());
                     }
                 }
                 "method" | "singleton_method" => {

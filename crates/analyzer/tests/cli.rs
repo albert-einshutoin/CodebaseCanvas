@@ -2212,16 +2212,18 @@ fn trace_rejects_ambiguous_rails_constants_across_files() {
         "class Admin\n def lookup\n User.where(email: key)\n end\nend",
     )
     .unwrap();
-    fs::write(
-        repo.0.join("app/models/shadow.rb"),
+    for source in [
         "class Admin\n class User\n end\nend",
-    )
-    .unwrap();
-    let diagram = trace_diagram(&repo, "Admin.lookup");
-    assert!(
-        diagram.contains("UNKNOWN")
-            && diagram.contains("ambiguous Ruby constant")
-            && !diagram.contains("db/schema.rb"),
-        "{diagram}"
-    );
+        "Admin::User = Class.new(ApplicationRecord)",
+        "class ::Admin\n class User\n end\nend",
+    ] {
+        fs::write(repo.0.join("app/models/shadow.rb"), source).unwrap();
+        let diagram = trace_diagram(&repo, "Admin.lookup");
+        assert!(
+            diagram.contains("UNKNOWN")
+                && diagram.contains("ambiguous Ruby constant")
+                && !diagram.contains("db/schema.rb"),
+            "{diagram}"
+        );
+    }
 }
