@@ -1178,6 +1178,25 @@ fn summary(
     Ok(out)
 }
 
+fn write_coverage(out: &mut String, graph: &SystemGraph) {
+    // A separate error can limit repository coverage without invalidating
+    // the spelling of the declarations above. Keep its code and location.
+    let mut errors = graph
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error);
+    if let Some(first) = errors.next() {
+        writeln!(
+            out,
+            "  %% UNKNOWN repository coverage - diagnostic count {}. First {} {}",
+            1 + errors.count(),
+            label(&first.code),
+            location(first.file.as_deref(), first.line)
+        )
+        .unwrap();
+    }
+}
+
 fn trace_view(graph: &SystemGraph, focus: Option<&str>, view: &str) -> Result<String, Failure> {
     use codebasecanvas_analyzer::trace::{Kind, reach, short};
     use std::collections::BTreeSet;
@@ -1238,9 +1257,11 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>, view: &str) -> Result<St
         });
     }
     let Some(&root) = keys.first() else {
-        let mut out = String::from(
-            "flowchart LR\n  n0[\"UNKNOWN no matching static trace; verify selector and project scope\"]\n",
+        let mut out = format!(
+            "flowchart LR\n  n0[\"UNKNOWN no matching static trace for {} in this snapshot\"]\n",
+            label(query)
         );
+        write_coverage(&mut out, graph);
         for gap in facts
             .iter()
             .filter(|f| f.kind == Kind::Unknown && f.from == f.file)
@@ -1372,13 +1393,7 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>, view: &str) -> Result<St
     if omitted {
         out.push_str("  %% UNKNOWN output or depth limit. Narrow focus.\n");
     }
-    if graph
-        .diagnostics
-        .iter()
-        .any(|d| d.severity == Severity::Error)
-    {
-        out.push_str("  %% UNKNOWN partial analysis. Inspect diagnostics.\n");
-    }
+    write_coverage(&mut out, graph);
     out.push_str("  %% Static syntax only. Runtime, implicit columns and completeness unknown.\n");
     if out.len() > 16000 {
         return Err("Trace exceeds 16 KB. Narrow focus.".into());
@@ -1448,6 +1463,7 @@ fn direct_sites(
         }
     }
     let mut out = String::from("flowchart LR\n");
+    write_coverage(&mut out, graph);
     if roots.len() > 1 {
         out.push_str("  %% UNKNOWN ambiguous selector. Separate matches. Qualify by path before traversal.\n");
     }
@@ -1556,7 +1572,7 @@ fn direct_sites(
             .unwrap();
         }
     } else if links.is_empty() && roots.iter().all(|s| classes.contains_key(s)) {
-        out.push_str("  %% Class scope. Use Class.method for sites.\n");
+        out.push_str("  %% Class declaration only. Member sites are indexed by qualified name.\n");
     } else if links.is_empty() {
         writeln!(
             out,
@@ -1606,14 +1622,8 @@ fn direct_sites(
         omitted |= reason.contains("...");
         writeln!(out, "  %% UNKNOWN {site}{target} {reason}").unwrap();
     }
-    if omitted
-        || gaps.len() > MAX_NOTES
-        || graph
-            .diagnostics
-            .iter()
-            .any(|d| d.severity == Severity::Error)
-    {
-        out.push_str("  %% UNKNOWN partial output or analysis. Verify gaps.\n");
+    if omitted || gaps.len() > MAX_NOTES {
+        out.push_str("  %% UNKNOWN partial output at display limit. Narrow focus.\n");
     }
     if out.len() > 16000 {
         // Escaping changes byte lengths. Nodes precede all references, so

@@ -433,13 +433,15 @@ impl Collector<'_> {
                     Binding {
                         ty: t.name.to_string(),
                         parameter: format!(
-                            "{} parameter{}",
+                            "{} parameter{} field {} L{}",
                             if p.decorators.is_empty() {
                                 "undecorated"
                             } else {
                                 "decorated"
                             },
-                            self.import_site(t)
+                            self.import_site(t),
+                            name.name,
+                            self.lines.at(name.span.start)
                         ),
                         target: self.refer(t).map(|p| p.0),
                         reason: self.unresolved(t),
@@ -634,6 +636,7 @@ impl Collector<'_> {
 }
 
 struct Query<'s> {
+    receiver: &'s str,
     model: &'s str,
     op: &'s str,
     line: u64,
@@ -835,6 +838,7 @@ impl Collector<'_> {
             &format!("this.{param} {} repository type", binding.ty),
         );
         let q = Query {
+            receiver,
             model: &model,
             op,
             line,
@@ -1052,14 +1056,16 @@ impl Collector<'_> {
     }
     fn column(&mut self, q: &Query<'_>, role: &str, kind: Kind, name: &str, pos: u32) {
         let to = format!("{}.{name}", q.model);
-        self.out.add(
-            self.file,
-            self.lines.at(pos),
-            kind,
-            &self.owner,
-            &to,
-            &format!("{} L{} {role}", q.op, q.line),
-        );
+        let operation = format!("{} L{} {role}", q.op, q.line);
+        let mut note = format!("{}.{operation}", q.receiver);
+        if note.len()
+            + "written key  UnsupportedConfig nested arrow callback execution unknown".len()
+            > 1024
+        {
+            note = format!("{operation} - receiver omitted at display limit");
+        }
+        self.out
+            .add(self.file, self.lines.at(pos), kind, &self.owner, &to, &note);
     }
 
     fn direct(&mut self, c: &CallExpression<'_>) {
@@ -1203,10 +1209,23 @@ impl Collector<'_> {
                         b.target.as_deref().unwrap_or("?"),
                         &format!("receiver {name} type {} runtime binding unknown", b.ty),
                     );
-                    let citation = format!(
+                    let mut citation = format!(
                         "{receiver}.{} constructor type {} L{} {}",
                         m.property.name, b.ty, b.line, b.parameter
                     );
+                    // Leave room for either the binding diagnostic or the
+                    // runtime qualification. Display detail must not erase a site.
+                    if citation.len()
+                        + arguments.len()
+                        + "written call   UnsupportedConfig nested arrow callback execution unknown"
+                            .len()
+                        > 1024
+                    {
+                        citation = format!(
+                            "constructor type L{} - receiver omitted at display limit",
+                            b.line
+                        );
+                    }
                     let Some(class) = &b.target else {
                         if let Some(class) = &b.written_type {
                             self.out.add(

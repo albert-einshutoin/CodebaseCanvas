@@ -1908,7 +1908,7 @@ import {UserService} from './user.service';
         (
             "User.emailはどの関数から参照されるカラム？",
             &[
-                "findUnique L7 where key L8",
+                "this.prisma.user.findUnique L7 where key L8",
                 "schema.prisma:3",
                 "user.service.ts:5",
             ][..],
@@ -2663,7 +2663,7 @@ class Api {
         "UNKNOWN ambiguous selector",
         "api.ts:2 interface field",
         "schema.prisma:2 Prisma enum Role list",
-        "key findMany L5 where",
+        "key this.client.user.findMany L5 where",
         "UNKNOWN import binding",
     ] {
         assert!(text.contains(detail), "{text}");
@@ -2703,7 +2703,7 @@ class Api {
     let text = String::from_utf8(result.stdout).unwrap();
     assert!(
         result.status.success()
-            && text.contains("-->|findOneBy L7 where")
+            && text.contains("-->|this.repo.findOneBy L7 where")
             && !text.contains("UnsupportedConfig"),
         "{text}"
     );
@@ -2934,6 +2934,11 @@ fn trace_excluded_root_filename_globs_do_not_disable_unrelated_orm_imports() {
 #[test]
 fn trace_direct_bounds_escaped_output_at_complete_evidence_lines() {
     let repo = Repo::new();
+    fs::write(
+        repo.0.join("extra.ts"),
+        "import {Unsupported} from '../outside';",
+    )
+    .unwrap();
     let name = "$".repeat(160);
     let calls = format!("this.{name}.get();\n").repeat(22);
     fs::write(repo.0.join("dep.ts"), "export class Dep {get(){}}").unwrap();
@@ -2949,7 +2954,10 @@ fn trace_direct_bounds_escaped_output_at_complete_evidence_lines() {
     let text = String::from_utf8(result.stdout).unwrap();
     assert!(result.status.success() && text.len() <= 16000);
     assert!(
-        text.contains("-->|call L2") && text.contains("UNKNOWN partial output"),
+        text.contains("-->|call L2")
+            && text.contains("UNKNOWN partial output")
+            && text.contains("UNKNOWN repository coverage")
+            && text.contains("extra.ts:1"),
         "{text}"
     );
     assert!(
@@ -2957,4 +2965,89 @@ fn trace_direct_bounds_escaped_output_at_complete_evidence_lines() {
             .filter(|line| line.contains("-->"))
             .all(|line| line.ends_with("| n1"))
     );
+}
+
+#[test]
+fn trace_direct_distinguishes_constructor_field_and_type_from_repository_coverage() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"extends":"../base.json"}"#,
+    )
+    .unwrap();
+    fs::write(repo.0.join("dep.ts"), "export class Reader { load(){} }").unwrap();
+    fs::write(
+        repo.0.join("entry.ts"),
+        r#"import {Reader} from './dep';
+class A {
+ constructor(private reader:
+   Reader) {}
+ call(){this.reader.load()}
+}"#,
+    )
+    .unwrap();
+    let direct = |symbol: &str| {
+        let result = cli(&["mermaid", path, "--view", "direct", "--focus", symbol]);
+        assert!(result.status.success());
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let text = direct("A.call");
+    for detail in [
+        "constructor type Reader L4",
+        "field reader L3",
+        "UNKNOWN import binding UnsupportedConfig",
+        "UNKNOWN repository coverage",
+        "tsconfig.json",
+    ] {
+        assert!(text.contains(detail), "{text}");
+    }
+    assert!(!text.contains("-->") && !text.contains("UNKNOWN partial output"));
+    let missing = direct("Missing.name");
+    assert!(
+        missing.contains("UNKNOWN no matching static trace for Missing.name")
+            && missing.contains("UNKNOWN repository coverage")
+            && missing.contains("tsconfig.json"),
+        "{missing}"
+    );
+}
+
+#[test]
+fn trace_keeps_column_and_method_identity_when_receiver_details_exceed_wire_limit() {
+    use codebasecanvas_analyzer::trace::Kind;
+    let repo = Repo::new();
+    let db = "a".repeat(1000);
+    let store = "b".repeat(700);
+    fs::write(repo.0.join("schema.prisma"), "model User {\n id Int\n}\n").unwrap();
+    fs::write(
+        repo.0.join("api.ts"),
+        format!(
+            r#"import {{PrismaClient}} from '@prisma/client';
+class Store {{ load(){{}} }}
+class Api {{
+ constructor(private {db}:PrismaClient,private {store}:Store){{}}
+ run(){{
+ this.{db}.user.findUnique({{where:{{id:1}}}});
+ this.{store}.load();
+ }}
+}}"#
+        ),
+    )
+    .unwrap();
+    assert!(
+        cli(&["analyze", repo.0.to_str().unwrap(), "--trace"])
+            .status
+            .success()
+    );
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    for (kind, to, line) in [
+        (Kind::Filter, "schema.prisma::User.id", 6),
+        (Kind::TypedCall, "api.ts::Store.load", 7),
+    ] {
+        assert!(facts.iter().any(|f| f.kind == kind
+            && f.from == "api.ts::Api.run"
+            && f.to == to
+            && f.line == line
+            && f.note.contains("receiver omitted at display limit")));
+    }
 }
