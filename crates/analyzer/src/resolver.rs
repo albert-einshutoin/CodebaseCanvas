@@ -116,9 +116,9 @@ pub struct ReferenceFinding {
     import: ImportFinding,
     /// Declaration-only evidence. Does not establish a module or a runtime binding.
     pub(crate) source_class: Option<String>,
-    // The import spelling and its lexical binding are known, but an inherited
-    // config can redirect the package. Never use this to classify a graph node.
-    pub(crate) written_nest: bool,
+    // Name the config that limits a direct Nest import to syntax evidence.
+    // Never use this to classify a graph node.
+    pub(crate) written_nest: Option<&'static str>,
 }
 // Source declarations remain observable even when their symbol cannot be resolved uniquely.
 #[derive(Debug, Clone, PartialEq)]
@@ -221,6 +221,9 @@ impl ImportResolver {
             filesystem.clone(),
             ResolveOptions {
                 extensions: vec![".ts".into(), ".tsx".into()],
+                // RootFileSystem checks every probe and relative_path canonicalizes
+                // the winner. Avoid a second link walk through ancestors above root.
+                symlinks: false,
                 modules: vec![],
                 main_fields: vec![],
                 exports_fields: vec![],
@@ -306,6 +309,17 @@ impl ImportResolver {
                     } => unsupported_config.source_class(root, &files, file, raw),
                     _ => None,
                 };
+                let written_nest = unsupported_config.declaration_scope(file).filter(|_| {
+                    !raw.unsupported
+                        && !finding.type_only
+                        && finding.specifier == "@nestjs/common"
+                        && matches!(
+                            finding.resolution,
+                            Resolution::Unresolved {
+                                reason: UnresolvedReason::UnsupportedConfig
+                            }
+                        )
+                });
                 for reference in facts
                     .references
                     .iter()
@@ -316,16 +330,7 @@ impl ImportResolver {
                         consumer_id: reference.consumer.clone(),
                         import: finding.clone(),
                         source_class: source_class.clone(),
-                        written_nest: unsupported_config.inherited
-                            && !raw.unsupported
-                            && !finding.type_only
-                            && finding.specifier == "@nestjs/common"
-                            && matches!(
-                                finding.resolution,
-                                Resolution::Unresolved {
-                                    reason: UnresolvedReason::UnsupportedConfig
-                                }
-                            ),
+                        written_nest,
                     });
                 }
                 if finding.type_only {
@@ -822,12 +827,15 @@ fn resolve_target(
         if config.relative {
             return unresolved(UnresolvedReason::UnsupportedConfig);
         }
-        // Keep denied filesystem probes observable even for repeated unresolved requests.
-        resolver.clear_cache();
         filesystem.denied.store(false, Ordering::Relaxed);
         let resolved = resolver.resolve_file(root.path().join(file), &raw.specifier);
-        if resolved.is_err() && filesystem.denied.load(Ordering::Relaxed) {
-            return unresolved(UnresolvedReason::BoundaryViolation);
+        // Oxc caches denied probes as misses. Never reuse those entries, even
+        // when a later extension matched. The resolver lives for one snapshot.
+        if filesystem.denied.load(Ordering::Relaxed) {
+            resolver.clear_cache();
+            if resolved.is_err() {
+                return unresolved(UnresolvedReason::BoundaryViolation);
+            }
         }
         let Ok(resolved) = resolved else {
             return unresolved(UnresolvedReason::MissingModule);
@@ -998,6 +1006,7 @@ fn checked_request(
 #[derive(Default)]
 struct ConfigImpact {
     inherited: bool,
+    virtual_root_sources: std::collections::BTreeSet<String>,
     bare: bool,
     relative: bool,
     identity: Vec<String>,
@@ -1012,6 +1021,24 @@ struct ScopedImports {
 }
 
 impl ConfigImpact {
+    fn declaration_scope(&self, file: &str) -> Option<&'static str> {
+        if self.inherited {
+            Some("extends")
+        } else {
+            self.virtual_root_sources
+                .contains(file)
+                .then_some("rootDirs")
+        }
+    }
+
+    fn can_cite_source(&self, file: &str) -> bool {
+        self.declaration_scope(file).is_some()
+            || self
+                .scopes
+                .as_ref()
+                .is_some_and(|s| s.owners.contains(file))
+    }
+
     // A written import and matching TS export can be cited even if full
     // resolution is unsupported. No directory lookup or index probing.
     fn source_class(
@@ -1022,10 +1049,7 @@ impl ConfigImpact {
         raw: &RawImport,
     ) -> Option<String> {
         let mut spec = raw.specifier.as_str();
-        if raw.unsupported
-            || raw.type_only
-            || !self.inherited && !self.scopes.as_ref()?.owners.contains(file)
-        {
+        if raw.unsupported || raw.type_only || !self.can_cite_source(file) {
             return None;
         }
         let base = if is_relative(spec) {
@@ -1059,9 +1083,7 @@ impl ConfigImpact {
         let target = normalized(&path);
         let key = target.strip_prefix(root.path()).ok()?.to_str()?;
         let facts = files.get(key)?;
-        if !self.inherited && !self.scopes.as_ref()?.owners.contains(key)
-            || path.canonicalize().ok()? != target
-        {
+        if !self.can_cite_source(key) || path.canonicalize().ok()? != target {
             return None;
         }
         let (decl, type_only) = facts.exports.get(&raw.exported)?.as_ref()?;
@@ -1107,6 +1129,10 @@ fn project_sources(
     sources: &[String],
 ) -> std::collections::BTreeSet<String> {
     let mut excluded_suffixes = Vec::new();
+    let mut excluded_children = Vec::new();
+    // TypeScript may run on a case-insensitive host. Withhold ownership
+    // for case-only matches too, without probing excluded directories.
+    let folded = |path: &Path| PathBuf::from(path.to_string_lossy().to_uppercase());
     let mut trees = |key: &str| -> Option<Vec<PathBuf>> {
         let Some(paths) = raw.get(key) else {
             return Some(Vec::new());
@@ -1115,7 +1141,6 @@ fn project_sources(
         for v in paths.as_array()? {
             let path = v.as_str()?;
             // A basename suffix anywhere in the tree, e.g. **/*.spec.ts.
-            // Other wildcard shapes still leave project ownership unknown.
             if key == "exclude"
                 && let Some(suffix) = path.strip_prefix("**/*")
                 && suffix.starts_with('.')
@@ -1126,14 +1151,26 @@ fn project_sources(
                 excluded_suffixes.push(suffix);
                 continue;
             }
-            let path = path.strip_suffix("/**/*").unwrap_or(path);
+            // TypeScript excludes matching child directories as well as files.
+            // Only for exclude, dir/* therefore prunes the whole subtree.
+            let children_only = key == "exclude" && path.ends_with("/*");
+            let path = match (key, path.strip_suffix("/**/*")) {
+                (_, Some(tree)) => tree,
+                ("exclude", None) => path.strip_suffix("/*").unwrap_or(path),
+                _ => path,
+            };
             if path.is_empty()
                 || path.contains(['*', '?', '\\', '$'])
                 || Path::new(path).is_absolute()
             {
                 return None;
             }
-            dirs.push(normalized(&root.path().join(path)));
+            let dir = normalized(&root.path().join(path));
+            if children_only {
+                excluded_children.push(folded(&dir));
+            } else {
+                dirs.push(dir);
+            }
         }
         Some(dirs)
     };
@@ -1166,6 +1203,14 @@ fn project_sources(
                     .any(|dir| path.starts_with(dir) && (dir.extension().is_none() || dir == &path))
             {
                 return false;
+            }
+            if !excluded_children.is_empty()
+                && let Some(parent) = path.parent()
+            {
+                let parent = folded(parent);
+                if excluded_children.iter().any(|dir| parent.starts_with(dir)) {
+                    return false;
+                }
             }
             if source.components().any(|c| {
                 let part = c.as_os_str().to_string_lossy();
@@ -1229,16 +1274,23 @@ fn check_config(
     // paths/baseUrl alone affect bare specifiers, not the supported relative lookup.
     // The supported config anchor is the project root. A symlink to a
     // nested config can move paths and baseUrl independently of the root.
-    let inherited_or_custom = path.parent() != Some(root.path())
-        || config.extends.is_some()
-        || config.compiler_options.root_dirs.is_some()
-        || module_suffixes;
+    let custom = path.parent() != Some(root.path()) || module_suffixes;
+    let virtual_roots = config.compiler_options.root_dirs.is_some();
+    let inherited_or_custom = custom || config.extends.is_some() || virtual_roots;
     let relative = inherited_or_custom || !config.references.is_empty();
     let mut impact = ConfigImpact {
-        inherited: config.extends.is_some()
-            && path.parent() == Some(root.path())
-            && config.compiler_options.root_dirs.is_none()
-            && !module_suffixes,
+        inherited: !custom && config.extends.is_some() && !virtual_roots,
+        // An overlay can redirect a relative request. Cite only physical
+        // matches with both files owned by this project. Never probe other roots.
+        virtual_root_sources: if virtual_roots
+            && !custom
+            && config.extends.is_none()
+            && config.references.is_empty()
+        {
+            project_sources(root, &raw, sources)
+        } else {
+            Default::default()
+        },
         relative,
         identity: Vec::new(),
         scopes: None,

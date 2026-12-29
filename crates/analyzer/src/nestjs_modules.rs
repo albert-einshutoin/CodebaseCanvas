@@ -411,7 +411,8 @@ impl<'a> Visit<'a> for Collector<'_> {
                 .filter_map(|d| match &d.expression {
                     Expression::CallExpression(call)
                         if !syntax_only && self.origin(&call.callee, "Module")
-                            || written == Some(call.callee.span().start) =>
+                            || written
+                                .is_some_and(|(start, _)| start == call.callee.span().start) =>
                     {
                         Some(call)
                     }

@@ -277,6 +277,54 @@ fn unsupported_forms_and_unparsed_targets_are_explicit() {
 
 #[cfg(unix)]
 #[test]
+fn repeated_extension_probes_keep_boundary_errors_and_canonical_targets() {
+    use codebasecanvas_analyzer::resolver::UnresolvedReason;
+    use std::os::unix::fs::symlink;
+    let repo = Repo::new();
+    let outside = Repo::new();
+    outside.put("other.ts", "export class Token {}");
+    repo.put("token.ts", "export class Token {}");
+    repo.put("src/token.ts", "export class Token {}");
+    // Resolve ".." from the linked directory, not the spelling of the target.
+    fs::create_dir(repo.0.join("src/inner")).unwrap();
+    symlink("src/inner", repo.0.join("via")).unwrap();
+    symlink(outside.0.join("other.ts"), repo.0.join("blocked.ts")).unwrap();
+    symlink("via/../token.ts", repo.0.join("alias.ts")).unwrap();
+    repo.put(
+        "consumer.ts",
+        "import {Token as A} from './blocked';
+         import {Token as B} from './alias';
+         import {Token as C} from './alias';
+         import {Token as D} from './blocked';
+         import {Token as E} from './missing';",
+    );
+    let resolver = repo.resolve();
+    let imports = resolver.imports();
+    assert_eq!(imports.len(), 5);
+    for i in [0, 3] {
+        assert!(matches!(
+            imports[i].resolution,
+            Resolution::Unresolved {
+                reason: UnresolvedReason::BoundaryViolation
+            }
+        ));
+    }
+    for i in [1, 2] {
+        assert!(matches!(
+            &imports[i].resolution,
+            Resolution::LocalSymbol { file, .. } if file == "src/token.ts"
+        ));
+    }
+    assert!(matches!(
+        imports[4].resolution,
+        Resolution::Unresolved {
+            reason: UnresolvedReason::MissingModule
+        }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
 fn root_symlink_and_config_boundaries_never_resolve_outside_sources() {
     use codebasecanvas_analyzer::resolver::UnresolvedReason;
     use std::os::unix::fs::symlink;
@@ -933,6 +981,46 @@ fn solution_config_does_not_override_a_nested_projects_alias() {
             Resolution::Unresolved { .. }
         ));
     }
+}
+
+#[test]
+fn directory_wildcards_prune_only_excluded_subtrees() {
+    let repo = Repo::new();
+    for file in [
+        "src/main.ts",
+        "src/other/a.ts",
+        "src/internal/local.ts",
+        "src/internal/sub/leaf.ts",
+    ] {
+        repo.put(file, "import {Controller} from '@nestjs/common';");
+    }
+    repo.put(
+        "tsconfig.json",
+        r#"{
+        "compilerOptions":{"baseUrl":"./"},
+        "exclude":["../../node_modules/*","src/internal/*","src/Other/*","src/main.ts/*"]
+    }"#,
+    );
+    let resolver = repo.resolve();
+    assert_eq!(resolver.imports().len(), 4);
+    for import in resolver.imports() {
+        assert_eq!(
+            matches!(import.resolution, Resolution::ExternalSymbol { .. }),
+            import.site.file == "src/main.ts"
+        );
+    }
+    // An include with a single star does not recursively include children.
+    repo.put(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"baseUrl":"./"},"include":["src/*"]}"#,
+    );
+    assert!(
+        repo.resolve()
+            .imports()
+            .iter()
+            .filter(|i| i.site.file.starts_with("src/internal/"))
+            .all(|i| matches!(i.resolution, Resolution::Unresolved { .. }))
+    );
 }
 
 #[test]

@@ -13,7 +13,7 @@ pub(crate) fn written_role(
     file: &str,
     resolver: &ImportResolver,
     expected: &str,
-) -> Option<u32> {
+) -> Option<(u32, &'static str)> {
     let mut found = None;
     for decorator in &class.decorators {
         let Expression::CallExpression(call) = &decorator.expression else {
@@ -25,15 +25,15 @@ pub(crate) fn written_role(
         let Some(reference) = resolver.at_reference(file, id.span.start) else {
             continue;
         };
-        if !reference.written_nest {
+        let Some(scope) = reference.written_nest else {
             continue;
-        }
+        };
         let role = resolver.import_for(reference).exported_name.as_str();
         if matches!(role, "Module" | "Controller" | "Injectable") {
             if call.optional || role != expected || found.is_some() {
                 return None;
             }
-            found = Some(id.span.start);
+            found = Some((id.span.start, scope));
         }
     }
     found

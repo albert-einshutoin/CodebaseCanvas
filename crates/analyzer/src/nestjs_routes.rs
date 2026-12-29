@@ -39,6 +39,7 @@ pub struct WrittenParameter {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WrittenController {
     pub decorator_line: u64,
+    pub declaration_scope: &'static str,
     pub parameters: Vec<WrittenParameter>,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -296,7 +297,7 @@ impl Collector<'_> {
             if binding.type_only && binding.specifier != "@nestjs/common" {
                 continue;
             }
-            let written = syntax_only && reference.written_nest;
+            let written = syntax_only && reference.written_nest.is_some();
             if !written && matches!(binding.resolution, Resolution::Unresolved { .. })
                 || binding.type_only
             {
@@ -339,7 +340,7 @@ impl Collector<'_> {
         let is_controller = node.kind == NodeKind::Controller;
         let role = crate::nestjs_roles::written_role(class, self.file, self.resolver, "Controller")
             .filter(|_| node.kind == NodeKind::Class && !ambiguous && declaration.class_value);
-        if let Some(start) = role {
+        if let Some((start, declaration_scope)) = role {
             // Preserve origin diagnostics on the original graph. Diagnostics
             // that require assuming the written decorator stay in this view.
             self.decorators(&class.decorators, true, &controller_id, false);
@@ -372,6 +373,7 @@ impl Collector<'_> {
                 controller_id.clone(),
                 WrittenController {
                     decorator_line: line_at(self.source, start),
+                    declaration_scope,
                     parameters,
                     diagnostics: self.result.diagnostics.split_off(mark),
                 },
