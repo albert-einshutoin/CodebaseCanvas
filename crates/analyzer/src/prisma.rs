@@ -274,7 +274,9 @@ fn parse_indexed(
         diagnostics: vec![],
     };
     let mut declarations = BTreeMap::<&str, Vec<u64>>::new();
-    let mut enums = BTreeMap::<&str, usize>::new();
+    // Count names before validating headers, so a malformed redeclaration
+    // cannot leave an apparently unique enum behind.
+    let mut enums = BTreeMap::<&str, (usize, bool)>::new();
     let mut i = 0;
     'blocks: while i < tokens.len() {
         let start = i;
@@ -285,6 +287,12 @@ fn parse_indexed(
                 .entry(name.text)
                 .or_default()
                 .push(tokens[i].line);
+        }
+        if trace.is_some()
+            && tokens[start].text == "enum"
+            && let Some(name) = name
+        {
+            enums.entry(name.text).or_default().0 += 1;
         }
         let header_shape = tokens[i].kind == Kind::Ident
             && name.is_some()
@@ -370,7 +378,15 @@ fn parse_indexed(
         }
         if !is_model {
             if trace.is_some() && tokens[start].text == "enum" {
-                *enums.entry(name.unwrap().text).or_default() += 1;
+                let mut values = std::collections::BTreeSet::new();
+                let valid = rows(&tokens[open+1..close]).all(|row| {
+                    let mapped = |attr: &[Token<'_>]| matches!(attr, [at, key, left, value, right]
+                        if at.symbol(b'@') && key.text=="map" && left.symbol(b'(') && value.kind==Kind::String && right.symbol(b')'));
+                    let Some((first,rest)) = row.split_first() else { return false };
+                    if first.symbol(b'@') { return mapped(rest); }
+                    first.kind==Kind::Ident && values.insert(first.text) && (rest.is_empty() || mapped(rest))
+                });
+                enums.entry(name.unwrap().text).or_default().1 = valid && !values.is_empty();
             }
             continue;
         }
@@ -640,7 +656,7 @@ fn record_trace(
     trace: &mut crate::trace::Trace,
     file: &str,
     tokens: &[Token<'_>],
-    enums: &BTreeMap<&str, usize>,
+    enums: &BTreeMap<&str, (usize, bool)>,
     parsed: &PrismaFindings,
 ) {
     use crate::trace::{Kind as K, ident};
@@ -720,6 +736,10 @@ fn record_trace(
             let key = format!("{file}::{}.{name}", n.name);
             let line = row[0].line;
             let base = ty.trim_end_matches('?').trim_end_matches("[]");
+            if trace.models.contains(base) && enums.contains_key(base) {
+                trace.unknown(file, line, &key, "model and enum share a type name");
+                continue;
+            }
             if trace.models.contains(base) {
                 trace.add(
                     file,
@@ -745,7 +765,7 @@ fn record_trace(
             );
             let category = match (scalar, enums.get(base)) {
                 (true, None) => "scalar",
-                (false, Some(1)) => "enum",
+                (false, Some((1, true))) => "enum",
                 _ => {
                     trace.unknown(
                         file,

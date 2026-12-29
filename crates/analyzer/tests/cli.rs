@@ -2468,4 +2468,20 @@ class Tasks { constructor(private db:PrismaClient){}
         assert!(s.contains(item), "{item} missing: {s}");
     }
     assert_eq!(s.matches("findMany L3 where key L3").count(), 2);
+    for invalid in [
+        "enum State { OPEN }\nenum State\n{ CLOSED }",
+        "enum State { ??? }",
+        "enum State {}",
+    ] {
+        fs::write(
+            repo.0.join("schema.prisma"),
+            format!("model Task {{\n state State\n}}\n{invalid}\n"),
+        )
+        .unwrap();
+        let diagram = trace_diagram(&repo, "Task.state");
+        assert!(
+            diagram.contains("UNKNOWN") && !diagram.contains("Prisma enum"),
+            "{diagram}"
+        );
+    }
 }
