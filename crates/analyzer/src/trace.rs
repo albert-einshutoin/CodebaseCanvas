@@ -20,6 +20,8 @@ pub enum Kind {
     Declare,
     Route,
     Call,
+    TypedCall,
+    Write,
     Inject,
     Argument,
     Return,
@@ -71,9 +73,26 @@ pub(crate) struct Trace {
     files: Vec<FileDigest>,
     pub(crate) models: BTreeSet<String>,
     exports: BTreeSet<String>,
+    pub(crate) schema: Option<String>,
+    clients: BTreeSet<String>,
+    client_queries: Vec<(std::ops::Range<usize>, Option<String>)>,
     instance_methods: BTreeSet<String>,
+    same_owner: BTreeMap<String, BTreeMap<u32, Result<(), String>>>,
 }
 impl Trace {
+    // Reuse the recognizer's collision, mutation and inheritance checks by
+    // exact call offset, including when two sites occupy the same line.
+    pub(crate) fn observe_calls(&mut self, calls: &crate::calls::CallFindings) {
+        for site in calls.sites() {
+            self.same_owner
+                .entry(site.site.file.clone())
+                .or_default()
+                .insert(
+                    site.site.start,
+                    site.target.as_ref().map(|_| ()).map_err(Clone::clone),
+                );
+        }
+    }
     pub(crate) fn fingerprint(&mut self, file: &str, bytes: &[u8]) {
         self.files.push(FileDigest {
             file: file.into(),
@@ -126,6 +145,7 @@ impl Trace {
         parser
             .set_language(&tree_sitter_ruby::LANGUAGE.into())
             .map_err(|_| "Cannot initialize Ruby grammar")?;
+        let mut rails = ruby::Bindings::default();
         for file in paths {
             let path = root.resolve(&file)?;
             if root.relative_path(&path)? != file || !path.is_file() {
@@ -159,10 +179,11 @@ impl Trace {
                 Ok(source) if file.ends_with(".sql") => {
                     sql::collect(&mut self, &file, 1, &file, source)
                 }
-                Ok(source) => ruby::collect(&mut self, &mut parser, &file, source)?,
+                Ok(source) => rails.collect(&mut self, &mut parser, &file, source)?,
                 Err(_) => self.unknown(&file, 1, &file, "non UTF-8 input"),
             }
         }
+        rails.resolve(&mut self);
         // Validate links after the entire snapshot, including files that sort after their callers.
         let mut declared = BTreeMap::new();
         for f in &self.facts {
@@ -170,13 +191,53 @@ impl Trace {
                 *declared.entry(f.from.clone()).or_insert(0) += 1;
             }
         }
+        let mut columns = BTreeMap::new();
+        let mut physical = BTreeMap::new();
+        for f in self.facts.iter().filter(|f| f.kind == Kind::Column) {
+            *columns.entry(f.from.clone()).or_insert(0) += 1;
+            if f.from != f.to {
+                *physical.entry(f.to.clone()).or_insert(0) += 1;
+            }
+        }
+        for (range, client) in self.client_queries {
+            if client.is_none_or(|key| !self.clients.contains(&key)) {
+                for f in &mut self.facts[range] {
+                    if f.kind != Kind::Unknown {
+                        f.kind = Kind::Unknown;
+                        f.note = format!("{} unverified Prisma client origin", f.note);
+                    }
+                }
+            }
+        }
         let mut invalid = BTreeSet::new();
         for f in &mut self.facts {
-            if f.kind == Kind::Call
+            let column_access = matches!(
+                f.kind,
+                Kind::Select
+                    | Kind::Insert
+                    | Kind::Update
+                    | Kind::Write
+                    | Kind::Order
+                    | Kind::Filter
+                    | Kind::Argument
+            );
+            if column_access
+                && f.to.contains("::")
+                && !f.to.contains('#')
+                && columns.get(&f.to) != Some(&1)
+            {
+                f.kind = Kind::Unknown;
+                f.note = format!("{} missing or ambiguous column declaration", f.note);
+            }
+            if f.kind == Kind::Column && physical.get(&f.to).is_some_and(|count| *count > 1) {
+                f.kind = Kind::Unknown;
+                f.note = format!("{} multiple model declarations map to this column", f.note);
+            }
+            if matches!(f.kind, Kind::Call | Kind::TypedCall)
                 && (declared.get(&f.to) != Some(&1)
                     || declared.get(&f.from) != Some(&1)
                     || (f.note.starts_with("import ") && !self.exports.contains(&f.to))
-                    || (f.note.starts_with("this.") && !self.instance_methods.contains(&f.to)))
+                    || (f.kind == Kind::TypedCall && !self.instance_methods.contains(&f.to)))
             {
                 invalid.insert((f.from.clone(), f.to.clone()));
                 f.kind = Kind::Unknown;
@@ -189,7 +250,12 @@ impl Trace {
             }
             let target = f.to.split_once('#').map_or(f.to.as_str(), |(s, _)| s);
             let source = f.from.split_once('#').map_or(f.from.as_str(), |(s, _)| s);
-            !invalid.contains(&(source.to_owned(), target.to_owned()))
+            let pair = if f.kind == Kind::Return {
+                (target.to_owned(), source.to_owned())
+            } else {
+                (source.to_owned(), target.to_owned())
+            };
+            !invalid.contains(&pair)
         });
         index.files.append(&mut self.files);
         index.files.sort_by(|a, b| a.file.cmp(&b.file));
@@ -198,28 +264,17 @@ impl Trace {
     }
 }
 
-// Carry over only graph-validated handlers and same-owner direct calls.
-// Retain existing same-class coverage counters and edge invariants.
+// Only endpoint bindings need the canonical graph after the builder finishes.
 pub(crate) fn connect(graph: &mut SystemGraph) -> Result<(), String> {
     let nodes: BTreeMap<_, _> = graph.nodes.iter().map(|n| (&n.id, n)).collect();
     let mut extra = Trace::default();
     for e in &graph.edges {
         let (src, dst) = (nodes[&e.from], nodes[&e.to]);
-        let kind = match e.kind {
-            EdgeKind::Calls => Kind::Call,
-            EdgeKind::DependsOn if src.kind == crate::NodeKind::Endpoint => Kind::Route,
-            _ => continue,
-        };
+        if e.kind != EdgeKind::DependsOn || src.kind != crate::NodeKind::Endpoint {
+            continue;
+        }
         let Some(file) = src.file.as_deref() else {
             continue;
-        };
-        let from = if kind == Kind::Route {
-            src.name.clone()
-        } else {
-            format!(
-                "{file}::{}",
-                src.qualified_name.as_ref().unwrap_or(&src.name)
-            )
         };
         let to = format!(
             "{file}::{}",
@@ -227,34 +282,7 @@ pub(crate) fn connect(graph: &mut SystemGraph) -> Result<(), String> {
         );
         for evidence in &e.evidence {
             if let Some(line) = evidence.line {
-                extra.add(
-                    file,
-                    line,
-                    kind,
-                    &from,
-                    &to,
-                    if kind == Kind::Route {
-                        "handler"
-                    } else {
-                        "this"
-                    },
-                );
-            }
-        }
-    }
-    for gap in &graph.diagnostics {
-        if !gap.code.starts_with("unsupported_call_")
-            || gap.code == "unsupported_call_injected_receiver"
-        {
-            continue;
-        }
-        if let (Some(file), Some(at), Some(owner)) = (
-            &gap.file,
-            gap.line,
-            gap.related_node_id.as_ref().and_then(|id| nodes.get(id)),
-        ) {
-            if let Some(name) = &owner.qualified_name {
-                extra.unknown(file, at, &format!("{file}::{name}"), &gap.code);
+                extra.add(file, line, Kind::Route, &src.name, &to, "handler");
             }
         }
     }

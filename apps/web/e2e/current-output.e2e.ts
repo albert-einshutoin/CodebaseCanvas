@@ -1,4 +1,6 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test, type Page } from '@playwright/test';
@@ -319,5 +321,41 @@ test('shortcuts reveal skipped calls and catalog search follows a named controll
   await page.getByLabel('Unknown only').check();
   await expect(page.locator('.declarations li')).toHaveCount(1);
   await expect(page.locator('.declarations li')).toContainText('Dynamic route');
+  expect(rejected).toEqual([]);
+});
+
+test('trace follows a column back to its consumer and exposes uncertainty', async ({ page }) => {
+  const rejected = await guardNetwork(page);
+  await page.goto('/');
+  const root = mkdtempSync(join(tmpdir(), 'canvas-trace-'));
+  try {
+    writeFileSync(join(root, 'schema.prisma'), 'model User {\n id Int @id\n}\n');
+    writeFileSync(join(root, 'user.ts'), [
+      "import { PrismaClient } from '@prisma/client';",
+      "class Users {",
+      "  constructor(private db: PrismaClient) {}",
+      "  read(id: number, options: object) {",
+      "    return this.db.user.findUnique({where: {id, ...options}});",
+      "  }",
+      "}",
+      "class Api { constructor(private users: Users) {}",
+      "  get(id: number) { return this.users.read(id, {}); }",
+      "}",
+    ].join('\n'));
+    execFileSync('cargo', ['run', '--locked', '--offline', '--bin', 'codebasecanvas', '--', 'analyze', root, '--trace'], { cwd: checkout });
+    await page.locator('#graph-file').setInputFiles(join(root, '.codebasecanvas/graph.json'));
+    await expect(page.locator('.trace-panel')).toBeVisible();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  const panel = page.locator('.trace-panel');
+  await panel.getByRole('searchbox').fill('User.id');
+  const lookup = panel.locator('li').filter({ hasText: 'findUnique L5 where' });
+  await lookup.getByRole('button', { name: 'user.ts::Users.read', exact: true }).click();
+  await panel.getByLabel('Direction').selectOption('incoming');
+  await expect(panel.getByText('user.ts::Api.get', { exact: true }).first()).toBeVisible();
+  await panel.getByLabel('Unknown only').check();
+  const gap = panel.locator('li').filter({ hasText: 'spread or computed column' });
+  await expect(gap).toContainText('user.ts:5');
   expect(rejected).toEqual([]);
 });

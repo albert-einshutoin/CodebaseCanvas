@@ -1,6 +1,6 @@
 import { SourceLocation } from './SourceInspection';
 import { useMemo, useRef, useState } from 'react';
-import type { Declaration, SystemGraph } from './graph';
+import type { Declaration, SystemGraph, TraceFact } from './graph';
 import { candidateDescription, navigationLabel } from './canvasView';
 import { sourcePosition } from './NodeDetailsPanel';
 import { diagnosticPage, graphDiagnostics, type DiagnosticFilters } from './graphDiagnostics';
@@ -43,6 +43,7 @@ export function AnalysisPanel({ graph, generation, visibleIds, onNavigate }: Pro
       {model.counts.error > 0 && <button onClick={() => show({ ...allFilters, severity: 'error' })}>{model.counts.error} error{model.counts.error === 1 ? '' : 's'}</button>}
       {calls.examinedCalls === 0 && <span>No call coverage recorded</span>}
     </div>
+    {graph.metadata.sourceIndex?.trace && <TracePanel facts={graph.metadata.sourceIndex.trace} />}
     {catalog && <DeclarationList facts={catalog} expanded={!graph.nodes.length} />}
     <details className="snapshot-disclosure" ref={snapshot}>
     <summary>Snapshot analysis · {graph.nodes.length} nodes / {graph.edges.length} relations / {model.rows.length} diagnostics · source may have changed</summary>
@@ -128,5 +129,59 @@ function DeclarationList({ facts, expanded }: { facts: Declaration[]; expanded: 
         {!f.file.endsWith('.rb') && <SourceLocation value={f} label={f.name} />}
       </li>)}</ul>
     {hits.length > limit && <button type="button" onClick={() => setLimit(limit + 40)}>Show 40 more declarations</button>}
+  </details>;
+}
+
+function TracePanel({ facts }: { facts: TraceFact[] }) {
+  const [query, setQuery] = useState('');
+  const [focus, setFocus] = useState('');
+  const [direction, setDirection] = useState('both');
+  const [limit, setLimit] = useState(40);
+  const [gaps, setGaps] = useState(false);
+  const matches = useMemo(() => {
+    const search = query.trim().toLowerCase();
+    return facts.filter(f => {
+      if (gaps && f.kind !== 'unknown') return false;
+      if (focus) {
+        if (f.kind === 'unknown') return f.from === focus;
+        return (direction !== 'incoming' && f.from === focus) || (direction !== 'outgoing' && f.to === focus);
+      }
+      return !search || [f.from, f.to, f.file, f.kind, f.note].some(s => s.toLowerCase().includes(search));
+    });
+  }, [facts, query, focus, direction, gaps]);
+
+  function choose(key: string) {
+    setFocus(key);
+    setDirection('both');
+    setGaps(false);
+    setLimit(40);
+  }
+  return <details className="declarations trace-panel" open>
+    <summary>Calls and columns · {facts.length} observations</summary>
+    <p>Follow a symbol to see its direct callers, query fields and mappings. Lines cite static syntax. Runtime dispatch and implicit fields remain unknown.</p>
+    <div className="catalog-controls">
+      <label>Find a method or column <input type="search" value={query} placeholder="User.email, findOne, file…"
+        onChange={e => { setQuery(e.target.value); setFocus(''); setLimit(40); }} /></label>
+      <label><input type="checkbox" checked={gaps} onChange={e => { setGaps(e.target.checked); setLimit(40); }} /> Unknown only</label>
+      <span role="status">{matches.length} matches</span>
+    </div>
+    {focus && <div className="catalog-controls">
+      <strong>{focus}</strong>
+      <label>Direction <select value={direction} onChange={e => { setDirection(e.target.value); setLimit(40); }}>
+        <option value="both">Both</option><option value="incoming">Used by</option><option value="outgoing">Uses</option>
+      </select></label>
+      <button onClick={() => choose('')}>Back to search</button>
+    </div>}
+    {!matches.length && <p>No recorded matches. Missing evidence cannot establish safety.</p>}
+    <ul>{matches.slice(0, limit).map((f, i) =>
+      <li key={i}>
+        <span>{f.kind === 'unknown' ? 'UNKNOWN' : f.kind}</span>
+        <strong><button onClick={() => choose(f.from)}>{f.from}</button>
+          {f.kind !== 'unknown' && f.from !== f.to && <> → <button onClick={() => choose(f.to)}>{f.to}</button></>}</strong>
+        <code>{f.file}:{f.line}</code>
+        <small>{f.kind === 'unknown' && f.to !== '?' && f.to !== f.from && <>Unverified target {f.to} · </>}{f.note}</small>
+        {/\.tsx?$/.test(f.file) && <SourceLocation value={f} label={f.from} />}
+      </li>)}</ul>
+    {matches.length > limit && <button onClick={() => setLimit(limit + 40)}>Show 40 more observations</button>}
   </details>;
 }

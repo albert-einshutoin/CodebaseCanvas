@@ -276,6 +276,9 @@ fn assemble(
         .iter()
         .filter_map(|m| m.empty_exports_line.map(|line| (m.module_id.clone(), line)))
         .collect();
+    if let Some(trace) = &mut trace {
+        trace.observe_calls(&calls);
+    }
     let sites = modules
         .modules
         .into_iter()

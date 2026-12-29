@@ -116,6 +116,9 @@ pub struct ReferenceFinding {
     import: ImportFinding,
     /// Declaration-only evidence. Does not establish a module or a runtime binding.
     pub(crate) source_class: Option<String>,
+    // Resolved module with a real, directly exported value outside graph node kinds.
+    // The trace recognizer still checks that this export is a function declaration.
+    pub(crate) value_module: Option<String>,
     // Name the config that limits a direct Nest import to syntax evidence.
     // Never use this to classify a graph node.
     pub(crate) written_nest: Option<&'static str>,
@@ -274,14 +277,15 @@ impl ImportResolver {
                 result.diagnostics.push(diagnostic(site, &reason));
             }
             for raw in &facts.imports {
+                let mut value_module = None;
                 let resolution = resolve_target(
                     root,
                     &filesystem,
                     &module_resolver,
                     &files,
-                    file,
-                    raw,
+                    (file, raw),
                     &unsupported_config,
+                    &mut value_module,
                 );
                 let type_only = raw.type_only
                     || matches!(
@@ -330,6 +334,7 @@ impl ImportResolver {
                         consumer_id: reference.consumer.clone(),
                         import: finding.clone(),
                         source_class: source_class.clone(),
+                        value_module: value_module.clone(),
                         written_nest,
                     });
                 }
@@ -791,9 +796,9 @@ fn resolve_target(
     filesystem: &RootFileSystem,
     resolver: &ResolverGeneric<RootFileSystem>,
     files: &BTreeMap<String, Arc<FileFacts>>,
-    file: &str,
-    raw: &RawImport,
+    (file, raw): (&str, &RawImport),
     config: &ConfigImpact,
+    value_module: &mut Option<String>,
 ) -> Resolution {
     let unresolved = |reason| Resolution::Unresolved { reason };
     if files[file].failed || (raw.local.is_some() && raw.symbol.is_none()) {
@@ -865,7 +870,10 @@ fn resolve_target(
                 kind: declaration.kind,
                 export_type_only: *type_only,
             },
-            Some(None) => unresolved(UnresolvedReason::UnsupportedExport),
+            Some(None) => {
+                *value_module = Some(target);
+                unresolved(UnresolvedReason::UnsupportedExport)
+            }
             None => unresolved(if target_facts.reexports.is_empty() {
                 UnresolvedReason::MissingExport
             } else {

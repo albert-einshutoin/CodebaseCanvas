@@ -77,8 +77,9 @@ pub(super) fn collect(out: &mut Trace, resolver: &ImportResolver, file: &str, sr
                     match &item.init {
                         Some(Expression::ArrowFunctionExpression(a)) => {
                             visitor.start(id.name.as_str(), id.span.start, &a.params, exported);
-                            visitor.returning =
-                                matches!(a.body, ArrowFunctionBody::CallExpression(_));
+                            visitor.returning = a
+                                .get_expression()
+                                .is_some_and(|arg| visitor.return_value(arg));
                             visitor.visit_arrow_function_body(&a.body);
                             visitor.returning = false;
                             visitor.owner.clear();
@@ -123,7 +124,10 @@ pub(super) fn collect(out: &mut Trace, resolver: &ImportResolver, file: &str, sr
 struct Binding {
     ty: String,
     target: Option<String>,
+    reason: String,
     entity: Option<String>,
+    client: bool,
+    sql: bool,
     line: u64,
 }
 struct Collector<'s> {
@@ -197,6 +201,20 @@ impl Collector<'_> {
         self.out
             .add(self.file, self.lines.at(at), kind, from, to, note)
     }
+    fn unresolved(&self, id: &IdentifierReference<'_>) -> String {
+        let Some(reference) = self.resolver.at_reference(self.file, id.span.start) else {
+            return "no stable top-level binding".into();
+        };
+        let import = self.resolver.import_for(reference);
+        if import.type_only {
+            return "type-only import".into();
+        }
+        match &import.resolution {
+            Resolution::Unresolved { reason } => format!("{reason:?}"),
+            Resolution::ExternalSymbol { .. } => "external symbol".into(),
+            Resolution::LocalSymbol { .. } => "unverified value export".into(),
+        }
+    }
     // A lexical match requires an actual import binding. For named free functions
     // compare the explicit relative specifier and direct export in this snapshot.
     fn refer(&self, id: &IdentifierReference<'_>) -> Option<(String, bool)> {
@@ -232,42 +250,11 @@ impl Collector<'_> {
         {
             return Some((format!("{file}::{}", binding.exported_name), true));
         }
-        let spec = binding.specifier.as_str();
-        if !(spec.starts_with("./") || spec.starts_with("../"))
-            || !spec
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_-./".contains(&c))
-        {
-            return None;
-        }
-        let mut dirs: Vec<_> = self.file.split('/').collect();
-        dirs.pop();
-        for part in spec.split('/') {
-            match part {
-                "." => (),
-                ".." => {
-                    dirs.pop()?;
-                }
-                "" => return None,
-                _ => dirs.push(part),
-            }
-        }
-        let raw = dirs.join("/");
-        let base = raw.strip_suffix(".js").unwrap_or(&raw);
-        let paths = if raw.ends_with(".ts") || raw.ends_with(".tsx") {
-            vec![raw.clone()]
-        } else {
-            vec![
-                format!("{base}.ts"),
-                format!("{base}.tsx"),
-                format!("{base}/index.ts"),
-            ]
-        };
-        let mut candidates = paths.iter().filter(|f| self.resolver.source(f).is_some());
-        let target = candidates.next()?;
-        if candidates.next().is_some() {
-            return None;
-        }
+        let target = self
+            .resolver
+            .at_reference(self.file, id.span.start)?
+            .value_module
+            .as_ref()?;
         Some((format!("{target}::{}", binding.exported_name), true))
     }
     fn origin(&self, id: &IdentifierReference<'_>, module: &str, name: &str) -> bool {
@@ -330,6 +317,11 @@ impl Collector<'_> {
         let class = id.name.as_str();
         let full = format!("{}::{class}", self.file);
         self.add(id.span.start, Kind::Declare, &full, &full, "class");
+        if let Some(Expression::Identifier(base)) = c.heritage.as_ref().map(|h| &h.expression)
+            && self.origin(base, "@prisma/client", "PrismaClient")
+        {
+            self.out.clients.insert(full.clone());
+        }
         self.bindings.clear();
         let constructors = crate::nestjs_di::constructors(c);
         if let [ctor] = constructors.as_slice() {
@@ -351,7 +343,7 @@ impl Collector<'_> {
                     && let [first] = params.params.as_slice()
                     && let Some(model) = type_ref(first)
                 {
-                    entity = Some(model.name.to_string());
+                    entity = self.refer(model).map(|p| p.0);
                 }
                 for d in &p.decorators {
                     if let Expression::CallExpression(call) = &d.expression
@@ -364,7 +356,8 @@ impl Collector<'_> {
                         && let [arg] = call.arguments.as_slice()
                         && let Some(Expression::Identifier(e)) = arg.as_expression()
                     {
-                        if entity.as_ref().is_some_and(|a| a != e.name.as_str()) {
+                        let token = self.refer(e).map(|p| p.0);
+                        if entity.is_some() && entity != token {
                             entity = None;
                             self.out.unknown(
                                 self.file,
@@ -373,7 +366,7 @@ impl Collector<'_> {
                                 "conflicting repository token and type",
                             );
                         } else {
-                            entity = Some(e.name.to_string())
+                            entity = token
                         }
                     }
                 }
@@ -382,8 +375,13 @@ impl Collector<'_> {
                     Binding {
                         ty: t.name.to_string(),
                         target: self.refer(t).map(|p| p.0),
+                        reason: self.unresolved(t),
+                        client: self.origin(t, "@prisma/client", "PrismaClient"),
+                        sql: entity.is_some()
+                            || self.origin(t, "typeorm", "DataSource")
+                            || self.origin(t, "typeorm", "EntityManager"),
                         entity,
-                        line: self.lines.at(name.span.start),
+                        line: self.lines.at(t.span.start),
                     },
                 );
             }
@@ -422,7 +420,7 @@ impl Collector<'_> {
                 }
                 ClassElement::PropertyDefinition(p) if !p.computed => {
                     let Some(name) = key(&p.key) else { continue };
-                    let field = format!("{class}.{name}");
+                    let field = format!("{full}.{name}");
                     let at = p.key.span().start;
                     let col = [
                         "Column",
@@ -468,7 +466,7 @@ impl Collector<'_> {
                             "relation target and join columns unresolved",
                         );
                     } else {
-                        let dto = format!("{}::{field}", self.file);
+                        let dto = field;
                         self.add(at, Kind::Declare, &dto, &dto, "property");
                     }
                 }
@@ -542,7 +540,7 @@ struct Query<'s> {
     prisma: bool,
 }
 impl Collector<'_> {
-    fn flow_source(&self, value: &Expression<'_>) -> Option<String> {
+    fn flow_source(&mut self, value: &Expression<'_>) -> Option<String> {
         let mut base = value;
         while let Expression::StaticMemberExpression(m) = base {
             base = &m.object;
@@ -561,10 +559,51 @@ impl Collector<'_> {
         {
             return None;
         }
-        self.params
-            .get(&self.scopes.symbol_span(sym).start)
-            .map(|i| format!("{}#{i}", self.owner))
+        let i = self.params.get(&self.scopes.symbol_span(sym).start)?;
+        let written = access(value)?;
+        let base = format!("{}#{i}", self.owner);
+        let field = format!("{base}{}", written.strip_prefix(id.name.as_str())?);
+        if field != base {
+            self.out.add(
+                self.file,
+                self.lines.at(value.span().start),
+                Kind::Argument,
+                &base,
+                &field,
+                "parameter property access",
+            );
+        }
+        Some(field)
     }
+    // A concise arrow body and a return statement have the same flow rules.
+    // Only propagate a direct call result, never a nested call in a transform.
+    fn return_value(&mut self, value: &Expression<'_>) -> bool {
+        let arg = match value {
+            Expression::AwaitExpression(a) => &a.argument,
+            _ => value,
+        };
+        if matches!(arg, Expression::CallExpression(_)) {
+            return true;
+        }
+        if let Some(v) = access(arg) {
+            if let Some(param) = self.flow_source(arg) {
+                self.out.add(
+                    self.file,
+                    self.lines.at(arg.span().start),
+                    Kind::Return,
+                    &param,
+                    &format!("{}#result", self.owner),
+                    &format!("returns {v}"),
+                );
+            } else {
+                self.unknown(arg.span().start, "returned local or mutable binding");
+            }
+        } else if !arg.is_literal() {
+            self.unknown(arg.span().start, "derived return value");
+        }
+        false
+    }
+
     fn database(
         &mut self,
         call: &CallExpression<'_>,
@@ -574,10 +613,26 @@ impl Collector<'_> {
         let op = m.property.name.as_str();
         let at = m.property.span.start;
         let line = self.lines.at(at);
+        let Some(rest) = receiver.strip_prefix("this.").filter(|_| self.instance) else {
+            return false;
+        };
+        let (param, delegate) = rest
+            .split_once('.')
+            .map_or((rest, None), |(a, b)| (a, Some(b)));
+        let Some(binding) = self.bindings.get(param) else {
+            return false;
+        };
         if matches!(
             op,
             "query" | "$queryRawUnsafe" | "$executeRawUnsafe" | "execute"
         ) {
+            if !(delegate.is_none()
+                && ((op == "query" && binding.sql)
+                    || (binding.client && matches!(op, "$executeRawUnsafe" | "$queryRawUnsafe"))))
+            {
+                self.unknown(at, "unverified SQL receiver");
+                return true;
+            }
             if let Some(Expression::StringLiteral(s)) =
                 call.arguments.first().and_then(Argument::as_expression)
                 && s.span.end - s.span.start == s.value.len() as u32 + 2
@@ -594,16 +649,10 @@ impl Collector<'_> {
             }
             return true;
         }
-        let Some(rest) = receiver.strip_prefix("this.").filter(|_| self.instance) else {
-            return false;
-        };
-        let (param, delegate) = rest
-            .split_once('.')
-            .map_or((rest, None), |(a, b)| (a, Some(b)));
-        let Some(binding) = self.bindings.get(param) else {
-            return false;
-        };
-        let prisma = binding.ty.to_ascii_lowercase().contains("prisma") && delegate.is_some();
+        let prisma = delegate.is_some() && (binding.client || binding.target.is_some());
+        let start = self.out.facts.len();
+        let requires_client = prisma && !binding.client;
+        let client = binding.target.clone();
         let model = if prisma {
             let name = delegate.unwrap();
             let mut matched = self.out.models.iter().filter(|model| {
@@ -619,7 +668,11 @@ impl Collector<'_> {
                 self.unknown(at, "ambiguous Prisma delegate");
                 return true;
             }
-            model.clone()
+            let Some(schema) = &self.out.schema else {
+                self.unknown(at, "ambiguous Prisma schema");
+                return true;
+            };
+            format!("{schema}::{model}")
         } else if let Some(entity) = &binding.entity
             && delegate.is_none()
         {
@@ -658,7 +711,7 @@ impl Collector<'_> {
                     ) => Some(("where", Kind::Filter)),
                     ("update", 1) => Some(("data", Kind::Update)),
                     ("insert", 0) => Some(("data", Kind::Insert)),
-                    ("save" | "upsert" | "create", 0) => Some(("data", Kind::Update)),
+                    ("save" | "upsert" | "create", 0) => Some(("data", Kind::Write)),
                     _ => None,
                 }
             };
@@ -745,6 +798,11 @@ impl Collector<'_> {
             self.out
                 .add(self.file, line, Kind::Delete, &self.owner, &model, op);
         }
+        if requires_client {
+            self.out
+                .client_queries
+                .push((start..self.out.facts.len(), client));
+        }
         true
     }
 
@@ -777,8 +835,10 @@ impl Collector<'_> {
                         }
                     }
                     self.column(q, role, kind, name, pos);
-                    if matches!(kind, Kind::Insert | Kind::Update | Kind::Filter)
-                        && let Some(input) = access(&p.value)
+                    if matches!(
+                        kind,
+                        Kind::Insert | Kind::Update | Kind::Write | Kind::Filter
+                    ) && let Some(input) = access(&p.value)
                     {
                         if let Some(param) = self.flow_source(&p.value) {
                             self.out.add(
@@ -789,15 +849,22 @@ impl Collector<'_> {
                                 &format!("{}.{name}", q.model),
                                 &format!("{role} from {input}"),
                             );
+                        } else {
+                            self.unknown(
+                                p.value.span().start,
+                                "field source is not an unchanged parameter; local flow unresolved",
+                            );
                         }
-                        self.out.add(
-                            self.file,
-                            self.lines.at(p.value.span().start),
-                            Kind::Argument,
-                            &self.owner,
-                            &format!("{}.{name}", q.model),
-                            &format!("value from {input}"),
-                        );
+                    } else if matches!(kind, Kind::Insert | Kind::Update | Kind::Write)
+                        && !matches!(
+                            &p.value,
+                            Expression::BooleanLiteral(_)
+                                | Expression::NumericLiteral(_)
+                                | Expression::StringLiteral(_)
+                                | Expression::NullLiteral(_)
+                        )
+                    {
+                        self.unknown(pos, "derived field value unresolved");
                     }
                     if matches!(p.value, Expression::ObjectExpression(_)) {
                         self.unknown(pos, "nested field operator or relation data");
@@ -849,7 +916,14 @@ impl Collector<'_> {
         let (target, description) = match &c.callee {
             Expression::Identifier(id) => {
                 let Some((target, imported)) = self.refer(id) else {
-                    self.unknown(at, "unresolved function binding");
+                    self.unknown(
+                        at,
+                        &format!(
+                            "unresolved function binding {} ({})",
+                            id.name,
+                            self.unresolved(id)
+                        ),
+                    );
                     return;
                 };
                 (
@@ -863,44 +937,68 @@ impl Collector<'_> {
                     return;
                 };
                 if receiver == "this" {
-                    return;
-                } // Same-owner edges are supplied by the existing recognizer.
-                if self.database(c, m, &receiver) {
-                    return;
-                }
-                let Some(name) = receiver.strip_prefix("this.").filter(|_| self.instance) else {
-                    self.unknown(at, "unresolved external or dynamic receiver");
-                    return;
-                };
-                let Some(b) = self.bindings.get(name) else {
-                    self.unknown(at, "receiver has no constructor property");
-                    return;
-                };
-                self.out.add(
-                    self.file,
-                    b.line,
-                    Kind::Inject,
-                    &self.owner,
-                    &b.ty,
-                    &format!("receiver {name} type, runtime binding unknown"),
-                );
-                let Some(class) = &b.target else {
-                    self.unknown(
-                        at,
-                        &format!(
-                            "{receiver}.{} type {} import unresolved",
-                            m.property.name, b.ty
-                        ),
+                    let Some((class, _)) = self.owner.rsplit_once('.') else {
+                        self.unknown(at, "this binding outside a class method");
+                        return;
+                    };
+                    match self
+                        .out
+                        .same_owner
+                        .get(self.file)
+                        .and_then(|sites| sites.get(&at))
+                    {
+                        Some(Ok(())) => (format!("{class}.{}", m.property.name), "this".to_owned()),
+                        Some(Err(reason)) => {
+                            self.unknown(at, &reason.clone());
+                            return;
+                        }
+                        None => {
+                            self.unknown(at, "no supported same-class binding at call site");
+                            return;
+                        }
+                    }
+                } else {
+                    if self.database(c, m, &receiver) {
+                        if self.returning {
+                            self.unknown(at, "query result shape and returned values unresolved");
+                        }
+                        return;
+                    }
+                    let Some(name) = receiver.strip_prefix("this.").filter(|_| self.instance)
+                    else {
+                        self.unknown(at, "unresolved external or dynamic receiver");
+                        return;
+                    };
+                    let Some(b) = self.bindings.get(name) else {
+                        self.unknown(at, "receiver has no constructor property");
+                        return;
+                    };
+                    self.out.add(
+                        self.file,
+                        b.line,
+                        Kind::Inject,
+                        &self.owner,
+                        &b.ty,
+                        &format!("receiver {name} type, runtime binding unknown"),
                     );
-                    return;
-                };
-                (
-                    format!("{class}.{}", m.property.name),
-                    format!(
-                        "{receiver}.{} declared type {} L{} runtime unknown",
-                        m.property.name, b.ty, b.line
-                    ),
-                )
+                    let Some(class) = &b.target else {
+                        self.unknown(
+                            at,
+                            &format!(
+                                "{receiver}.{} type {} import unresolved ({})",
+                                m.property.name, b.ty, b.reason
+                            ),
+                        );
+                        return;
+                    };
+                    (
+                        format!("{class}.{}", m.property.name),
+                        format!(
+                            "{receiver}.{} declared type {} L{} runtime unknown",
+                            m.property.name, b.ty, b.line
+                        ),
+                    )
+                }
             }
             _ => {
                 self.unknown(at, "computed, optional or indirect call");
@@ -910,7 +1008,11 @@ impl Collector<'_> {
         self.out.add(
             self.file,
             self.lines.at(at),
-            Kind::Call,
+            if description == "this" || matches!(c.callee, Expression::Identifier(_)) {
+                Kind::Call
+            } else {
+                Kind::TypedCall
+            },
             &self.owner,
             &target,
             &description,
@@ -920,9 +1022,9 @@ impl Collector<'_> {
                 self.file,
                 self.lines.at(at),
                 Kind::Return,
-                &self.owner,
-                &target,
-                "returned expression",
+                &format!("{target}#result"),
+                &format!("{}#result", self.owner),
+                "returned call result",
             );
         }
         for (i, arg) in c.arguments.iter().enumerate() {
@@ -940,15 +1042,12 @@ impl Collector<'_> {
                         &format!("{target}#{}", i + 1),
                         &format!("passes {value}"),
                     );
+                } else {
+                    self.unknown(
+                        arg.span().start,
+                        "argument comes from a local or mutable binding",
+                    );
                 }
-                self.out.add(
-                    self.file,
-                    self.lines.at(arg.span().start),
-                    Kind::Argument,
-                    &self.owner,
-                    &format!("{target}#{}", i + 1),
-                    &format!("argument {} from {value}", i + 1),
-                );
             } else if matches!(
                 e,
                 Expression::ObjectExpression(_) | Expression::CallExpression(_)
@@ -966,37 +1065,11 @@ impl<'a> Visit<'a> for Collector<'_> {
         self.returning = before;
     }
     fn visit_return_statement(&mut self, r: &ReturnStatement<'a>) {
-        if self.nested == 0
-            && let Some(arg) = &r.argument
-        {
-            if let Some(v) = access(arg) {
-                if let Some(param) = self.flow_source(arg) {
-                    self.out.add(
-                        self.file,
-                        self.lines.at(arg.span().start),
-                        Kind::Return,
-                        &param,
-                        &format!("{}#result", self.owner),
-                        &format!("returns {v}"),
-                    );
-                }
-                self.out.add(
-                    self.file,
-                    self.lines.at(arg.span().start),
-                    Kind::Return,
-                    &self.owner,
-                    &self.owner,
-                    &format!("return {v}"),
-                );
-            } else if !matches!(
-                arg,
-                Expression::CallExpression(_) | Expression::AwaitExpression(_)
-            ) {
-                self.unknown(r.span.start, "derived return value");
-            }
-        }
         let before = self.returning;
-        self.returning=self.nested==0 && r.argument.as_ref().is_some_and(|a|matches!(a,Expression::CallExpression(_)) || matches!(a,Expression::AwaitExpression(v) if matches!(v.argument,Expression::CallExpression(_))));
+        self.returning = self.nested == 0
+            && r.argument
+                .as_ref()
+                .is_some_and(|arg| self.return_value(arg));
         walk::walk_return_statement(self, r);
         self.returning = before;
     }

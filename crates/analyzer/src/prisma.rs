@@ -67,6 +67,9 @@ pub(crate) fn analyze_indexed(
         let source = read_schema(root, &file)?;
         let parsed = parse_schema(&file, &source)?;
         if let Some(t) = trace {
+            if findings.candidates.len() == 1 {
+                t.schema = Some(file.clone());
+            }
             record_trace(t, &file, &source, &parsed);
             if findings.candidates.len() > 1 {
                 t.unknown(
@@ -634,12 +637,8 @@ fn record_trace(
         trace.unknown(file, d.line.unwrap_or(1), "schema", &d.code);
     }
     for n in &parsed.nodes {
-        let Some(start) = tokens
-            .iter()
-            .position(|t| Some(t.line) == n.line && t.text == "model")
-        else {
-            continue;
-        };
+        let Some(line) = n.line else { continue };
+        let start = tokens.partition_point(|t| t.line < line);
         // Locate the exact validated block, including one-line model declarations.
         let Some(open) = tokens[start..]
             .windows(3)
@@ -693,14 +692,18 @@ fn record_trace(
         else {
             continue;
         };
+        let fields = fields
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect::<std::collections::BTreeSet<_>>();
         for row in rows(body) {
             let Some((name, ty)) = parse_field(row) else {
                 continue;
             };
-            if !fields.iter().any(|v| v["name"] == name) {
+            if !fields.contains(name) {
                 continue;
             }
-            let key = format!("{}.{name}", n.name);
+            let key = format!("{file}::{}.{name}", n.name);
             let line = row[0].line;
             let base = ty.trim_end_matches('?').trim_end_matches("[]");
             if trace.models.contains(base) {

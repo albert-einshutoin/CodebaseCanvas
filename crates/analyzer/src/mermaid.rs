@@ -1200,6 +1200,18 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>) -> Result<String, Failur
             }
         }
     }
+    // A default Prisma mapping may spell the logical and physical key identically.
+    if keys.len() == 2
+        && keys.contains(query)
+        && facts.iter().any(|f| {
+            f.kind == Kind::Column
+                && f.from != query
+                && keys.contains(f.from.as_str())
+                && f.to == query
+        })
+    {
+        keys.remove(query);
+    }
     if keys.len() > 1 {
         return Err(Failure {
             reason: "ambiguous",
@@ -1270,7 +1282,7 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>) -> Result<String, Failur
         let rank = if direct {
             match f.kind {
                 Kind::Declare | Kind::Column => 0,
-                Kind::Call | Kind::Route => 1,
+                Kind::Call | Kind::TypedCall | Kind::Route => 1,
                 Kind::Argument | Kind::Return | Kind::Unknown => 4,
                 _ => 2,
             }
@@ -1288,9 +1300,8 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>) -> Result<String, Failur
     let mut ids = HashMap::from([(root, 0)]);
     writeln!(out, "  n0[\"{}\"]", label(short(root))).unwrap();
     let mut omitted = more_a || more_b;
-    let mut lines = 0;
     let mut edges = HashSet::new();
-    for (_, f) in chosen {
+    for (lines, (_, f)) in chosen.into_iter().enumerate() {
         if lines >= 40 || out.len() > 13000 {
             omitted = true;
             break;
@@ -1317,7 +1328,6 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>) -> Result<String, Failur
             format!(" to {b}")
         };
         writeln!(out, "  %% {file}:{} {kind} {a}{target} {note}", f.line).unwrap();
-        lines += 1;
         if !f.link() || !edges.insert((&f.from, &f.to, f.kind)) {
             continue;
         }

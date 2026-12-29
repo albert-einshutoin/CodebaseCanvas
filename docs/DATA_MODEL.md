@@ -6,7 +6,7 @@ The serialized JSON graph is the canonical contract between the Rust analyzer an
 
 ```ts
 interface SystemGraph {
-  schemaVersion: "0.1" | "0.1.1" | "0.1.2";
+  schemaVersion: "0.1" | "0.1.1" | "0.1.2" | "0.1.3";
   metadata: GraphMetadata;
   nodes: GraphNode[];
   edges: GraphEdge[];
@@ -19,6 +19,16 @@ interface GraphMetadata {
   rootName?: string;
   sourceIndex?: {
     files: { file: string; sha256: string }[];
+    trace?: {
+      file: string;
+      line: number;
+      from: string;
+      to: string;
+      note: string;
+      kind: "declare" | "route" | "call" | "typed_call" | "inject" | "argument"
+        | "return" | "column" | "relation" | "select" | "filter" | "order" | "insert"
+        | "update" | "write" | "delete" | "alter" | "unknown";
+    }[];
     catalog?: {
       file: string;
       line: number;
@@ -47,13 +57,17 @@ interface GraphMetadata {
 }
 ```
 
-The CLI defaults to 0.1.1. Opting into `analyze --catalog` emits 0.1.2. Both require `metadata.sourceIndex`. It is forbidden in 0.1 and experimental 0.2. The current Web imports 0.1.2, 0.1.1 and 0.1, including the hand-authored 0.1 oracle. Older 0.1-only readers reject 0.1.1. Build the CLI and Web from the same revision. No removal date is set for 0.1 while the fixture and existing snapshots use it. Retire input support only after those consumers migrate. No legacy reparse is attempted. The CLI records a unique repository-relative path per TS/TSX source read by the resolver, with a lowercase 64-digit SHA-256 of its UTF-8 bytes. A file match checks only those bytes against the selected snapshot. The index grants no access. No source text or configuration values are stored.
+The CLI defaults to 0.1.1. Opting into `analyze --catalog` emits 0.1.2. Opting into `analyze --trace` emits 0.1.3. These three versions require `metadata.sourceIndex`. It is forbidden in 0.1 and experimental 0.2. The current Web imports 0.1.3, 0.1.2, 0.1.1 and 0.1, including the hand-authored 0.1 oracle. Older 0.1-only readers reject 0.1.1. Build the CLI and Web from the same revision. No removal date is set for 0.1 while the fixture and existing snapshots use it. Retire input support only after those consumers migrate. No legacy reparse is attempted. The CLI records a unique repository-relative path per TS/TSX source read by the resolver, with a lowercase 64-digit SHA-256 of its UTF-8 bytes. A file match checks only those bytes against the selected snapshot. The index grants no access. No source text or configuration values are stored.
 
 Only 0.1.2 requires and accepts `sourceIndex.catalog`, including an empty array. Each entry has a positive safe integer line and a path in `files`, which also covers the indexed Rails inputs in this version. Name and optional target contain 1–1024 UTF-8 bytes without control characters. Entries are observations. The optional target gives a name for lookup, without asserting runtime dispatch. Unknown entries describe the local limitation. Catalog items do not alter call counters or establish graph edges.
 
+Only 0.1.3 requires and accepts `sourceIndex.trace`, including an empty array. The two optional index modes are mutually exclusive. Each fact carries a positive safe line, fingerprinted relative file and three nonempty strings of at most 1,024 UTF-8 bytes each without control characters. Fingerprints cover the selected schema, SQL and Ruby inputs as well as TypeScript. Source preview permissions do not expand. Reuse with refresh disabled requires the same index mode when requesting trace or catalog. Older Web clients must update to import a trace. All existing versions remain readable while consumers use them.
+
+A declaration key has the form `path::symbol`. The index distinguishes `typed_call` (constructor property and declared receiver type) from `call` (direct syntax). The argument and result suffixes `#1`, `#1.field` and `#result` distinguish positions, field paths and return values. They do not prove object identity across changes, branches or transformations. `write` means that the statement can insert or update. A query key points to a logical field scoped to its declaration file. Rails uses the separate prefix `rails::`. Explicit table names and SQL statements support name-based migration investigation. Runtime database identity is unknown. `unknown` retains the reason in `note` and the location on the fact. Its target is a hint or `?` and never creates a link. Classic graph edges and call counters keep their existing semantics. A trace is repository-derived, untrusted data.
+
 Every site uses a positive one-based line and references a node with a fingerprinted file. A receiver call belongs to a method. A repository request belongs to a module, controller, service or repository. TypeORM module declarations belong to modules. Multiple sites on a line are allowed. Only direct, unambiguous value imports from `@nestjs/typeorm` qualify, including renamed imports. A single entity identifier is supported for `@InjectRepository`, and simple identifier arrays for `forFeature`. The configuration of `forRoot` is intentionally omitted. These observations do not add dependency edges, resolve tokens, change call totals or establish that any SQL ran.
 
-This document is the canonical 0.1, 0.1.1 and 0.1.2 contract. Issue #26 added the fixture end-to-end test, which builds the analyzer from the current checkout, generates a fresh graph, and imports that exact file through the production File API and Zod validator. A saved graph cannot substitute for current Rust output.
+This document is the canonical 0.1, 0.1.1, 0.1.2 and 0.1.3 contract. Issue #26 added the fixture end-to-end test, which builds the analyzer from the current checkout, generates a fresh graph, and imports that exact file through the production File API and Zod validator. A saved graph cannot substitute for current Rust output.
 
 Issue #30 has a separate [experimental 0.2 repository-request contract](DATA_MODEL_V02_DRAFT.md). Its dedicated readers are not connected to production CLI output or File import.
 

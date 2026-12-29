@@ -47,7 +47,11 @@ fn main() -> ExitCode {
                 return mcp::serve(pipeline::Session::open(root)?).map_err(|e| e.to_string());
             }
             let mode = if command == "changes" {
-                pipeline::Index::Trace
+                if arguments.get_flag("trace") {
+                    pipeline::Index::Trace
+                } else {
+                    pipeline::Index::Basic
+                }
             } else {
                 pipeline::Index::for_view(
                     arguments

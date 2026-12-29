@@ -298,6 +298,7 @@ fn walk(
                                 .iter()
                                 .any(|dir| resolved.starts_with(root.path().join(dir))))
                             || resolved == root.path().join("db/schema.rb")
+                            || resolved == root.path().join("config/routes.rb")
                     }
                     FileKind::Rails => {
                         resolved == root.path().join("config/routes.rb")

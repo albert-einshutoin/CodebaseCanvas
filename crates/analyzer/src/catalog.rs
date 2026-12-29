@@ -135,6 +135,23 @@ pub(crate) fn collect(
     Ok(())
 }
 
+pub(crate) fn rails_facts(
+    parser: &mut tree_sitter::Parser,
+    path: &str,
+    source: &str,
+) -> Result<Vec<Fact>, String> {
+    let mut facts = Vec::new();
+    rails::parse(
+        &mut File {
+            path,
+            facts: &mut facts,
+        },
+        parser,
+        source,
+    )?;
+    Ok(facts)
+}
+
 fn functions<'a>(vars: &'a VariableDeclaration<'a>) -> impl Iterator<Item = (&'a str, u32)> {
     vars.declarations.iter().filter_map(|d| {
         if let BindingPattern::BindingIdentifier(id) = &d.id

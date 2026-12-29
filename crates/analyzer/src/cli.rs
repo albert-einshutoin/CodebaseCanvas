@@ -13,6 +13,7 @@ pub fn command() -> Command {
         .about("Analyze a local repository into a validated SystemGraph")
         .subcommand_required(true)
         .subcommand(Command::new("changes")
+            .arg(Arg::new("trace").long("trace").action(clap::ArgAction::SetTrue).help("Include cross-file calls and SQL/Rails migration columns"))
             .about("Read changed files (git diff --no-renames --name-only -z HEAD) on stdin and show direct and indirect dependents")
             .arg(Arg::new("repository").default_value(".").value_parser(value_parser!(PathBuf))))
         .subcommand(Command::new("mermaid")

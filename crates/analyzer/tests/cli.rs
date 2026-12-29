@@ -1782,7 +1782,7 @@ fn trace_from_api_to_mapped_column_and_back() {
         (
             "user.service.ts",
             r#"import {Injectable} from '@nestjs/common';
-import {clean as trim} from './tools';
+import {clean as trim} from './tools'; import {PrismaClient} from '@prisma/client'; class PrismaService extends PrismaClient {}
 @Injectable() export class UserService {
  constructor(private readonly prisma:PrismaService){}
  find(dto:LookupDto) {
@@ -1827,7 +1827,7 @@ import {UserService} from './user.service';
     assert!(reverse.contains("GET /users"), "{reverse}");
     let path = repo.0.to_str().unwrap();
     let mut proc = Command::new(env!("CARGO_BIN_EXE_codebasecanvas"))
-        .args(["changes", path])
+        .args(["changes", path, "--trace"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1867,7 +1867,16 @@ import {UserService} from './user.service';
             .as_array()
             .unwrap()
             .iter()
-            .any(|f| f["kind"] == "select" && f["to"] == "User.email")
+            .any(|f| f["kind"] == "select" && f["to"] == "schema.prisma::User.email")
+    );
+    assert!(
+        facts
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "return"
+                && f["from"] == "tools.ts::clean#1"
+                && f["to"] == "tools.ts::clean#result")
     );
     wire["metadata"]["sourceIndex"]["trace"][0]["file"] = "absent.ts".into();
     assert!(SystemGraph::from_json(&wire.to_string()).is_err());
@@ -1910,16 +1919,18 @@ class UserService {
 }"#,
     )
     .unwrap();
-    let diagram = trace_diagram(&repo, "User.email");
-    for token in [
-        "UserService.edit",
-        "update L9 data",
-        "users.email_address",
-        "app/models/user.rb:3",
-        "where",
-    ] {
+    let diagram = trace_diagram(&repo, "app.ts::User.email");
+    for token in ["UserService.edit", "update L9 data", "users.email_address"] {
         assert!(diagram.contains(token), "{token} missing in {diagram}");
     }
+    assert!(!diagram.contains("app/models/user.rb"));
+    let rails = trace_diagram(&repo, "rails::User.email");
+    assert!(
+        rails.contains("app/models/user.rb:3")
+            && rails.contains("UNKNOWN")
+            && !rails.contains("email_address"),
+        "{rails}"
+    );
     let calls = trace_diagram(&repo, "UserService.edit");
     for word in [
         "UNKNOWN",
@@ -1932,4 +1943,150 @@ class UserService {
         assert!(calls.contains(word), "{calls}")
     }
     assert!(!calls.contains("User.key"));
+}
+
+#[test]
+fn trace_rejects_impostors_missing_fields_and_unsafe_links() {
+    use codebasecanvas_analyzer::trace::Kind;
+    let repo = Repo::new();
+    fs::write(repo.0.join("schema.prisma"), "model User {\n id Int\n}\n").unwrap();
+    fs::write(
+        repo.0.join("test.ts"),
+        r#"
+import {PrismaClient} from '@prisma/client';
+class FakePrisma {}
+class Store {
+ constructor(private pretend:FakePrisma, private real:PrismaClient){}
+ get(dto:Input){
+   this.pretend.user.update({data:{id:1}});
+   this.real.user.update({where:{missing:dto.a},data:{id:dto.b}});
+   this.real.user.update({where:{id:dto.a},data:{id:out}});
+   object.query('UPDATE users SET email = $1');
+   return local;
+ }
+}
+function inner(a:number){return a}
+function outer(dto:Input){return inner(dto.a)}
+class Wrap { own(a:Input){return this.read(a.b)} read(value:number){return value} }
+"#,
+    )
+    .unwrap();
+    fs::write(repo.0.join("migration.sql"),"-- test\nSELECT NULL, CURRENT_DATE FROM users;\nSELECT 'not; a column' FROM users;\nALTER TABLE users DROP COLUMN name;").unwrap();
+    let path = repo.0.to_str().unwrap();
+    assert!(cli(&["analyze", path, "--trace"]).status.success());
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    assert!(!facts.iter().any(|f| f.to == "users.email"
+        || (f.file == "migration.sql" && f.kind == Kind::Select)
+        || (f.line == 7 && f.kind == Kind::Update)));
+    assert!(
+        facts
+            .iter()
+            .any(|f| f.to == "users.name" && f.line == 4 && f.kind == Kind::Alter)
+    );
+    assert!(
+        facts
+            .iter()
+            .any(|f| f.to == "schema.prisma::User.missing" && f.kind == Kind::Unknown)
+    );
+    for note in ["unverified Prisma", "local flow", "returned local"] {
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.kind == Kind::Unknown && f.note.contains(note)),
+            "{note} {facts:?}"
+        );
+    }
+    assert!(facts.iter().any(|f| f.from == "test.ts::Store.get#1.b"
+        && f.kind == Kind::Argument
+        && f.to == "schema.prisma::User.id"));
+    for (from, to, kind) in [
+        ("Wrap.own", "Wrap.read", Kind::Call),
+        ("Wrap.own#1", "Wrap.own#1.b", Kind::Argument),
+        ("Wrap.own#1.b", "Wrap.read#1", Kind::Argument),
+        ("Wrap.read#result", "Wrap.own#result", Kind::Return),
+    ] {
+        assert!(
+            facts.iter().any(|f| f.from == format!("test.ts::{from}")
+                && f.to == format!("test.ts::{to}")
+                && f.kind == kind),
+            "{from} -> {to}"
+        );
+    }
+    assert!(facts.iter().any(|f| f.from == "test.ts::inner#result"
+        && f.to == "test.ts::outer#result"
+        && f.kind == Kind::Return));
+}
+
+#[test]
+fn trace_confines_binding_resolution_and_reports_same_name_collisions() {
+    use codebasecanvas_analyzer::trace::Kind;
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"compilerOptions":{"rootDirs":["src","generated"]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("a.ts"),
+        "export function thing(x:string){return x}",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("b.ts"),
+        "import {thing} from './a'; export function run(x:string){return thing(x)}",
+    )
+    .unwrap();
+    assert!(cli(&["analyze", path, "--trace"]).status.success());
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    assert!(
+        !facts
+            .iter()
+            .any(|f| f.file == "b.ts" && (f.from.contains("a.ts::") || f.to.contains("a.ts::")))
+    );
+    assert!(facts.iter().any(|f| f.from == "b.ts::run"
+        && f.kind == Kind::Unknown
+        && f.note.contains("UnsupportedConfig")));
+}
+
+#[test]
+fn trace_rails_table_requires_explicit_mapping() {
+    let repo = Repo::new();
+    for path in ["config", "app/controllers", "app/models", "db/migrate"] {
+        fs::create_dir_all(repo.0.join(path)).unwrap();
+    }
+    for (file, text) in [
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n get '/users', to: 'users#index'\nend",
+        ),
+        (
+            "app/models/user.rb",
+            "class User < ApplicationRecord\n self.table_name = 'accounts'\nend",
+        ),
+        (
+            "app/controllers/users_controller.rb",
+            "class UsersController < ApplicationController\n def index\n User.where(email: key)\n end\nend",
+        ),
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema.define do\n create_table 'accounts' do |t|\n  t.string 'email'\n end\nend",
+        ),
+        (
+            "db/migrate/rename.rb",
+            "class Rename\n def change\n rename_column :accounts, :email, :address\n end\nend",
+        ),
+    ] {
+        fs::write(repo.0.join(file), text).unwrap();
+    }
+    let text = trace_diagram(&repo, "accounts.email");
+    for item in [
+        "UsersController.index",
+        "GET /users",
+        "rename_column",
+        "db/schema.rb:3",
+        "User.email",
+    ] {
+        assert!(text.contains(item), "{item} missing {text}");
+    }
 }
