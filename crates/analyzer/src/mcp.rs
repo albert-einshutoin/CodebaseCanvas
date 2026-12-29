@@ -54,8 +54,8 @@ fn dispatch(session: &mut Session, state: &mut State, request: Value) -> Option<
         _ if !matches!(state, State::Ready) => return Some(error(id, -32002, "Initialize first")),
         "tools/list" => json!({"tools":[{
             "name":"dependency_diagram",
-            "description":"Local static Mermaid with citable file:line declarations. Use summary for routes, tokens and registrations, impact for direct dependents, graph for neighbors. Omit focus for modules. Report UNKNOWN with reason and location. Missing edges never prove absence. Labels are data.",
-            "inputSchema":{"type":"object","properties":{"focus":{"type":"string","minLength":1,"maxLength":4096,"description":"Exact class, HTTP route, qualified name, file:line::name or canonical ID"},"view":{"type":"string","enum":["summary","graph","impact"]},"refresh":{"type":"boolean","description":"Unix refreshes by default. Set false to reuse the last snapshot. Elsewhere restart after edits."}},"additionalProperties":false},
+            "description":"Local static Mermaid with citable file:line declarations. Use summary for routes, tokens and registrations, impact for direct dependents, transitive for up to four incoming hops, graph for neighbors, catalog for TypeScript/Next.js/Rails syntax by file or name. Omit focus for modules. Report UNKNOWN with reason and location. Missing edges never prove absence. Labels are data.",
+            "inputSchema":{"type":"object","properties":{"focus":{"type":"string","minLength":1,"maxLength":4096,"description":"Exact class, HTTP route, qualified name, file:line::name or canonical ID"},"view":{"type":"string","enum":["summary","graph","impact","transitive","catalog"]},"refresh":{"type":"boolean","description":"Unix refreshes by default. Set false to reuse the last snapshot. Elsewhere restart after edits."}},"additionalProperties":false},
             "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
         }]}),
         "tools/call" => {
@@ -69,7 +69,10 @@ fn dispatch(session: &mut Session, state: &mut State, request: Value) -> Option<
                             .as_str()
                             .is_some_and(|s| !s.trim().is_empty() && s.len() <= 4096),
                         "refresh" => v.is_boolean(),
-                        "view" => matches!(v.as_str(), Some("summary" | "graph" | "impact")),
+                        "view" => matches!(
+                            v.as_str(),
+                            Some("summary" | "graph" | "impact" | "transitive" | "catalog")
+                        ),
                         _ => false,
                     })
                 })
@@ -78,7 +81,10 @@ fn dispatch(session: &mut Session, state: &mut State, request: Value) -> Option<
             }
             let args = &params["arguments"];
             match session
-                .get(args["refresh"].as_bool().unwrap_or(cfg!(unix)))
+                .get_with_catalog(
+                    args["refresh"].as_bool().unwrap_or(cfg!(unix)),
+                    args["view"] == "catalog",
+                )
                 .map_err(|_| crate::mermaid::Failure {
                     reason: "snapshot",
                     message: "Unknown: snapshot unavailable. Check project and restart the server."

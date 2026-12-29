@@ -324,7 +324,13 @@ impl GraphBuilder {
             ..
         } = self;
         let graph = SystemGraph {
-            schema_version: if metadata.source_index.is_some() {
+            schema_version: if metadata
+                .source_index
+                .as_ref()
+                .is_some_and(|index| index.catalog.is_some())
+            {
+                crate::SchemaVersion::V012
+            } else if metadata.source_index.is_some() {
                 crate::SchemaVersion::V011
             } else {
                 crate::SchemaVersion::V01

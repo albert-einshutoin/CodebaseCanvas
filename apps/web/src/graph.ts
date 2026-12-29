@@ -77,12 +77,22 @@ export function observationLabel({ detail }: Observation) {
   }
 }
 
+const declarationText = text.refine(s => new TextEncoder().encode(s).length <= 1024
+  && !/\p{Cc}/u.test(s), 'Expected a bounded declaration');
+const fact = z.strictObject({
+  file, line: integer.min(1),
+  kind: z.enum(['import', 'function', 'type', 'class', 'next_route', 'next_page', 'rails_route',
+    'rails_resource', 'controller_method', 'association', 'unknown']),
+  name: declarationText, target: declarationText.optional(),
+});
+export type Declaration = z.infer<typeof fact>;
+
 export const GraphCoreFields = {
   metadata: z.strictObject({
     analyzerVersion: text, analyzedAt: text.refine(timestamp, 'Expected a UTC second-resolution timestamp'), rootName: text.optional(),
     sourceIndex: z.strictObject({
       files: z.array(z.strictObject({ file, sha256: z.string().regex(/^[0-9a-f]{64}$/) })),
-      sites: z.array(observation),
+      sites: z.array(observation), catalog: z.array(fact).optional(),
     }).optional(),
     callAnalysis: z.strictObject({
       scope: z.literal('parsed_named_class_methods'), mode: z.literal('same_class_only'),
@@ -91,7 +101,7 @@ export const GraphCoreFields = {
   }),
   nodes: z.array(GraphNodeSchema), edges: z.array(GraphEdgeSchema), diagnostics: z.array(DiagnosticSchema),
 };
-const WireGraphSchema = z.strictObject({ schemaVersion: z.enum(['0.1', '0.1.1']), ...GraphCoreFields });
+const WireGraphSchema = z.strictObject({ schemaVersion: z.enum(['0.1', '0.1.1', '0.1.2']), ...GraphCoreFields });
 export type GraphNode = z.infer<typeof GraphNodeSchema>;
 export type GraphEdge = z.infer<typeof GraphEdgeSchema>;
 export type Evidence = z.infer<typeof EvidenceSchema>;
@@ -129,6 +139,7 @@ export function graphSemanticError(g: Pick<SystemGraph, 'metadata' | 'nodes' | '
   if (source) {
     const files = new Set(source.files.map(f => f.file));
     if (files.size !== source.files.length) return 'Duplicate source fingerprint';
+    if (source.catalog?.some(f => !files.has(f.file))) return 'Missing declaration file fingerprint';
     for (const site of source.sites) {
       const n = nodes.get(site.nodeId);
       if (!n?.file || !files.has(n.file)) return 'Missing observation owner or file';
@@ -212,8 +223,9 @@ export function graphSemanticError(g: Pick<SystemGraph, 'metadata' | 'nodes' | '
     || c.emittedCalls < g.edges.filter(e => e.kind === 'calls').length || (c.emittedCalls > 0 && !g.edges.some(e => e.kind === 'calls'))) return 'Call coverage mismatch';
 }
 export const SystemGraphSchema = WireGraphSchema.superRefine((graph, ctx) => {
-  if ((graph.metadata.sourceIndex !== undefined) !== (graph.schemaVersion === '0.1.1')) {
-    ctx.addIssue({ code: 'custom', message: 'sourceIndex is required exclusively in schema 0.1.1' });
+  if ((graph.metadata.sourceIndex !== undefined) !== (graph.schemaVersion !== '0.1')
+    || (graph.metadata.sourceIndex?.catalog !== undefined) !== (graph.schemaVersion === '0.1.2')) {
+    ctx.addIssue({ code: 'custom', message: 'sourceIndex requires 0.1.1 or 0.1.2 and catalog requires 0.1.2' });
     return;
   }
   const error = graphSemanticError(graph);
@@ -227,7 +239,7 @@ export type GraphImportResult =
 function validationDetails(issues: readonly { path: PropertyKey[]; message: string }[]): string[] {
   const details = issues.slice(0, 5).map(issue => {
     const path = issue.path.map(part => String(part)).join('.');
-    if (path === 'schemaVersion') return 'Unsupported schema version (expected 0.1 or 0.1.1).';
+    if (path === 'schemaVersion') return 'Unsupported schema version (expected 0.1, 0.1.1 or 0.1.2).';
     return path ? `${path}: ${issue.message}` : issue.message;
   });
   if (issues.length > details.length) details.push(`Additional validation errors: ${issues.length - details.length}.`);

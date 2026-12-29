@@ -22,6 +22,12 @@ pub fn digest(bytes: &[u8]) -> String {
 pub struct SourceIndex {
     pub files: Vec<FileDigest>,
     pub sites: Vec<Observation>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::present"
+    )]
+    pub catalog: Option<Vec<crate::catalog::Fact>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,7 +66,11 @@ impl SourceIndex {
             .collect();
         let mut sites: Vec<_> = sites.collect();
         sites.sort();
-        Self { files, sites }
+        Self {
+            files,
+            sites,
+            catalog: None,
+        }
     }
 
     pub(crate) fn validate(&self, nodes: &HashMap<&str, &GraphNode>) -> Result<(), String> {
@@ -75,6 +85,17 @@ impl SourceIndex {
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             {
                 return Err("Invalid source fingerprint".into());
+            }
+        }
+        if let Some(facts) = &self.catalog {
+            for fact in facts {
+                if !files.contains(fact.file.as_str())
+                    || fact.line == 0
+                    || fact.line > 9_007_199_254_740_991
+                    || !fact.valid_text()
+                {
+                    return Err("Invalid catalog fact or file".into());
+                }
             }
         }
         for site in &self.sites {

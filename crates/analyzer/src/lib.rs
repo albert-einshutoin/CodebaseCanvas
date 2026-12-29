@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
 pub mod calls;
+pub mod catalog;
 pub mod discovery;
 pub mod graph_builder;
 pub mod graph_v02;
@@ -136,6 +137,8 @@ pub enum SchemaVersion {
     V01,
     #[serde(rename = "0.1.1")]
     V011,
+    #[serde(rename = "0.1.2")]
+    V012,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -499,8 +502,12 @@ impl SystemGraph {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.metadata.source_index.is_some() != (self.schema_version == SchemaVersion::V011) {
-            return Err("sourceIndex is required exclusively in schema 0.1.1".into());
+        let index = self.metadata.source_index.as_ref();
+        if index.is_some() != (self.schema_version != SchemaVersion::V01)
+            || index.is_some_and(|i| i.catalog.is_some())
+                != (self.schema_version == SchemaVersion::V012)
+        {
+            return Err("sourceIndex requires 0.1.1 or 0.1.2 and catalog requires 0.1.2".into());
         }
         GraphParts {
             metadata: &self.metadata,

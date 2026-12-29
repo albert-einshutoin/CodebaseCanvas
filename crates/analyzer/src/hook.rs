@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-pub fn init(root: &Path, client: &str, write: bool, auto: bool) -> Result<(), String> {
+fn config(root: &Path, auto: bool) -> Result<Value, String> {
     // Both clients launch a shell command. Neither the event nor environment
     // interpolation is a command argument. Require literal Unix paths.
     fn literal(path: &Path) -> Result<&str, String> {
@@ -23,13 +23,100 @@ pub fn init(root: &Path, client: &str, write: bool, auto: bool) -> Result<(), St
     let binary = std::env::current_exe().map_err(|_| "Cannot locate the executable")?;
     let mode = if auto { " --auto" } else { "" };
     let command = format!("'{}' hook '{}'{}", literal(&binary)?, literal(root)?, mode);
-    let config = json!({"hooks":{"UserPromptSubmit":[{"hooks":[
+    Ok(json!({"hooks":{"UserPromptSubmit":[{"hooks":[
         {"type":"command", "command":command, "timeout":10}
-    ]}]}});
+    ]}]}}))
+}
+
+#[cfg(unix)]
+fn clients(client: &str) -> &[&str] {
+    match client {
+        "codex" => &["codex"],
+        "claude" => &["claude"],
+        _ => &["codex", "claude"],
+    }
+}
+
+pub fn doctor(root: &Path, client: &str) -> Result<(), String> {
+    #[cfg(not(unix))]
+    return Err("Project hook diagnosis requires Unix".into());
+    #[cfg(unix)]
+    {
+        let repo = crate::output::Repository::open(root)?;
+        let manual = config(root, false)?;
+        let auto = config(root, true)?;
+        let expected = |c: &Value| c["hooks"]["UserPromptSubmit"][0]["hooks"][0].clone();
+        let mut ok = true;
+        for name in clients(client) {
+            let status = match repo.read_hook(name) {
+                Err(error) => return Err(error),
+                Ok(None) => "missing",
+                Ok(Some(bytes)) => match serde_json::from_slice::<Value>(&bytes) {
+                    Err(_) => "invalid JSON",
+                    Ok(settings) => {
+                        let hooks: Vec<_> = settings["hooks"]["UserPromptSubmit"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|group| group.get("matcher").is_none())
+                            .flat_map(|group| group["hooks"].as_array())
+                            .flatten()
+                            .filter(|h| h["command"].as_str().is_some_and(|s| s.contains(" hook ")))
+                            .collect();
+                        match hooks.as_slice() {
+                            [h] if **h == expected(&auto) => "auto",
+                            [h] if **h == expected(&manual) => "manual",
+                            [] => "no matching hook",
+                            [_] => "different path or command",
+                            _ => "multiple candidate hooks",
+                        }
+                    }
+                },
+            };
+            println!("{name}: {status}");
+            if !matches!(status, "manual" | "auto") {
+                ok = false;
+                eprintln!(
+                    "Preview with codebasecanvas init <repository> --client {name}. Review existing settings before adding a hook."
+                );
+            }
+        }
+        println!(
+            "Local configuration only. Verify client trust and hook enablement inside each client."
+        );
+        if !ok {
+            return Err("Review project hook settings".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn init(root: &Path, client: &str, write: bool, auto: bool) -> Result<(), String> {
+    let config = config(root, auto)?;
     let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())? + "\n";
     if write {
         #[cfg(unix)]
-        return crate::output::Repository::open(root)?.create_hook(client, text.as_bytes());
+        {
+            let repo = crate::output::Repository::open(root)?;
+            let mut missing = Vec::new();
+            for name in clients(client) {
+                match repo.read_hook(name)? {
+                    None => missing.push(*name),
+                    Some(existing) if client == "both" && existing == text.as_bytes() => {
+                        eprintln!("Kept identical {name} settings.")
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "Existing settings for {name}. Preview without --write and merge manually."
+                        ));
+                    }
+                }
+            }
+            for name in missing {
+                repo.create_hook(name, text.as_bytes())?;
+            }
+            return Ok(());
+        }
         #[cfg(not(unix))]
         return Err("Project hook installation requires Unix".into());
     }
@@ -65,14 +152,19 @@ pub fn run(root: &Path, auto: bool) -> Result<(), String> {
         .filter(|q| !q.trim().is_empty() && q.len() <= 16384 && !q.contains('\0'))
         .ok_or("Expected a nonempty prompt up to 16 KiB")?;
     let explicit = question.trim_start().strip_prefix("cbc ");
-    if !auto && explicit.is_none() {
+    if explicit.is_none() && (!auto || brief::unrelated(question)) {
         return Ok(());
     }
     let context = match brief::infer(explicit.unwrap_or(question)) {
-        Ok(None) if explicit.is_none() => return Ok(()),
-        Ok(Some(focus)) if focus.len() <= 4096 => match brief::fetch(root, &focus) {
+        Ok(targets) if targets.is_empty() && explicit.is_none() => return Ok(()),
+        Ok(targets) if !targets.is_empty() => match brief::fetch(root, &targets) {
             Ok(brief::Lookup::Diagram(diagram)) => {
-                format!("{}\n{}", brief::GUIDANCE, json!({"diagram": diagram}))
+                let data = if diagram.len() == 1 {
+                    json!({"diagram":diagram[0]})
+                } else {
+                    json!({"diagrams":diagram})
+                };
+                format!("{}\n{}", brief::GUIDANCE, data)
             }
             // Do not inject arbitrary server errors or ambiguous candidate names.
             Ok(brief::Lookup::Unknown { reason, .. }) => {
@@ -80,7 +172,8 @@ pub fn run(root: &Path, auto: bool) -> Result<(), String> {
             }
             Err(_) => "CodebaseCanvas: unknown. Local MCP lookup failed.".into(),
         },
-        _ => "CodebaseCanvas: unknown or multiple targets. Verify each exact selector separately."
+        Err(reason) => format!("CodebaseCanvas: unknown. {reason}"),
+        _ => "CodebaseCanvas: unknown. Specify a class, qualified method, route or canonical ID."
             .into(),
     };
     let result = json!({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":context}});

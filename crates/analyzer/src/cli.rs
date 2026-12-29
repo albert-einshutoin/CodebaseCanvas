@@ -4,28 +4,38 @@ use std::path::PathBuf;
 
 pub fn command() -> Command {
     let auto = Arg::new("auto").long("auto").action(clap::ArgAction::SetTrue)
-        .help("Add project metadata to every matching prompt, even outside investigations. Default: only prompts starting with 'cbc '");
+        .help("Add project metadata to every matching prompt, except detected translation and proofreading requests. Default: only prompts starting with 'cbc '");
+    let client = Arg::new("client")
+        .long("client")
+        .value_parser(["codex", "claude", "both"]);
     Command::new("codebasecanvas")
         .version(env!("CARGO_PKG_VERSION"))
         .about("Analyze a local repository into a validated SystemGraph")
         .subcommand_required(true)
+        .subcommand(Command::new("changes")
+            .about("Read changed files (git diff --no-renames --name-only -z HEAD) on stdin and show direct and indirect dependents")
+            .arg(Arg::new("repository").default_value(".").value_parser(value_parser!(PathBuf))))
         .subcommand(Command::new("mermaid")
             .about("Print static module imports or a focused Mermaid diagram without writing files")
-            .arg(Arg::new("view").long("view").value_parser(["summary","graph","impact"]).help("Class summary, full graph neighborhood (default), or direct incoming edges"))
+            .arg(Arg::new("view").long("view").value_parser(["summary","graph","impact","transitive","catalog"]).help("Class summary, full graph neighborhood (default), direct or transitive incoming edges, or TypeScript/Next.js/Rails catalog"))
             .arg(Arg::new("repository").required(true).value_parser(value_parser!(PathBuf)))
             .arg(Arg::new("focus").long("focus").value_name("SYMBOL").help("Exact name, qualified name, file:line::name or canonical ID")))
         .subcommand(Command::new("init")
             .about("Preview a project prompt hook for a trusted repository. Matching prompts add local MCP evidence to your AI client's input")
             .arg(auto.clone())
             .arg(Arg::new("repository").required(true).value_parser(value_parser!(PathBuf)))
-            .arg(Arg::new("client").long("client").required(true).value_parser(["codex","claude"]))
+            .arg(client.clone().required(true))
             .arg(Arg::new("write").long("write").action(clap::ArgAction::SetTrue).help("Create new project settings only. Authorizes automatic sharing of matching dependency metadata with this client")))
+        .subcommand(Command::new("doctor")
+            .about("Check installed project hooks against this CLI without executing client settings")
+            .arg(Arg::new("repository").default_value(".").value_parser(value_parser!(PathBuf)))
+            .arg(client.default_value("both")))
         .subcommand(Command::new("hook")
             .about("Read a UserPromptSubmit event on stdin and return local MCP context for this trusted repository")
             .arg(auto)
             .arg(Arg::new("repository").required(true).value_parser(value_parser!(PathBuf))))
         .subcommand(Command::new("brief")
-            .about("Read a question on stdin and print it with local MCP evidence for one named class or HTTP route")
+            .about("Read a question on stdin and print it with local MCP evidence for up to four classes, methods or HTTP routes")
             .arg(Arg::new("repository").required(true).value_parser(value_parser!(PathBuf)))
             .arg(Arg::new("focus").long("focus").value_name("SYMBOL").help("Specify the exact symbol if the question does not name a single class")))
         .subcommand(Command::new("mcp")
@@ -35,6 +45,7 @@ pub fn command() -> Command {
         .subcommand(
             Command::new("analyze")
                 .about("Write .codebasecanvas/graph.json after successful analysis")
+                .arg(Arg::new("catalog").long("catalog").action(clap::ArgAction::SetTrue).help("Include TypeScript, Next.js and Rails declarations in schema 0.1.2"))
                 .arg(
                     Arg::new("repository")
                         .required(true)
@@ -53,6 +64,7 @@ pub struct Summary {
     pub warnings: usize,
     pub errors: usize,
     pub rails_unknown: bool,
+    pub catalog: Option<(usize, usize)>,
 }
 
 pub fn analyze(
@@ -69,6 +81,19 @@ pub fn analyze(
         prisma_schemas: analysis.prisma_schemas,
         nodes: graph.nodes.len(),
         edges: graph.edges.len(),
+        catalog: graph
+            .metadata
+            .source_index
+            .as_ref()
+            .and_then(|i| i.catalog.as_ref())
+            .map(|c| {
+                (
+                    c.len(),
+                    c.iter()
+                        .filter(|f| f.kind == codebasecanvas_analyzer::catalog::Kind::Unknown)
+                        .count(),
+                )
+            }),
         rails_unknown: graph
             .diagnostics
             .iter()

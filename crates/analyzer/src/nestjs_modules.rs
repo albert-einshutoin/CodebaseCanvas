@@ -260,6 +260,55 @@ impl Collector<'_> {
         }
         Ok(target.into())
     }
+    // Keep these facts on the diagnostic. Neither a factory nor a delayed
+    // expression establishes a registration, a token binding or execution.
+    fn observed(&self, expr: &Expression<'_>, code: &str) -> Option<String> {
+        match expr {
+            Expression::ObjectExpression(obj) if code == "unsupported_module_provider" => {
+                let mut token = None;
+                let mut provider = None;
+                for property in &obj.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = property else {
+                        return None;
+                    };
+                    if p.computed || p.method || p.kind != PropertyKind::Init {
+                        return None;
+                    }
+                    let Expression::Identifier(id) = &p.value else {
+                        return None;
+                    };
+                    match p.key.static_name()?.as_ref() {
+                        "provide" if token.is_none() => token = Some(id.name.as_str()),
+                        key @ ("useClass" | "useExisting" | "useFactory") if provider.is_none() => {
+                            provider = Some(format!("{key} {}", id.name))
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(format!("provide {} {}", token?, provider?))
+            }
+            Expression::CallExpression(call) if !call.optional => {
+                if code == "unsupported_module_forward_ref"
+                    && let [arg] = call.arguments.as_slice()
+                    && let Some(Expression::ArrowFunctionExpression(arrow)) = arg.as_expression()
+                    && !arrow.r#async
+                    && arrow.params.items.is_empty()
+                    && arrow.params.rest.is_none()
+                    && let Some(Expression::Identifier(id)) = arrow.get_expression()
+                {
+                    return Some(format!("forwardRef callback identifier {}", id.name));
+                }
+                if let Expression::StaticMemberExpression(member) = &call.callee
+                    && !member.optional
+                    && let Expression::Identifier(owner) = &member.object
+                {
+                    return Some(format!("call {}.{}", owner.name, member.property.name));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
     fn entry(
         &self,
         finding: &mut ModuleFinding,
@@ -328,6 +377,12 @@ impl Collector<'_> {
         };
         if let Err(code) = &target {
             self.diagnostic(finding, span, code);
+            if let Some(text) = expr.and_then(|expr| self.observed(expr, code))
+                && text.len() <= 256
+            {
+                let diagnostic = finding.diagnostics.last_mut().expect("just recorded");
+                diagnostic.message = format!("Observed {text}. {}", diagnostic.message);
+            }
         }
         finding.entries.push(ModuleEntry {
             field,

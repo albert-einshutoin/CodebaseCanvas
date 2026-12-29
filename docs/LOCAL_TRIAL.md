@@ -1,10 +1,10 @@
 # ローカル試用の入口
 
-このcheckoutのCLI、Module / I/O Flow、根拠source、ノード・関係Contextを一通り使う手順です。Goal v6は作業名であり、製品v0.6や正式PoC完成を意味しません。CLIとWebは同じcommitで準備してください。新CLIは `0.1.1` を出力します。従来の `0.1` 専用Webでは開けません。この版のWebは両方を受け付けます。
+このcheckoutのCLI、Module / I/O Flow、根拠source、ノード・関係Contextを一通り使う手順です。Goal v6は作業名であり、製品v0.6や正式PoC完成を意味しません。CLIとWebは同じcommitで準備してください。通常は `0.1.1`、宣言一覧付きの `analyze --catalog` は `0.1.2` です。この版のWebは両方と従来の `0.1` を受け付けます。
 
 ## 1. 初回準備
 
-macOS / Linux（Unix）、Node 24.2.0以上の24.x、pnpm 11.8.0、rustupが必要です。以下はすべてCodebaseCanvasのルートで実行します。対象repoの依存・script・アプリ・DBは起動しません。
+macOS / Linux（Unix）、Node 24.2.0以上の24.x、pnpm 11.8.0、rustup、Cコンパイラが必要です。以下はすべてCodebaseCanvasのルートで実行します。対象repoの依存・script・アプリ・DBは起動しません。
 
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts
