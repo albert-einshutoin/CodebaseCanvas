@@ -2718,7 +2718,7 @@ fn trace_inherited_syntax_stays_within_the_visible_source_scope() {
         "export class Store { load(){} }",
     )
     .unwrap();
-    fs::write(repo.0.join("api.ts"),"import {Store} from './pkg/store'; class Api {constructor(private s:Store){} run(){ this.s.load(); }}").unwrap();
+    fs::write(repo.0.join("api.ts"),"import {Store} from './pkg/store'; class Api {constructor(private s:Store){} run(){ this.s.load(); this.s.child.queryById(); }}").unwrap();
     for config in [
         r#"{"extends":"@org/shared","exclude":["pkg"]}"#,
         r#"{"extends":"@org/shared","files":[],"references":[{"path":"./pkg/tsconfig.app.json"}]}"#,
@@ -2737,6 +2737,9 @@ fn trace_inherited_syntax_stays_within_the_visible_source_scope() {
         assert!(
             result.status.success()
                 && text.contains("UNKNOWN")
+                && text.contains(
+                    "nested receiver through Store L1 import unresolved UnsupportedConfig"
+                )
                 && !text.contains("pkg/store.ts")
                 && !text.contains("-->"),
             "{config} {text}"
@@ -2852,4 +2855,106 @@ class Api {
             "{text}"
         );
     }
+}
+
+#[test]
+fn trace_call_evidence_exposes_import_and_parameter_syntax() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(
+        repo.0.join("dep.ts"),
+        "export class Store { get(){} } export function load(x:number){}",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("entry.ts"),
+        r#"import {
+ Store as S,
+ load as read
+} from './dep';
+class A {
+ constructor(private s:S,@Optional() private other:S){}
+ view(){ this.s
+    .get(); this.other.get(); read(1); read(...xs); }
+}"#,
+    )
+    .unwrap();
+    let result = cli(&["mermaid", path, "--view", "direct", "--focus", "A.view"]);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(result.status.success());
+    for evidence in [
+        "this.s.get constructor type S L6 undecorated parameter relative named import L2",
+        "this.other.get constructor type S L6 decorated parameter relative named import L2",
+        "import read relative named import L3 written argument count 1",
+        "including spread - arity unknown",
+        "written argument count 0 callee L8",
+    ] {
+        assert!(text.contains(evidence), "{text}");
+    }
+}
+
+#[test]
+fn trace_excluded_root_filename_globs_do_not_disable_unrelated_orm_imports() {
+    use codebasecanvas_analyzer::trace::Kind;
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"exclude":["scratch-*.ts","api.ts*.ts"]}"#,
+    )
+    .unwrap();
+    fs::create_dir(repo.0.join("src")).unwrap();
+    fs::create_dir(repo.0.join("scratch-nested.ts")).unwrap();
+    for file in [
+        "api.ts",
+        "api.ts.ts",
+        "src/user.ts",
+        "Scratch-Case.ts",
+        "scratch-nested.ts/user.ts",
+    ] {
+        fs::write(
+            repo.0.join(file),
+            "import {Column} from 'typeorm'; class User { @Column() email:string; }",
+        )
+        .unwrap();
+    }
+    assert!(
+        cli(&["analyze", repo.0.to_str().unwrap(), "--trace"])
+            .status
+            .success()
+    );
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    let files: Vec<_> = facts
+        .iter()
+        .filter(|f| f.kind == Kind::Column)
+        .map(|f| f.file.as_str())
+        .collect();
+    assert_eq!(files, ["api.ts", "src/user.ts"]);
+}
+
+#[test]
+fn trace_direct_bounds_escaped_output_at_complete_evidence_lines() {
+    let repo = Repo::new();
+    let name = "$".repeat(160);
+    let calls = format!("this.{name}.get();\n").repeat(22);
+    fs::write(repo.0.join("dep.ts"), "export class Dep {get(){}}").unwrap();
+    fs::write(repo.0.join("app.ts"),format!("import {{ Dep }} from './dep'; class Api {{ constructor(private {name}: Dep){{}} list(){{\n{calls}}} }}")).unwrap();
+    let result = cli(&[
+        "mermaid",
+        repo.0.to_str().unwrap(),
+        "--view",
+        "direct",
+        "--focus",
+        "Api.list",
+    ]);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(result.status.success() && text.len() <= 16000);
+    assert!(
+        text.contains("-->|call L2") && text.contains("UNKNOWN partial output"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .filter(|line| line.contains("-->"))
+            .all(|line| line.ends_with("| n1"))
+    );
 }

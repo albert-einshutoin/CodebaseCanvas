@@ -16,9 +16,12 @@ const MAX_NOTES: usize = 8;
 
 // No graph data becomes a Mermaid identifier, directive, HTML, link or control character.
 fn label(s: &str) -> String {
+    bounded_label(s, 100)
+}
+fn bounded_label(s: &str, limit: usize) -> String {
     let mut chars = s.chars();
     let mut out = String::new();
-    for c in chars.by_ref().take(100) {
+    for c in chars.by_ref().take(limit) {
         if c.is_alphanumeric() || " _./:-".contains(c) {
             out.push(c);
         } else {
@@ -1541,7 +1544,7 @@ fn direct_sites(
                 (true, false) => "import binding UnsupportedConfig and project ownership",
                 (false, false) => "unverified syntax",
             };
-            let note = label(inherited.unwrap_or(statement));
+            let note = bounded_label(inherited.unwrap_or(statement), 220);
             omitted |= note.contains("...");
             writeln!(
                 out,
@@ -1562,7 +1565,7 @@ fn direct_sites(
         .unwrap();
     }
     for f in links {
-        let mut note = label(&f.note);
+        let mut note = bounded_label(&f.note, 220);
         if f.candidate {
             note.push_str(" candidate DB identity UNKNOWN");
         }
@@ -1599,7 +1602,9 @@ fn direct_sites(
         } else {
             format!(" {}", label(short(&f.to)))
         };
-        writeln!(out, "  %% UNKNOWN {site}{target} {}", label(&f.note)).unwrap();
+        let reason = bounded_label(&f.note, 220);
+        omitted |= reason.contains("...");
+        writeln!(out, "  %% UNKNOWN {site}{target} {reason}").unwrap();
     }
     if omitted
         || gaps.len() > MAX_NOTES
@@ -1611,7 +1616,15 @@ fn direct_sites(
         out.push_str("  %% UNKNOWN partial output or analysis. Verify gaps.\n");
     }
     if out.len() > 16000 {
-        return Err("Direct evidence exceeds 16 KB. Narrow focus.".into());
+        // Escaping changes byte lengths. Nodes precede all references, so
+        // a prefix ending at a complete line cannot create a dangling edge.
+        const LIMIT: &str = "  %% UNKNOWN partial output at 16 KB. Narrow focus.\n";
+        let bytes = out.as_bytes()[..16000 - LIMIT.len()]
+            .iter()
+            .rposition(|&c| c == b'\n')
+            .expect("flowchart header");
+        out.truncate(bytes + 1);
+        out.push_str(LIMIT);
     }
     Ok(out)
 }

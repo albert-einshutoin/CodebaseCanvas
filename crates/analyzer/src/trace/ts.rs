@@ -133,6 +133,7 @@ pub(super) fn collect(out: &mut Trace, resolver: &ImportResolver, file: &str, sr
 
 struct Binding {
     ty: String,
+    parameter: String,
     target: Option<String>,
     reason: String,
     written_type: Option<String>,
@@ -270,6 +271,23 @@ impl Collector<'_> {
             .value_module
             .as_ref()?;
         Some((format!("{target}::{}", binding.exported_name), true))
+    }
+    // An import's spelling and line are observable independently of
+    // package resolution. Never turn this evidence into a binding.
+    fn import_site(&self, id: &IdentifierReference<'_>) -> String {
+        let Some(r) = self.resolver.at_reference(self.file, id.span.start) else {
+            return String::new();
+        };
+        let imp = self.resolver.import_for(r);
+        if imp.type_only || matches!(imp.exported_name.as_str(), "default" | "*") {
+            return String::new();
+        }
+        let path = if crate::resolver::is_relative(&imp.specifier) {
+            "relative"
+        } else {
+            "bare"
+        };
+        format!(" {path} named import L{}", imp.site.line)
     }
     fn written_export(&self, id: &IdentifierReference<'_>) -> Option<String> {
         let r = self.resolver.at_reference(self.file, id.span.start)?;
@@ -414,6 +432,15 @@ impl Collector<'_> {
                     name.name.to_string(),
                     Binding {
                         ty: t.name.to_string(),
+                        parameter: format!(
+                            "{} parameter{}",
+                            if p.decorators.is_empty() {
+                                "undecorated"
+                            } else {
+                                "decorated"
+                            },
+                            self.import_site(t)
+                        ),
                         target: self.refer(t).map(|p| p.0),
                         reason: self.unresolved(t),
                         client: self.origin(t, "@prisma/client", "PrismaClient"),
@@ -958,7 +985,17 @@ impl Collector<'_> {
                             }
                         }
                     }
-                    self.column(q, role, kind, name, pos);
+                    if depth == 0 {
+                        self.column(q, role, kind, name, pos);
+                    } else {
+                        self.column(
+                            q,
+                            &format!("{role} in array or condition group"),
+                            kind,
+                            name,
+                            pos,
+                        );
+                    }
                     if matches!(
                         kind,
                         Kind::Insert | Kind::Update | Kind::Write | Kind::Filter
@@ -1045,17 +1082,44 @@ impl Collector<'_> {
             );
             return;
         }
+        let arguments = {
+            let count = c.arguments.len();
+            let spread = if c.arguments.iter().any(|a| a.as_expression().is_none()) {
+                " including spread - arity unknown"
+            } else {
+                ""
+            };
+            let method = match &c.callee {
+                Expression::StaticMemberExpression(m)
+                    if self.lines.at(at) != self.lines.at(m.property.span.start) =>
+                {
+                    format!(" callee L{}", self.lines.at(m.property.span.start))
+                }
+                _ => String::new(),
+            };
+            format!("written argument count {count}{spread}{method}")
+        };
         let (target, description) = match &c.callee {
             Expression::Identifier(id) => {
                 let Some((target, imported)) = self.refer(id) else {
                     if let Some(target) = self.written_export(id) {
+                        let note = format!(
+                            "written call import {}{} {} UnsupportedConfig",
+                            id.name,
+                            self.import_site(id),
+                            arguments
+                        );
                         self.out.add(
                             self.file,
                             self.lines.at(at),
                             Kind::Unknown,
                             &self.owner,
                             &target,
-                            &format!("written call import {} UnsupportedConfig", id.name),
+                            if note.len() > 1024 {
+                                "written call import with oversized alias UnsupportedConfig"
+                            } else {
+                                &note
+                            },
                         );
                         return;
                     }
@@ -1071,7 +1135,11 @@ impl Collector<'_> {
                 };
                 (
                     target,
-                    format!("{} {}", if imported { "import" } else { "local" }, id.name),
+                    if imported {
+                        format!("import {}{}", id.name, self.import_site(id))
+                    } else {
+                        format!("local {}", id.name)
+                    },
                 )
             }
             Expression::StaticMemberExpression(m) if !m.optional => {
@@ -1113,7 +1181,18 @@ impl Collector<'_> {
                         return;
                     };
                     let Some(b) = self.bindings.get(name) else {
-                        self.unknown(at, "receiver has no constructor property");
+                        if let Some((param, _)) = name.split_once('.')
+                            && let Some(base) = self.bindings.get(param)
+                        {
+                            let detail = if base.target.is_none() && !base.client {
+                                format!(" import unresolved {}", base.reason)
+                            } else {
+                                String::new()
+                            };
+                            self.unknown(at,&format!("{receiver}.{} nested receiver through {} L{}{} cannot establish delegate",m.property.name,base.ty,base.line,detail));
+                        } else {
+                            self.unknown(at, "receiver has no constructor property");
+                        }
                         return;
                     };
                     self.out.add(
@@ -1124,28 +1203,28 @@ impl Collector<'_> {
                         b.target.as_deref().unwrap_or("?"),
                         &format!("receiver {name} type {} runtime binding unknown", b.ty),
                     );
+                    let citation = format!(
+                        "{receiver}.{} constructor type {} L{} {}",
+                        m.property.name, b.ty, b.line, b.parameter
+                    );
                     let Some(class) = &b.target else {
                         if let Some(class) = &b.written_type {
-                            self.out.add(self.file,self.lines.at(at),Kind::Unknown,&self.owner,
-                                &format!("{class}.{}",m.property.name),
-                                &format!("written call {receiver}.{} constructor type {} L{} UnsupportedConfig",m.property.name,b.ty,b.line));
+                            self.out.add(
+                                self.file,
+                                self.lines.at(at),
+                                Kind::Unknown,
+                                &self.owner,
+                                &format!("{class}.{}", m.property.name),
+                                &format!("written call {citation} {arguments} UnsupportedConfig"),
+                            );
                             return;
                         }
-                        self.unknown(
-                            at,
-                            &format!(
-                                "{receiver}.{} type {} import unresolved ({})",
-                                m.property.name, b.ty, b.reason
-                            ),
-                        );
+                        self.unknown(at, &format!("{citation} import unresolved {}", b.reason));
                         return;
                     };
                     (
                         format!("{class}.{}", m.property.name),
-                        format!(
-                            "{receiver}.{} constructor type {} L{} runtime unknown",
-                            m.property.name, b.ty, b.line
-                        ),
+                        format!("{citation} runtime unknown"),
                     )
                 }
             }
@@ -1164,7 +1243,7 @@ impl Collector<'_> {
             },
             &self.owner,
             &target,
-            &description,
+            &format!("{description} {arguments}"),
         );
         if self.returning {
             self.out.add(

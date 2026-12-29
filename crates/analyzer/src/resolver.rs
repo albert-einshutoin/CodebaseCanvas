@@ -790,7 +790,7 @@ fn parse_file(file: &str, source: &str) -> FileFacts {
     facts
 }
 
-fn is_relative(specifier: &str) -> bool {
+pub(crate) fn is_relative(specifier: &str) -> bool {
     specifier.starts_with("./") || specifier.starts_with("../")
 }
 // External identities are not repository paths and never trigger filesystem reads.
@@ -1214,6 +1214,7 @@ fn project_sources(
 ) -> std::collections::BTreeSet<String> {
     let mut extension_trees = Vec::new();
     let mut excluded_suffixes = Vec::new();
+    let mut excluded_basenames = Vec::new();
     let mut excluded_children = Vec::new();
     // TypeScript may run on a case-insensitive host. Withhold ownership
     // for case-only matches too, without probing excluded directories.
@@ -1234,6 +1235,21 @@ fn project_sources(
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             {
                 excluded_suffixes.push(suffix.to_uppercase());
+                continue;
+            }
+            // A single wildcard in a root basename can also match a
+            // directory. Exclude that entire first component without
+            // traversing it, including case variants on insensitive hosts.
+            if key == "exclude"
+                && let Some((prefix, suffix)) = path.split_once('*')
+                && !prefix.is_empty()
+                && (suffix.ends_with(".ts") || suffix.ends_with(".tsx"))
+                && prefix
+                    .bytes()
+                    .chain(suffix.bytes())
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                excluded_basenames.push((prefix.to_uppercase(), suffix.to_uppercase()));
                 continue;
             }
             // Keep extension globs distinct from plain directory trees:
@@ -1305,6 +1321,18 @@ fn project_sources(
                     .any(|dir| path.starts_with(dir) && (dir.extension().is_none() || dir == &path))
             {
                 return false;
+            }
+            if !excluded_basenames.is_empty()
+                && let Some(first) = source.components().next()
+            {
+                let first = first.as_os_str().to_string_lossy().to_uppercase();
+                if excluded_basenames.iter().any(|(prefix, suffix)| {
+                    first
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.ends_with(suffix))
+                }) {
+                    return false;
+                }
             }
             if !excluded_children.is_empty()
                 && let Some(parent) = path.parent()
