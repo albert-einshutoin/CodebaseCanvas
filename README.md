@@ -78,7 +78,7 @@ Webの **Calls and columns** で関数、列、ファイル、操作を検索し
 
 - TypeScriptは名前のあるトップレベル関数、関数式・アロー変数、クラスの直接呼び出しと、コンストラクタのプロパティに書かれた型のメソッド宣言を調べます。DIの宣言型への参照は `typed_call` です。プロバイダの差し替え、継承、動的な添字、コールバックの実行先を確定しません。引数は `#1`、プロパティは `#1.email`、戻り値は `#result` で区別し、直接の受け渡しを記録します。変換、再代入、ローカル変数経由などで追えなくなる場合があります。
 - 単一のPrismaスキーマと直接のPrismaClientまたは直接継承したクラス、TypeORMのRepository・Entity・Column等を調べます。対象は明示された where、select、data、orderBy等のキーです。ORM操作の行は注記の L、各キーの行はその観測の位置です。saveやupsertでは挿入と更新のどちらになるか不明です。Prismaのリテラルの @map と @@map、TypeORMの明記されたテーブル・列名を扱います。実DB、暗黙の列、命名規則による変換、複雑なネストや動的クエリは確認できません。
-- Railsは静的なルート・アクション、単純なActive Record構文、明示的な self.table_name と db/schema.rb の対応、db/migrate 配下の代表的なカラム変更を扱います。SQLは単一テーブルの単純なSELECT、INSERT、UPDATE、DELETE、ALTER TABLEを対象とし、JOINや式、方言依存の構文は不明です。物理名の一致による移行影響は調査候補です。同じDBへの接続や実行を証明しません。
+- Railsは静的なルート・アクション、単純なActive Record構文、明示的な self.table_name と db/schema.rb の対応、db/migrate 配下の代表的なカラム変更を扱います。SQLは単一テーブルの単純なSELECT、INSERT、UPDATE、DELETE、ALTER TABLEを対象とし、JOINや式、方言依存の構文は不明です。物理名の一致による移行影響は調査候補です。図では点線、Webでは `Possible name match`、`changes --trace` では `traceCandidates` に分けます。複数の同名ルートは `config/routes.rb:2::GET /users` のように宣言位置を指定します。同じDBへの接続や実行を証明しません。
 - 追跡時は通常の入力に加えてリポジトリ内の .sql、Railsの設定・モデル・コントローラー・サービス・スキーマ・移行ファイルを読みます。SQL・Rubyは1件4 MiBまで。超過や安全に取得できない場合はエラーです。通常の changes はこの追加解析を行いません。--catalog とは同時指定できません。動的な経路や削除されたコードを含む影響範囲をすべて取得する保証はありません。
 
 ### TypeScript・Next.js・Railsの宣言を探す

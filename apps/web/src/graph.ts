@@ -88,7 +88,7 @@ const fact = z.strictObject({
 export type Declaration = z.infer<typeof fact>;
 
 const traceFact = z.strictObject({
-  file, line: integer.min(1), from: declarationText, to: declarationText, note: declarationText,
+  file, line: integer.min(1), from: declarationText, to: declarationText, note: declarationText, candidate: z.boolean(),
   kind: z.enum(['declare', 'route', 'call', 'typed_call', 'write', 'inject', 'argument', 'return', 'column', 'relation',
     'select', 'filter', 'order', 'insert', 'update', 'delete', 'alter', 'unknown']),
 });

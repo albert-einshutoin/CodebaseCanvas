@@ -188,7 +188,9 @@ impl Bindings {
                         | "create!" | "update_all" => {
                             if let (Some(model), Some(args)) = (
                                 receiver.filter(|s| {
-                                    ident(s) && s.starts_with(|c: char| c.is_ascii_uppercase())
+                                    !class.contains('.')
+                                        && ident(s)
+                                        && s.starts_with(|c: char| c.is_ascii_uppercase())
                                 }),
                                 args,
                             ) {
@@ -224,7 +226,7 @@ impl Bindings {
                                     file,
                                     line,
                                     &owner,
-                                    "dynamic ActiveRecord receiver or scope",
+                                    "dynamic ActiveRecord receiver or namespaced scope",
                                 )
                             }
                         }
@@ -265,7 +267,7 @@ impl Bindings {
                     &route.file,
                     route.line,
                     Kind::Route,
-                    &route.name,
+                    &format!("{}:{}::{}", route.file, route.line, route.name),
                     owner,
                     "Rails convention, runtime unknown",
                 );
@@ -273,7 +275,7 @@ impl Bindings {
                 out.unknown(
                     &route.file,
                     route.line,
-                    &route.name,
+                    &format!("{}:{}::{}", route.file, route.line, route.name),
                     "unsupported Rails route or ambiguous action",
                 )
             }

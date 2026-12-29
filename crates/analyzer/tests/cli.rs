@@ -1840,12 +1840,21 @@ import {UserService} from './user.service';
     let change = proc.wait_with_output().unwrap();
     let value: serde_json::Value = serde_json::from_slice(&change.stdout).unwrap();
     assert!(
-        value["trace"]
+        value["traceCandidates"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|f| f["from"] == "GET /users")
+            .any(|f| f["from"] == "api.ts:5::GET /users"),
+        "{value}"
     );
+    assert!(
+        !value["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["file"] == "api.ts")
+    );
+    assert!(reverse.contains("Candidate Column DB identity UNKNOWN"));
     let result = cli(&["analyze", path, "--trace"]);
     assert!(
         result.status.success(),
@@ -2079,7 +2088,24 @@ fn trace_rails_table_requires_explicit_mapping() {
     ] {
         fs::write(repo.0.join(file), text).unwrap();
     }
+    fs::write(repo.0.join("app/controllers/admin.rb"), "module Admin\n class UsersController\n def index\n User.where(email: key)\n end\n end\nend").unwrap();
+    fs::write(repo.0.join("api.ts"), "import {Controller, Get} from '@nestjs/common';\n@Controller('users') class ApiController { @Get() list() {} }").unwrap();
+    let collision = cli(&[
+        "mermaid",
+        repo.0.to_str().unwrap(),
+        "--view",
+        "trace",
+        "--focus",
+        "GET /users",
+    ]);
+    assert!(!collision.status.success());
+    assert!(String::from_utf8_lossy(&collision.stderr).contains("ambiguous"));
     let text = trace_diagram(&repo, "accounts.email");
+    assert!(
+        !text.contains("ApiController") && !text.contains("Admin.UsersController"),
+        "{text}"
+    );
+    assert!(trace_diagram(&repo, "Admin.UsersController.index").contains("namespaced scope"));
     for item in [
         "UsersController.index",
         "GET /users",
@@ -2089,4 +2115,72 @@ fn trace_rails_table_requires_explicit_mapping() {
     ] {
         assert!(text.contains(item), "{item} missing {text}");
     }
+}
+
+#[test]
+fn trace_rejects_hidden_sql_and_argument_mutation() {
+    use codebasecanvas_analyzer::trace::Kind;
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("statement.sql"),
+        "SELECT [x; UPDATE users SET email = 1; y] FROM t;",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("schema.prisma"),
+        "model User {\n email String\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("app.ts"),
+        r#"import {PrismaClient} from '@prisma/client';
+function save(x: string){return x}
+function edit(dto: Input) {
+ dto.email = "override";
+ return save(dto.email);
+}
+function erase(dto: Input){delete dto.email; return dto.email}
+function alias(dto: Input){ const copy=dto; copy.email = "x"; return dto.email}
+function transform(a: string, b: string){return save(a + b)}
+class Store {
+ constructor(private client: PrismaClient){}
+ find(dto: Input){dto.email = "a";
+ this.client.user.update({where: {email: dto.email+"x"}, data: {email: dto.email}});
+ }
+}
+"#,
+    )
+    .unwrap();
+    assert!(
+        cli(&["analyze", repo.0.to_str().unwrap(), "--trace"])
+            .status
+            .success()
+    );
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    for line in [5, 7, 8, 9, 13] {
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.file == "app.ts" && f.kind == Kind::Unknown && f.line == line),
+            "missing unknown at {line}: {facts:?}"
+        );
+    }
+    assert!(
+        !facts
+            .iter()
+            .any(|f| f.from.ends_with("#1.email") && f.link())
+    );
+    assert!(
+        !facts
+            .iter()
+            .any(|f| f.file == "statement.sql" && f.kind != Kind::Unknown)
+    );
+    assert!(facts.iter().any(|f| f.file == "statement.sql"
+        && f.kind == Kind::Unknown
+        && f.note.contains("dialect")));
+    assert!(
+        facts
+            .iter()
+            .any(|f| f.line == 13 && f.note.contains("derived field"))
+    );
 }

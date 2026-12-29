@@ -46,6 +46,8 @@ pub struct Fact {
     pub from: String,
     pub to: String,
     pub note: String,
+    /// Table name only. The database connection cannot be inferred.
+    pub candidate: bool,
 }
 impl Fact {
     pub(crate) fn valid(&self) -> bool {
@@ -115,8 +117,16 @@ impl Trace {
             from: from.into(),
             to: to.into(),
             note: note.into(),
+            candidate: matches!(kind, Kind::Alter)
+                || (kind == Kind::Column && from != to)
+                || (!to.contains("::")
+                    && matches!(
+                        kind,
+                        Kind::Select | Kind::Filter | Kind::Delete | Kind::Update | Kind::Insert
+                    )),
         };
         if !f.valid() {
+            f.candidate = false;
             f.from = "?".into();
             f.to = "?".into();
             f.kind = Kind::Unknown;
@@ -257,6 +267,11 @@ impl Trace {
             };
             !invalid.contains(&pair)
         });
+        for f in &mut self.facts {
+            if f.kind == Kind::Unknown {
+                f.candidate = false;
+            }
+        }
         index.files.append(&mut self.files);
         index.files.sort_by(|a, b| a.file.cmp(&b.file));
         index.trace = Some(self.facts);
@@ -282,7 +297,14 @@ pub(crate) fn connect(graph: &mut SystemGraph) -> Result<(), String> {
         );
         for evidence in &e.evidence {
             if let Some(line) = evidence.line {
-                extra.add(file, line, Kind::Route, &src.name, &to, "handler");
+                extra.add(
+                    file,
+                    line,
+                    Kind::Route,
+                    &format!("{file}:{line}::{}", src.name),
+                    &to,
+                    "handler",
+                );
             }
         }
     }
@@ -303,11 +325,15 @@ pub fn reach<'a>(
     facts: &'a [Fact],
     roots: &BTreeSet<&'a str>,
     reverse: bool,
+    include_candidates: bool,
 ) -> (BTreeSet<&'a str>, bool) {
     let mut seen = roots.clone();
     for _ in 0..4 {
         let mut next = BTreeSet::new();
-        for f in facts.iter().filter(|f| f.link()) {
+        for f in facts
+            .iter()
+            .filter(|f| (include_candidates || !f.candidate) && f.link())
+        {
             let (a, b) = if reverse {
                 (&f.to, &f.from)
             } else {
@@ -322,13 +348,16 @@ pub fn reach<'a>(
         }
         seen.extend(next);
     }
-    let more = facts.iter().filter(|f| f.link()).any(|f| {
-        let (a, b) = if reverse {
-            (&f.to, &f.from)
-        } else {
-            (&f.from, &f.to)
-        };
-        seen.contains(a.as_str()) && !seen.contains(b.as_str())
-    });
+    let more = facts
+        .iter()
+        .filter(|f| (include_candidates || !f.candidate) && f.link())
+        .any(|f| {
+            let (a, b) = if reverse {
+                (&f.to, &f.from)
+            } else {
+                (&f.from, &f.to)
+            };
+            seen.contains(a.as_str()) && !seen.contains(b.as_str())
+        });
     (seen, more)
 }

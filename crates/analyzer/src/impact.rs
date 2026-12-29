@@ -81,27 +81,35 @@ pub fn changed(graph: &SystemGraph) -> Result<(), String> {
         .and_then(|i| i.trace.as_deref())
     {
         let mut seeds = BTreeSet::new();
+        let mut names = BTreeSet::new();
         for f in facts.iter().filter(|f| paths.contains(f.file.as_str())) {
             if f.kind == codebasecanvas_analyzer::trace::Kind::Unknown {
                 continue;
             }
             unknown.remove(f.file.as_str());
             seeds.insert(f.from.as_str());
-            if matches!(
-                f.kind,
-                codebasecanvas_analyzer::trace::Kind::Alter
-                    | codebasecanvas_analyzer::trace::Kind::Column
-            ) {
-                seeds.insert(f.to.as_str());
+            if f.candidate {
+                names.insert(f.to.as_str());
             }
         }
-        let (impacted, limit) = codebasecanvas_analyzer::trace::reach(facts, &seeds, true);
-        let mut relevant = facts
-            .iter()
-            .filter(|f| impacted.contains(f.from.as_str()) || paths.contains(f.file.as_str()));
+        use codebasecanvas_analyzer::trace::reach;
+        let (impacted, limit) = reach(facts, &seeds, true, false);
+        let (possible, by_name_limit) = reach(facts, &names, true, true);
+        let mut relevant = facts.iter().filter(|f| {
+            !f.candidate && (impacted.contains(f.from.as_str()) || paths.contains(f.file.as_str()))
+        });
+        let mut candidates = facts.iter().filter(|f| {
+            (f.candidate && impacted.contains(f.from.as_str()))
+                || (possible.contains(f.from.as_str())
+                    && (f.candidate || !impacted.contains(f.from.as_str())))
+        });
         let trace: Vec<_> = relevant.by_ref().take(256).collect();
-        report = serde_json::json!({"trace":trace,"traceOmitted":relevant.count(),"traceDepthLimitReached":limit,
-        "traceScope":"Static syntax and named migration candidates only. Database identity, runtime dispatch and unobserved dependencies are unknown."});
+        let by_name: Vec<_> = candidates.by_ref().take(256).collect();
+        report = serde_json::json!({
+            "trace":trace,"traceOmitted":relevant.count(),"traceDepthLimitReached":limit,
+            "traceCandidates":by_name,"traceCandidatesOmitted":candidates.count(),"traceCandidatesDepthLimitReached":by_name_limit,
+            "traceScope":"Static syntax only. traceCandidates are name matches only. Database identity, runtime dispatch and unobserved dependencies are unknown."
+        });
     }
     let standard = serde_json::json!({
         "scope":"Current snapshot only. All declarations in changed files, then incoming edges through depth 4. Deleted or unrecognized files are unknown. Missing edges never establish safety.",

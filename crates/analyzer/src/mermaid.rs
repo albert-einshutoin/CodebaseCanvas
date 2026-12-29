@@ -1245,8 +1245,8 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>) -> Result<String, Failur
         }
         return Ok(out);
     };
-    let (forward, more_a) = reach(facts, &keys, false);
-    let (back, more_b) = reach(facts, &keys, true);
+    let (forward, more_a) = reach(facts, &keys, false, true);
+    let (back, more_b) = reach(facts, &keys, true, true);
     let mut adjacent = BTreeSet::new();
     for f in facts.iter().filter(|f| f.link()) {
         if f.from == root {
@@ -1308,6 +1308,8 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>) -> Result<String, Failur
         }
         let kind = if f.kind == Kind::Unknown {
             "UNKNOWN".into()
+        } else if f.candidate {
+            format!("Candidate {:?} DB identity UNKNOWN", f.kind)
         } else {
             format!("{:?}", f.kind)
         };
@@ -1344,8 +1346,9 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>) -> Result<String, Failur
         }
         writeln!(
             out,
-            "  n{} -->|{kind} L{}| n{}",
+            "  n{} {}|{kind} L{}| n{}",
             ids[f.from.as_str()],
+            if f.candidate { "-.->" } else { "-->" },
             f.line,
             ids[f.to.as_str()]
         )

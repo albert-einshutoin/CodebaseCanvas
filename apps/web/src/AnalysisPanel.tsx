@@ -179,7 +179,7 @@ function TracePanel({ facts }: { facts: TraceFact[] }) {
         <strong><button onClick={() => choose(f.from)}>{f.from}</button>
           {f.kind !== 'unknown' && f.from !== f.to && <> → <button onClick={() => choose(f.to)}>{f.to}</button></>}</strong>
         <code>{f.file}:{f.line}</code>
-        <small>{f.kind === 'unknown' && f.to !== '?' && f.to !== f.from && <>Unverified target {f.to} · </>}{f.note}</small>
+        <small>{f.candidate && <>Possible name match · Database identity unknown · </>}{f.kind === 'unknown' && f.to !== '?' && f.to !== f.from && <>Unverified target {f.to} · </>}{f.note}</small>
         {/\.tsx?$/.test(f.file) && <SourceLocation value={f} label={f.from} />}
       </li>)}</ul>
     {matches.length > limit && <button onClick={() => setLimit(limit + 40)}>Show 40 more observations</button>}

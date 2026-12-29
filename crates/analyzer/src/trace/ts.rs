@@ -3,7 +3,7 @@ use crate::{
     resolver::{ImportResolver, Resolution},
     typescript::LineIndex,
 };
-use oxc_ast::ast::*;
+use oxc_ast::{AstKind, ast::*};
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
@@ -32,6 +32,7 @@ pub(super) fn collect(out: &mut Trace, resolver: &ImportResolver, file: &str, sr
     }
     let semantic = SemanticBuilder::new()
         .with_check_syntax_error(true)
+        .with_build_nodes(true)
         .build(&parsed.program);
     if !semantic.diagnostics.is_empty() {
         out.unknown(file, 1, file, "ambiguous TypeScript scope");
@@ -41,6 +42,7 @@ pub(super) fn collect(out: &mut Trace, resolver: &ImportResolver, file: &str, sr
         file,
         lines,
         scopes: semantic.semantic.scoping(),
+        nodes: semantic.semantic.nodes(),
         resolver,
         out,
         owner: String::new(),
@@ -134,6 +136,7 @@ struct Collector<'s> {
     file: &'s str,
     lines: LineIndex,
     scopes: &'s Scoping,
+    nodes: &'s oxc_semantic::AstNodes<'s>,
     resolver: &'s ImportResolver,
     out: &'s mut Trace,
     owner: String,
@@ -141,7 +144,7 @@ struct Collector<'s> {
     nested: u32,
     returning: bool,
     instance: bool,
-    params: BTreeMap<u32, usize>,
+    params: BTreeMap<u32, (usize, u32)>,
 }
 
 fn key<'a>(p: &'a PropertyKey<'_>) -> Option<&'a str> {
@@ -511,7 +514,12 @@ impl Collector<'_> {
         );
         for (i, param) in p.items.iter().enumerate() {
             if let BindingPattern::BindingIdentifier(id) = &param.pattern {
-                self.params.insert(id.span.start, i + 1);
+                let until = id
+                    .symbol_id
+                    .get()
+                    .map(|sym| self.first_escape(sym))
+                    .unwrap_or(0);
+                self.params.insert(id.span.start, (i + 1, until));
                 let ty = param
                     .type_annotation
                     .as_ref()
@@ -540,6 +548,38 @@ struct Query<'s> {
     prisma: bool,
 }
 impl Collector<'_> {
+    // Reject provenance after a write, alias or a possible mutation through a
+    // receiver. A property write does not set the root binding's write flag.
+    fn first_escape(&self, sym: oxc_semantic::SymbolId) -> u32 {
+        let mut until = u32::MAX;
+        for reference in self.scopes.get_resolved_references(sym) {
+            if reference.is_write() {
+                return 0;
+            }
+            let id = reference.node_id();
+            let at = self.nodes.get_node(id).span().start;
+            let mut member = false;
+            for parent in self.nodes.ancestors(id) {
+                match parent.kind() {
+                    AstKind::StaticMemberExpression(_) => {
+                        member = true;
+                        continue;
+                    }
+                    AstKind::ParenthesizedExpression(_)
+                    | AstKind::TSAsExpression(_)
+                    | AstKind::TSNonNullExpression(_)
+                    | AstKind::TSTypeAssertion(_)
+                    | AstKind::TSSatisfiesExpression(_) => continue,
+                    AstKind::ReturnStatement(_) => (),
+                    AstKind::ObjectProperty(_) if member => (),
+                    AstKind::CallExpression(call) if member && at >= call.callee.span().end => (),
+                    _ => until = until.min(at),
+                }
+                break;
+            }
+        }
+        until
+    }
     fn flow_source(&mut self, value: &Expression<'_>) -> Option<String> {
         let mut base = value;
         while let Expression::StaticMemberExpression(m) = base {
@@ -552,14 +592,10 @@ impl Collector<'_> {
             .scopes
             .get_reference(id.reference_id.get()?)
             .symbol_id()?;
-        if self
-            .scopes
-            .get_resolved_references(sym)
-            .any(|r| r.is_write())
-        {
+        let (i, until) = self.params.get(&self.scopes.symbol_span(sym).start)?;
+        if id.span.start > *until || *until == 0 {
             return None;
         }
-        let i = self.params.get(&self.scopes.symbol_span(sym).start)?;
         let written = access(value)?;
         let base = format!("{}#{i}", self.owner);
         let field = format!("{base}{}", written.strip_prefix(id.name.as_str())?);
@@ -596,7 +632,10 @@ impl Collector<'_> {
                     &format!("returns {v}"),
                 );
             } else {
-                self.unknown(arg.span().start, "returned local or mutable binding");
+                self.unknown(
+                    arg.span().start,
+                    "returned local, mutated or possibly aliased binding",
+                );
             }
         } else if !arg.is_literal() {
             self.unknown(arg.span().start, "derived return value");
@@ -852,18 +891,19 @@ impl Collector<'_> {
                         } else {
                             self.unknown(
                                 p.value.span().start,
-                                "field source is not an unchanged parameter; local flow unresolved",
+                                "field source may be local, mutated or aliased; local flow unresolved",
                             );
                         }
-                    } else if matches!(kind, Kind::Insert | Kind::Update | Kind::Write)
-                        && !matches!(
-                            &p.value,
-                            Expression::BooleanLiteral(_)
-                                | Expression::NumericLiteral(_)
-                                | Expression::StringLiteral(_)
-                                | Expression::NullLiteral(_)
-                        )
-                    {
+                    } else if matches!(
+                        kind,
+                        Kind::Insert | Kind::Update | Kind::Write | Kind::Filter
+                    ) && !matches!(
+                        &p.value,
+                        Expression::BooleanLiteral(_)
+                            | Expression::NumericLiteral(_)
+                            | Expression::StringLiteral(_)
+                            | Expression::NullLiteral(_)
+                    ) {
                         self.unknown(pos, "derived field value unresolved");
                     }
                     if matches!(p.value, Expression::ObjectExpression(_)) {
@@ -1045,13 +1085,10 @@ impl Collector<'_> {
                 } else {
                     self.unknown(
                         arg.span().start,
-                        "argument comes from a local or mutable binding",
+                        "argument comes from a local, mutated or possibly aliased binding",
                     );
                 }
-            } else if matches!(
-                e,
-                Expression::ObjectExpression(_) | Expression::CallExpression(_)
-            ) {
+            } else if !e.is_literal() {
                 self.unknown(arg.span().start, "constructed argument flow unresolved");
             }
         }

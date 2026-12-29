@@ -217,7 +217,9 @@ pub(super) fn collect(out: &mut Trace, file: &str, line: u64, owner: &str, sourc
                     out.unknown(file, n, owner, "SQL dollar quoting unresolved");
                     return;
                 }
-                b'#' | b'\\' => {
+                // Bracketed identifiers and platform-specific comments can hide
+                // semicolons. Never resume scanning at an untrusted boundary.
+                b'[' | b'#' | b'\\' => {
                     out.unknown(file, n, owner, "SQL dialect unresolved");
                     return;
                 }
