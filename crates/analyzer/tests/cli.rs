@@ -2342,3 +2342,38 @@ class UserService {
         "{intercepted}"
     );
 }
+
+#[test]
+fn trace_rejects_nested_orm_aliases_even_without_root_options() {
+    for parent in [
+        None,
+        Some("{}"),
+        Some(r#"{"compilerOptions":{"baseUrl":"."}}"#),
+    ] {
+        let repo = Repo::new();
+        if let Some(config) = parent {
+            fs::write(repo.0.join("tsconfig.json"), config).unwrap();
+        }
+        let dir = repo.0.join("packages/api");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"typeorm":["./fake"]}}}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("fake.ts"), "export function Column(){}").unwrap();
+        fs::write(
+            dir.join("entity.ts"),
+            r#"import { Column,Repository,Entity } from 'typeorm';
+@Entity('users') class User { @Column() email:string; }
+class Store { constructor(private db:Repository<User>){}
+ find(){return this.db.findOneBy({email:"test"})} }"#,
+        )
+        .unwrap();
+        let diagram = trace_diagram(&repo, "Store.find");
+        assert!(
+            diagram.contains("UNKNOWN") && !diagram.contains("User.email"),
+            "{parent:?}: {diagram}"
+        );
+    }
+}

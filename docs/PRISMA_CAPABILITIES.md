@@ -1,5 +1,7 @@
 # Prisma schema recognizer (#15)
 
+この文書の基本モデル認識とメタデータは既定の出力に適用される。`--trace` が追加する `sourceIndex.trace` は選択したスキーマの同じ入力から、論理フィールド、明記された単純な `@map` と `@@map` などを別に記録する。物理名の一致は候補であり、DBの同一性は確認できない。詳細は [データ契約](DATA_MODEL.md) を参照。
+
 ## 責務と利用例
 
 Prisma DSL は Oxc の TypeScript 入力にしない。追加依存なしの byte offset を保持する字句走査と top-level block 認識を使い、基本 model の存在一覧だけを得る。完全な Prisma parser / validator は不要なため導入しない。

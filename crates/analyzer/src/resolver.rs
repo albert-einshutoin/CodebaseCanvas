@@ -885,7 +885,13 @@ fn resolve_target(
         return unresolved(UnresolvedReason::BoundaryViolation);
     }
     // Validated explicit node: identities cannot be redirected by repository aliases.
-    if config.bare
+    // ORM edges rely on package identity even when the root has no options.
+    // A nested project may redirect any of the three package specifiers.
+    let orm = matches!(
+        raw.specifier.as_str(),
+        "typeorm" | "@nestjs/typeorm" | "@prisma/client"
+    );
+    if (config.bare || orm)
         && !raw.specifier.starts_with("node:")
         && !config.unshadowed_package(file, &raw.specifier)
     {
@@ -1029,6 +1035,17 @@ struct ScopedImports {
 }
 
 impl ConfigImpact {
+    fn plain(root: &RepositoryRoot, raw: &serde_json::Value, sources: &[String]) -> Self {
+        Self {
+            scopes: Some(ScopedImports {
+                base: None,
+                patterns: Vec::new(),
+                source_alias: None,
+                owners: project_sources(root, raw, sources),
+            }),
+            ..Self::default()
+        }
+    }
     fn declaration_scope(&self, file: &str) -> Option<&'static str> {
         if self.inherited {
             Some("extends")
@@ -1041,10 +1058,11 @@ impl ConfigImpact {
 
     fn can_cite_source(&self, file: &str) -> bool {
         self.declaration_scope(file).is_some()
-            || self
-                .scopes
-                .as_ref()
-                .is_some_and(|s| s.owners.contains(file))
+            || (self.bare || !self.identity.is_empty())
+                && self
+                    .scopes
+                    .as_ref()
+                    .is_some_and(|s| s.owners.contains(file))
     }
 
     // A written import and matching TS export can be cited even if full
@@ -1265,7 +1283,7 @@ fn check_config(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<ConfigImpact, String> {
     let Some(file) = file else {
-        return Ok(ConfigImpact::default());
+        return Ok(ConfigImpact::plain(root, &serde_json::Value::Null, sources));
     };
     let path = root.resolve(file)?;
     let source =
@@ -1316,7 +1334,7 @@ fn check_config(
             || config.compiler_options.paths.is_some(),
     };
     if !impact.bare {
-        return Ok(ConfigImpact::default());
+        return Ok(ConfigImpact::plain(root, &raw, sources));
     }
     // Do not follow unsupported config chains. Validate their direct path
     // boundaries without reading referenced configs or sources.
