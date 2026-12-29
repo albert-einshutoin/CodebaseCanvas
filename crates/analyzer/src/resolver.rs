@@ -1129,6 +1129,10 @@ fn project_sources(
     sources: &[String],
 ) -> std::collections::BTreeSet<String> {
     let mut excluded_suffixes = Vec::new();
+    let mut excluded_children = Vec::new();
+    // TypeScript may run on a case-insensitive host. Withhold ownership
+    // for case-only matches too, without probing excluded directories.
+    let folded = |path: &Path| PathBuf::from(path.to_string_lossy().to_uppercase());
     let mut trees = |key: &str| -> Option<Vec<PathBuf>> {
         let Some(paths) = raw.get(key) else {
             return Some(Vec::new());
@@ -1137,7 +1141,6 @@ fn project_sources(
         for v in paths.as_array()? {
             let path = v.as_str()?;
             // A basename suffix anywhere in the tree, e.g. **/*.spec.ts.
-            // Other wildcard shapes still leave project ownership unknown.
             if key == "exclude"
                 && let Some(suffix) = path.strip_prefix("**/*")
                 && suffix.starts_with('.')
@@ -1148,14 +1151,26 @@ fn project_sources(
                 excluded_suffixes.push(suffix);
                 continue;
             }
-            let path = path.strip_suffix("/**/*").unwrap_or(path);
+            // TypeScript excludes matching child directories as well as files.
+            // Only for exclude, dir/* therefore prunes the whole subtree.
+            let children_only = key == "exclude" && path.ends_with("/*");
+            let path = match (key, path.strip_suffix("/**/*")) {
+                (_, Some(tree)) => tree,
+                ("exclude", None) => path.strip_suffix("/*").unwrap_or(path),
+                _ => path,
+            };
             if path.is_empty()
                 || path.contains(['*', '?', '\\', '$'])
                 || Path::new(path).is_absolute()
             {
                 return None;
             }
-            dirs.push(normalized(&root.path().join(path)));
+            let dir = normalized(&root.path().join(path));
+            if children_only {
+                excluded_children.push(folded(&dir));
+            } else {
+                dirs.push(dir);
+            }
         }
         Some(dirs)
     };
@@ -1188,6 +1203,14 @@ fn project_sources(
                     .any(|dir| path.starts_with(dir) && (dir.extension().is_none() || dir == &path))
             {
                 return false;
+            }
+            if !excluded_children.is_empty()
+                && let Some(parent) = path.parent()
+            {
+                let parent = folded(parent);
+                if excluded_children.iter().any(|dir| parent.starts_with(dir)) {
+                    return false;
+                }
             }
             if source.components().any(|c| {
                 let part = c.as_os_str().to_string_lossy();

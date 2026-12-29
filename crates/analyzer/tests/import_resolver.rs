@@ -984,6 +984,46 @@ fn solution_config_does_not_override_a_nested_projects_alias() {
 }
 
 #[test]
+fn directory_wildcards_prune_only_excluded_subtrees() {
+    let repo = Repo::new();
+    for file in [
+        "src/main.ts",
+        "src/other/a.ts",
+        "src/internal/local.ts",
+        "src/internal/sub/leaf.ts",
+    ] {
+        repo.put(file, "import {Controller} from '@nestjs/common';");
+    }
+    repo.put(
+        "tsconfig.json",
+        r#"{
+        "compilerOptions":{"baseUrl":"./"},
+        "exclude":["../../node_modules/*","src/internal/*","src/Other/*","src/main.ts/*"]
+    }"#,
+    );
+    let resolver = repo.resolve();
+    assert_eq!(resolver.imports().len(), 4);
+    for import in resolver.imports() {
+        assert_eq!(
+            matches!(import.resolution, Resolution::ExternalSymbol { .. }),
+            import.site.file == "src/main.ts"
+        );
+    }
+    // An include with a single star does not recursively include children.
+    repo.put(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"baseUrl":"./"},"include":["src/*"]}"#,
+    );
+    assert!(
+        repo.resolve()
+            .imports()
+            .iter()
+            .filter(|i| i.site.file.starts_with("src/internal/"))
+            .all(|i| matches!(i.resolution, Resolution::Unresolved { .. }))
+    );
+}
+
+#[test]
 fn external_reference_paths_never_prove_root_project_membership() {
     let repo = Repo::new();
     repo.put(
