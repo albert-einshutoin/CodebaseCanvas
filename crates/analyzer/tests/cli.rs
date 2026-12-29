@@ -2436,3 +2436,36 @@ function run(){ f(); g(); f(); }
     let calls = trace_diagram(&repo, "run");
     assert_eq!(calls.matches("Call run to f").count(), 1, "{calls}");
 }
+
+#[test]
+fn trace_distinguishes_enum_builtin_and_unresolved_field_types() {
+    let repo = Repo::new();
+    fs::write(repo.0.join("schema.prisma"), "model Task {\n state State\n due DateTime?\n assignee Missing\n}\nenum State {\n OPEN\n DONE\n}\n").unwrap();
+    fs::write(
+        repo.0.join("task.ts"),
+        r#"import {PrismaClient} from '@prisma/client';
+class Tasks { constructor(private db:PrismaClient){}
+ list(){return this.db.task.findMany({where:{state:State.OPEN,due:{lt:now},assignee:target}})}
+}"#,
+    )
+    .unwrap();
+    let out = cli(&[
+        "mermaid",
+        repo.0.to_str().unwrap(),
+        "--view",
+        "direct",
+        "--focus",
+        "Tasks.list",
+    ]);
+    let s = String::from_utf8(out.stdout).unwrap();
+    for item in [
+        "method list",
+        "Task.state schema.prisma:2 Prisma enum State",
+        "Task.due schema.prisma:3 Prisma scalar DateTime",
+        "UNKNOWN",
+        "Task.assignee",
+    ] {
+        assert!(s.contains(item), "{item} missing: {s}");
+    }
+    assert_eq!(s.matches("findMany L3 where key L3").count(), 2);
+}

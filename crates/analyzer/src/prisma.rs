@@ -65,12 +65,12 @@ pub(crate) fn analyze_indexed(
             ));
         }
         let source = read_schema(root, &file)?;
-        let parsed = parse_schema(&file, &source)?;
+        let mut trace = trace;
+        let parsed = parse_indexed(&file, &source, trace.as_deref_mut())?;
         if let Some(t) = trace {
             if findings.candidates.len() == 1 {
                 t.schema = Some(file.clone());
             }
-            record_trace(t, &file, &source, &parsed);
             if findings.candidates.len() > 1 {
                 t.unknown(
                     &file,
@@ -256,6 +256,13 @@ fn diagnostic(file: &str, line: Option<u64>, code: &str, message: &str) -> Diagn
 
 /// Pure analysis of an already acquired source. This does not validate Prisma semantics.
 pub fn parse_schema(file: &str, source: &str) -> Result<PrismaFindings, String> {
+    parse_indexed(file, source, None)
+}
+fn parse_indexed(
+    file: &str,
+    source: &str,
+    trace: Option<&mut crate::trace::Trace>,
+) -> Result<PrismaFindings, String> {
     if !crate::is_repository_path(file) {
         return Err("Prisma schema requires a repository-relative path".into());
     }
@@ -267,6 +274,7 @@ pub fn parse_schema(file: &str, source: &str) -> Result<PrismaFindings, String> 
         diagnostics: vec![],
     };
     let mut declarations = BTreeMap::<&str, Vec<u64>>::new();
+    let mut enums = BTreeMap::<&str, usize>::new();
     let mut i = 0;
     'blocks: while i < tokens.len() {
         let start = i;
@@ -361,6 +369,9 @@ pub fn parse_schema(file: &str, source: &str) -> Result<PrismaFindings, String> 
             continue;
         }
         if !is_model {
+            if trace.is_some() && tokens[start].text == "enum" {
+                *enums.entry(name.unwrap().text).or_default() += 1;
+            }
             continue;
         }
         let name = name.unwrap().text;
@@ -409,6 +420,10 @@ pub fn parse_schema(file: &str, source: &str) -> Result<PrismaFindings, String> 
             "PRISMA_LEXICAL_ERROR",
             message,
         ));
+    }
+    if let Some(t) = trace {
+        t.fingerprint(file, source.as_bytes());
+        record_trace(t, file, &tokens, &enums, &out);
     }
     Ok(out)
 }
@@ -624,12 +639,11 @@ mod tests {
 fn record_trace(
     trace: &mut crate::trace::Trace,
     file: &str,
-    source: &str,
+    tokens: &[Token<'_>],
+    enums: &BTreeMap<&str, usize>,
     parsed: &PrismaFindings,
 ) {
     use crate::trace::{Kind as K, ident};
-    trace.fingerprint(file, source.as_bytes());
-    let (tokens, _) = lex(source);
     for node in &parsed.nodes {
         trace.models.insert(node.name.clone());
     }
@@ -717,6 +731,31 @@ fn record_trace(
                 );
                 continue;
             }
+            let scalar = matches!(
+                base,
+                "String"
+                    | "Boolean"
+                    | "Int"
+                    | "BigInt"
+                    | "Float"
+                    | "Decimal"
+                    | "DateTime"
+                    | "Json"
+                    | "Bytes"
+            );
+            let category = match (scalar, enums.get(base)) {
+                (true, None) => "scalar",
+                (false, Some(1)) => "enum",
+                _ => {
+                    trace.unknown(
+                        file,
+                        line,
+                        &key,
+                        "unsupported or ambiguous Prisma field type",
+                    );
+                    continue;
+                }
+            };
             let mapped = row
                 .windows(2)
                 .any(|w| w[0].symbol(b'@') && w[1].text == "map");
@@ -743,7 +782,7 @@ fn record_trace(
                 K::Column,
                 &key,
                 &format!("{table}.{column}"),
-                &format!("Prisma {ty}{flags}"),
+                &format!("Prisma {category} {ty}{flags}"),
             );
         }
     }

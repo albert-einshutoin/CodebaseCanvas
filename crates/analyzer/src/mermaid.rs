@@ -1448,6 +1448,11 @@ fn direct_sites(
             if let Some((owner, _)) = symbol.rsplit_once('.')
                 && let Some(line) = classes.get(owner)
             {
+                if f.note == "function"
+                    && let Some((_, method)) = short(symbol).rsplit_once('.')
+                {
+                    write!(title, " method {}", label(method)).unwrap();
+                }
                 write!(title, " class L{line}").unwrap();
             }
             if f.kind == Kind::Column {
