@@ -1748,3 +1748,188 @@ fn local_route_evidence_keeps_excluded_reference_visible() {
         "{diagram}"
     );
 }
+
+fn trace_diagram(repo: &Repo, focus: &str) -> String {
+    let result = cli(&[
+        "mermaid",
+        repo.0.to_str().unwrap(),
+        "--view",
+        "trace",
+        "--focus",
+        focus,
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout).unwrap()
+}
+#[test]
+fn trace_from_api_to_mapped_column_and_back() {
+    use std::{io::Write, process::Stdio};
+    let repo = Repo::new();
+    for (name, body) in [
+        (
+            "schema.prisma",
+            r#"model User {
+ id Int @id
+ email String @map("email_address")
+ @@map("users")
+}"#,
+        ),
+        ("tools.ts", "export const clean = (value:string) => value;"),
+        (
+            "user.service.ts",
+            r#"import {Injectable} from '@nestjs/common';
+import {clean as trim} from './tools';
+@Injectable() export class UserService {
+ constructor(private readonly prisma:PrismaService){}
+ find(dto:LookupDto) {
+  trim(dto.email);
+  return this.prisma.user.findUnique({
+   where: { email: dto.email },
+   select: { id: true, email: false }
+  });
+ }
+}"#,
+        ),
+        (
+            "api.ts",
+            r#"import {Controller,Get} from '@nestjs/common';
+import {UserService} from './user.service';
+@Controller('users') class ApiController {
+ constructor(private readonly users:UserService){}
+ @Get() list(dto:LookupDto) {return this.users.find(dto)}
+}"#,
+        ),
+        (
+            "rename.sql",
+            "ALTER TABLE users RENAME COLUMN email_address TO email;",
+        ),
+    ] {
+        fs::write(repo.0.join(name), body).unwrap();
+    }
+    let diagram = trace_diagram(&repo, "GET /users");
+    for token in [
+        "ApiController.list",
+        "UserService.find",
+        "User.email",
+        "users.email_address",
+        "user.service.ts:8",
+        "findUnique L7 where",
+        "clean",
+        "this.users.find",
+    ] {
+        assert!(diagram.contains(token), "{token} missing in {diagram}");
+    }
+    let reverse = trace_diagram(&repo, "users.email_address");
+    assert!(reverse.contains("GET /users"), "{reverse}");
+    let path = repo.0.to_str().unwrap();
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_codebasecanvas"))
+        .args(["changes", path])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    proc.stdin
+        .take()
+        .unwrap()
+        .write_all(b"rename.sql\0")
+        .unwrap();
+    let change = proc.wait_with_output().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&change.stdout).unwrap();
+    assert!(
+        value["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["from"] == "GET /users")
+    );
+    let result = cli(&["analyze", path, "--trace"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut wire = serde_json::to_value(repo.graph()).unwrap();
+    let facts = &wire["metadata"]["sourceIndex"]["trace"];
+    assert!(
+        facts
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "call" && f["to"] == "tools.ts::clean"),
+        "{facts}"
+    );
+    assert!(
+        !facts
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "select" && f["to"] == "User.email")
+    );
+    wire["metadata"]["sourceIndex"]["trace"][0]["file"] = "absent.ts".into();
+    assert!(SystemGraph::from_json(&wire.to_string()).is_err());
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_codebasecanvas"))
+        .current_dir(&repo.0)
+        .args(["hook", ".", "--auto"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(hook.stdin.take().unwrap(),"{}",serde_json::json!({"hook_event_name":"UserPromptSubmit","cwd":path,"prompt":"User.emailはどの関数から参照されるカラム？"})).unwrap();
+    let result = hook.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&result.stdout).contains("findUnique L7 where"));
+}
+#[test]
+fn trace_repository_rails_sql_and_unknowns() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.0.join("app/models")).unwrap();
+    fs::write(
+        repo.0.join("app/models/user.rb"),
+        "class User < ApplicationRecord\n def self.lookup\n User.where(email: key)\n end\nend",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("app.ts"),
+        r#"import {Repository,Entity,Column} from 'typeorm';
+import {InjectRepository} from '@nestjs/typeorm';
+@Entity('users') class User {
+ @Column({name:'email_address'}) email:string;
+}
+class UserService {
+ constructor(@InjectRepository(User) private readonly repo:Repository<User>){}
+ edit(input:Dto) {
+  this.repo.update({id:1}, {email:input.email, ...input});
+  this.repo.findOne({where:{[input.key]: 1}});
+  this.repo.query("SELECT email_address FROM users WHERE id = ?");
+  this.repo.query(dynamic);
+  this.repo[key]();
+ }
+}"#,
+    )
+    .unwrap();
+    let diagram = trace_diagram(&repo, "User.email");
+    for token in [
+        "UserService.edit",
+        "update L9 data",
+        "users.email_address",
+        "app/models/user.rb:3",
+        "where",
+    ] {
+        assert!(diagram.contains(token), "{token} missing in {diagram}");
+    }
+    let calls = trace_diagram(&repo, "UserService.edit");
+    for word in [
+        "UNKNOWN",
+        "spread",
+        "computed",
+        "dynamic SQL",
+        "SQL",
+        "User.id",
+    ] {
+        assert!(calls.contains(word), "{calls}")
+    }
+    assert!(!calls.contains("User.key"));
+}

@@ -17,7 +17,7 @@ pub fn command() -> Command {
             .arg(Arg::new("repository").default_value(".").value_parser(value_parser!(PathBuf))))
         .subcommand(Command::new("mermaid")
             .about("Print static module imports or a focused Mermaid diagram without writing files")
-            .arg(Arg::new("view").long("view").value_parser(["summary","signature","routes","graph","impact","transitive","catalog"]).help("Class summary, controller signature or routes, full graph neighborhood (default), direct or transitive incoming edges, or TypeScript/Next.js/Rails catalog"))
+            .arg(Arg::new("view").long("view").value_parser(["summary","signature","routes","graph","impact","transitive","catalog","trace"]).help("Class summary, controller signature or routes, full graph neighborhood (default), direct or transitive incoming edges, TypeScript/Next.js/Rails catalog, or trace for calls and columns"))
             .arg(Arg::new("repository").required(true).value_parser(value_parser!(PathBuf)))
             .arg(Arg::new("focus").long("focus").value_name("SYMBOL").help("Exact name, qualified name, file:line::name or canonical ID")))
         .subcommand(Command::new("init")
@@ -45,6 +45,7 @@ pub fn command() -> Command {
         .subcommand(
             Command::new("analyze")
                 .about("Write .codebasecanvas/graph.json after successful analysis")
+                .arg(Arg::new("trace").long("trace").conflicts_with("catalog").action(clap::ArgAction::SetTrue).help("Include static calls, column use and unresolved sites in schema 0.1.3"))
                 .arg(Arg::new("catalog").long("catalog").action(clap::ArgAction::SetTrue).help("Include TypeScript, Next.js and Rails declarations in schema 0.1.2"))
                 .arg(
                     Arg::new("repository")

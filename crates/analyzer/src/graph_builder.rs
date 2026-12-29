@@ -327,6 +327,12 @@ impl GraphBuilder {
             schema_version: if metadata
                 .source_index
                 .as_ref()
+                .is_some_and(|i| i.trace.is_some())
+            {
+                crate::SchemaVersion::V013
+            } else if metadata
+                .source_index
+                .as_ref()
                 .is_some_and(|index| index.catalog.is_some())
             {
                 crate::SchemaVersion::V012

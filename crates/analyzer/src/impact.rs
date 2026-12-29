@@ -73,7 +73,34 @@ pub fn changed(graph: &SystemGraph) -> Result<(), String> {
     let affected:Vec<_>=nodes.iter().take(256).map(|(depth,n)|serde_json::json!({
         "depth": depth,"file":n.file,"line":n.line,"symbol":n.qualified_name.as_ref().unwrap_or(&n.name),"kind":n.kind
     })).collect();
+    let facts = graph
+        .metadata
+        .source_index
+        .as_ref()
+        .and_then(|i| i.trace.as_deref())
+        .ok_or("Missing trace snapshot")?;
+    let mut seeds = BTreeSet::new();
+    for f in facts.iter().filter(|f| paths.contains(f.file.as_str())) {
+        if f.kind == codebasecanvas_analyzer::trace::Kind::Unknown {
+            continue;
+        }
+        unknown.remove(f.file.as_str());
+        seeds.insert(f.from.as_str());
+        if matches!(
+            f.kind,
+            codebasecanvas_analyzer::trace::Kind::Alter
+                | codebasecanvas_analyzer::trace::Kind::Column
+        ) {
+            seeds.insert(f.to.as_str());
+        }
+    }
+    let (impacted, limit) = codebasecanvas_analyzer::trace::reach(facts, &seeds, true);
+    let mut relevant = facts
+        .iter()
+        .filter(|f| impacted.contains(f.from.as_str()) || paths.contains(f.file.as_str()));
+    let trace: Vec<_> = relevant.by_ref().take(256).collect();
     let report = serde_json::json!({
+        "trace":trace,"traceOmitted":relevant.count(),"traceDepthLimitReached":limit,
         "scope":"Current snapshot only. All declarations in changed files, then incoming edges through depth 4. Deleted or unrecognized files are unknown. Missing edges never establish safety.",
         "changedFiles":paths.len(), "unknownFiles":unknown, "affected":affected,
         "omitted":nodes.len()-affected.len(), "depthLimitReached":result.truncated,

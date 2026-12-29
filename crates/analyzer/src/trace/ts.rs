@@ -1,0 +1,1019 @@
+use super::{Kind, Trace, ident, sql};
+use crate::{
+    resolver::{ImportResolver, Resolution},
+    typescript::LineIndex,
+};
+use oxc_ast::ast::*;
+use oxc_ast_visit::{Visit, walk};
+use oxc_semantic::{Scoping, SemanticBuilder};
+use oxc_span::{GetSpan, SourceType};
+use oxc_syntax::scope::ScopeFlags;
+use std::collections::BTreeMap;
+
+pub(super) fn collect(out: &mut Trace, resolver: &ImportResolver, file: &str, src: &str) {
+    let allocator = oxc_allocator::Allocator::default();
+    let ty = if file.ends_with(".tsx") {
+        SourceType::tsx()
+    } else {
+        SourceType::ts()
+    };
+    let parsed = oxc_parser::Parser::new(&allocator, src, ty.with_module(true)).parse();
+    let lines = LineIndex::new(src);
+    if parsed.panicked || !parsed.diagnostics.is_empty() {
+        let line = parsed
+            .diagnostics
+            .iter()
+            .flat_map(|d| &d.labels)
+            .map(|l| lines.at(l.offset()))
+            .min()
+            .unwrap_or(1);
+        out.unknown(file, line, file, "TypeScript parse error");
+        return;
+    }
+    let semantic = SemanticBuilder::new()
+        .with_check_syntax_error(true)
+        .build(&parsed.program);
+    if !semantic.diagnostics.is_empty() {
+        out.unknown(file, 1, file, "ambiguous TypeScript scope");
+        return;
+    }
+    let mut visitor = Collector {
+        file,
+        lines,
+        scopes: semantic.semantic.scoping(),
+        resolver,
+        out,
+        owner: String::new(),
+        bindings: BTreeMap::new(),
+        nested: 0,
+        returning: false,
+        instance: false,
+        params: BTreeMap::new(),
+    };
+    for statement in &parsed.program.body {
+        let exported = matches!(statement, Statement::ExportDeclaration(_));
+        let decl = match statement {
+            Statement::ExportDeclaration(e) => Some(&e.declaration),
+            Statement::ExportDefaultDeclaration(e) => {
+                match &e.declaration {
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => visitor.class(c),
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                        visitor.function(f, false)
+                    }
+                    _ => visitor.unknown(e.span.start, "unsupported default export"),
+                }
+                continue;
+            }
+            _ => statement.as_declaration(),
+        };
+        match decl {
+            Some(Declaration::ClassDeclaration(c)) => visitor.class(c),
+            Some(Declaration::FunctionDeclaration(f)) => visitor.function(f, exported),
+            Some(Declaration::VariableDeclaration(v)) => {
+                for item in &v.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &item.id else {
+                        continue;
+                    };
+                    match &item.init {
+                        Some(Expression::ArrowFunctionExpression(a)) => {
+                            visitor.start(id.name.as_str(), id.span.start, &a.params, exported);
+                            visitor.returning =
+                                matches!(a.body, ArrowFunctionBody::CallExpression(_));
+                            visitor.visit_arrow_function_body(&a.body);
+                            visitor.returning = false;
+                            visitor.owner.clear();
+                        }
+                        Some(Expression::FunctionExpression(f)) => {
+                            if let Some(b) = &f.body {
+                                visitor.body(
+                                    id.name.as_str(),
+                                    id.span.start,
+                                    &f.params,
+                                    b,
+                                    exported,
+                                )
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+            }
+            Some(Declaration::TSInterfaceDeclaration(i)) => {
+                for member in &i.body.body {
+                    if let TSSignature::TSPropertySignature(p) = member
+                        && !p.computed
+                        && let Some(name) = key(&p.key)
+                    {
+                        let field = format!("{file}::{}.{name}", i.id.name);
+                        visitor.add(
+                            p.key.span().start,
+                            Kind::Declare,
+                            &field,
+                            &field,
+                            "interface field",
+                        );
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+struct Binding {
+    ty: String,
+    target: Option<String>,
+    entity: Option<String>,
+    line: u64,
+}
+struct Collector<'s> {
+    file: &'s str,
+    lines: LineIndex,
+    scopes: &'s Scoping,
+    resolver: &'s ImportResolver,
+    out: &'s mut Trace,
+    owner: String,
+    bindings: BTreeMap<String, Binding>,
+    nested: u32,
+    returning: bool,
+    instance: bool,
+    params: BTreeMap<u32, usize>,
+}
+
+fn key<'a>(p: &'a PropertyKey<'_>) -> Option<&'a str> {
+    match p {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+        PropertyKey::StringLiteral(s) if ident(s.value.as_str()) => Some(s.value.as_str()),
+        _ => None,
+    }
+}
+fn prop<'a>(p: &'a ObjectPropertyKind<'a>) -> Option<(&'a str, &'a ObjectProperty<'a>)> {
+    let ObjectPropertyKind::ObjectProperty(p) = p else {
+        return None;
+    };
+    if p.computed || p.method || p.kind != PropertyKind::Init {
+        return None;
+    }
+    Some((key(&p.key)?, p))
+}
+fn string<'a>(e: &'a Expression<'_>) -> Option<&'a str> {
+    if let Expression::StringLiteral(s) = e
+        && ident(s.value.as_str())
+    {
+        Some(s.value.as_str())
+    } else {
+        None
+    }
+}
+fn type_ref<'a>(ty: &'a TSType<'a>) -> Option<&'a IdentifierReference<'a>> {
+    if let TSType::TSTypeReference(r) = ty
+        && let TSTypeName::IdentifierReference(id) = &r.type_name
+    {
+        Some(id)
+    } else {
+        None
+    }
+}
+fn access(e: &Expression<'_>) -> Option<String> {
+    match e {
+        Expression::Identifier(id) => Some(id.name.to_string()),
+        Expression::ThisExpression(_) => Some("this".into()),
+        Expression::StaticMemberExpression(m) if !m.optional => {
+            Some(format!("{}.{}", access(&m.object)?, m.property.name))
+        }
+        _ => None,
+    }
+}
+impl Collector<'_> {
+    fn unknown(&mut self, at: u32, msg: &str) {
+        let scope = if self.owner.is_empty() {
+            self.file
+        } else {
+            &self.owner
+        };
+        self.out.unknown(self.file, self.lines.at(at), scope, msg)
+    }
+    fn add(&mut self, at: u32, kind: Kind, from: &str, to: &str, note: &str) {
+        self.out
+            .add(self.file, self.lines.at(at), kind, from, to, note)
+    }
+    // A lexical match requires an actual import binding. For named free functions
+    // compare the explicit relative specifier and direct export in this snapshot.
+    fn refer(&self, id: &IdentifierReference<'_>) -> Option<(String, bool)> {
+        let sym = self
+            .scopes
+            .get_reference(id.reference_id.get()?)
+            .symbol_id()?;
+        if self.scopes.symbol_scope_id(sym) != self.scopes.root_scope_id() {
+            return None;
+        }
+        if !self.scopes.symbol_flags(sym).is_import() {
+            if self
+                .scopes
+                .get_resolved_references(sym)
+                .any(|r| r.is_write())
+            {
+                return None;
+            }
+            return Some((format!("{}::{}", self.file, id.name), false));
+        }
+        let binding = self
+            .resolver
+            .at_reference(self.file, id.span.start)
+            .map(|r| self.resolver.import_for(r))?;
+        if binding.type_only {
+            return None;
+        }
+        if let Resolution::LocalSymbol {
+            file,
+            export_type_only: false,
+            ..
+        } = &binding.resolution
+        {
+            return Some((format!("{file}::{}", binding.exported_name), true));
+        }
+        let spec = binding.specifier.as_str();
+        if !(spec.starts_with("./") || spec.starts_with("../"))
+            || !spec
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-./".contains(&c))
+        {
+            return None;
+        }
+        let mut dirs: Vec<_> = self.file.split('/').collect();
+        dirs.pop();
+        for part in spec.split('/') {
+            match part {
+                "." => (),
+                ".." => {
+                    dirs.pop()?;
+                }
+                "" => return None,
+                _ => dirs.push(part),
+            }
+        }
+        let raw = dirs.join("/");
+        let base = raw.strip_suffix(".js").unwrap_or(&raw);
+        let paths = if raw.ends_with(".ts") || raw.ends_with(".tsx") {
+            vec![raw.clone()]
+        } else {
+            vec![
+                format!("{base}.ts"),
+                format!("{base}.tsx"),
+                format!("{base}/index.ts"),
+            ]
+        };
+        let mut candidates = paths.iter().filter(|f| self.resolver.source(f).is_some());
+        let target = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        Some((format!("{target}::{}", binding.exported_name), true))
+    }
+    fn origin(&self, id: &IdentifierReference<'_>, module: &str, name: &str) -> bool {
+        self.resolver
+            .at_reference(self.file, id.span.start)
+            .is_some_and(|r| {
+                let imp = self.resolver.import_for(r);
+                imp.specifier == module
+                    && imp.exported_name == name
+                    && !imp.type_only
+                    && matches!(imp.resolution, Resolution::ExternalSymbol { .. })
+            })
+    }
+    fn decorator<'a>(
+        &self,
+        decorators: &'a [Decorator<'a>],
+        name: &str,
+    ) -> Option<&'a CallExpression<'a>> {
+        decorators.iter().find_map(|d| {
+            let Expression::CallExpression(c) = &d.expression else {
+                return None;
+            };
+            let Expression::Identifier(id) = &c.callee else {
+                return None;
+            };
+            (self.origin(id, "typeorm", name) && !c.optional).then_some(c.as_ref())
+        })
+    }
+    fn orm_name(&self, c: &CallExpression<'_>, table: bool) -> Option<String> {
+        for arg in &c.arguments {
+            match arg.as_expression()? {
+                Expression::StringLiteral(s) if table && ident(s.value.as_str()) => {
+                    return Some(s.value.to_string());
+                }
+                Expression::ObjectExpression(o) => {
+                    if o.properties.iter().any(|p| prop(p).is_none()) {
+                        return None;
+                    }
+                    let names: Vec<_> = o
+                        .properties
+                        .iter()
+                        .filter_map(prop)
+                        .filter(|(k, _)| *k == "name")
+                        .collect();
+                    if let [(_, p)] = names.as_slice() {
+                        return string(&p.value).map(str::to_owned);
+                    }
+                }
+                _ => (),
+            }
+        }
+        None
+    }
+    fn class(&mut self, c: &Class<'_>) {
+        self.owner.clear();
+        let Some(id) = &c.id else {
+            self.unknown(c.span.start, "anonymous class");
+            return;
+        };
+        let class = id.name.as_str();
+        let full = format!("{}::{class}", self.file);
+        self.add(id.span.start, Kind::Declare, &full, &full, "class");
+        self.bindings.clear();
+        let constructors = crate::nestjs_di::constructors(c);
+        if let [ctor] = constructors.as_slice() {
+            for p in &ctor.value.params.items {
+                if !p.readonly && p.accessibility.is_none() {
+                    continue;
+                }
+                let BindingPattern::BindingIdentifier(name) = &p.pattern else {
+                    continue;
+                };
+                let Some(ty) = p.type_annotation.as_ref().map(|t| &t.type_annotation) else {
+                    continue;
+                };
+                let Some(t) = type_ref(ty) else { continue };
+                let mut entity = None;
+                if self.origin(t, "typeorm", "Repository")
+                    && let TSType::TSTypeReference(r) = ty
+                    && let Some(params) = &r.type_arguments
+                    && let [first] = params.params.as_slice()
+                    && let Some(model) = type_ref(first)
+                {
+                    entity = Some(model.name.to_string());
+                }
+                for d in &p.decorators {
+                    if let Expression::CallExpression(call) = &d.expression
+                        && crate::source_index::typeorm_origin(
+                            self.resolver,
+                            self.file,
+                            &call.callee,
+                            "InjectRepository",
+                        )
+                        && let [arg] = call.arguments.as_slice()
+                        && let Some(Expression::Identifier(e)) = arg.as_expression()
+                    {
+                        if entity.as_ref().is_some_and(|a| a != e.name.as_str()) {
+                            entity = None;
+                            self.out.unknown(
+                                self.file,
+                                self.lines.at(name.span.start),
+                                &full,
+                                "conflicting repository token and type",
+                            );
+                        } else {
+                            entity = Some(e.name.to_string())
+                        }
+                    }
+                }
+                self.bindings.insert(
+                    name.name.to_string(),
+                    Binding {
+                        ty: t.name.to_string(),
+                        target: self.refer(t).map(|p| p.0),
+                        entity,
+                        line: self.lines.at(name.span.start),
+                    },
+                );
+            }
+        }
+        let table = self.decorator(&c.decorators, "Entity");
+        let physical = table.and_then(|d| self.orm_name(d, true));
+        for item in &c.body.body {
+            match item {
+                ClassElement::MethodDefinition(m)
+                    if m.kind == MethodDefinitionKind::Method && m.value.body.is_some() =>
+                {
+                    if m.computed || key(&m.key).is_none() {
+                        self.out.unknown(
+                            self.file,
+                            self.lines.at(m.span.start),
+                            &full,
+                            "computed or private method",
+                        );
+                        continue;
+                    }
+                    let name = format!("{class}.{}", key(&m.key).unwrap());
+                    self.instance = !m.r#static;
+                    if self.instance {
+                        self.out
+                            .instance_methods
+                            .insert(format!("{}::{name}", self.file));
+                    }
+                    self.body(
+                        &name,
+                        m.key.span().start,
+                        &m.value.params,
+                        m.value.body.as_ref().unwrap(),
+                        false,
+                    );
+                    self.instance = false;
+                }
+                ClassElement::PropertyDefinition(p) if !p.computed => {
+                    let Some(name) = key(&p.key) else { continue };
+                    let field = format!("{class}.{name}");
+                    let at = p.key.span().start;
+                    let col = [
+                        "Column",
+                        "PrimaryColumn",
+                        "PrimaryGeneratedColumn",
+                        "UpdateDateColumn",
+                        "CreateDateColumn",
+                        "DeleteDateColumn",
+                        "VersionColumn",
+                    ]
+                    .iter()
+                    .find_map(|kind| self.decorator(&p.decorators, kind).map(|d| (*kind, d)));
+                    if let Some((kind, call)) = col {
+                        let column = self.orm_name(call, false);
+                        let mapping = match (&physical, &column) {
+                            (Some(t), Some(k)) => format!("{t}.{k}"),
+                            _ => field.clone(),
+                        };
+                        self.add(
+                            at,
+                            Kind::Column,
+                            &field,
+                            &mapping,
+                            &format!("TypeORM {kind}"),
+                        );
+                        if physical.is_none() || column.is_none() {
+                            self.out.unknown(
+                                self.file,
+                                self.lines.at(at),
+                                &field,
+                                "physical name depends on TypeORM naming strategy",
+                            );
+                        }
+                    } else if let Some(rel) = ["OneToOne", "OneToMany", "ManyToOne", "ManyToMany"]
+                        .into_iter()
+                        .find(|k| self.decorator(&p.decorators, k).is_some())
+                    {
+                        self.add(at, Kind::Relation, &field, &field, rel);
+                        self.out.unknown(
+                            self.file,
+                            self.lines.at(at),
+                            &field,
+                            "relation target and join columns unresolved",
+                        );
+                    } else {
+                        let dto = format!("{}::{field}", self.file);
+                        self.add(at, Kind::Declare, &dto, &dto, "property");
+                    }
+                }
+                _ => (),
+            }
+        }
+        self.bindings.clear();
+        self.owner.clear();
+    }
+    fn function(&mut self, f: &Function<'_>, exported: bool) {
+        if let (Some(id), Some(body)) = (&f.id, &f.body) {
+            self.body(id.name.as_str(), id.span.start, &f.params, body, exported);
+        }
+    }
+    fn body(
+        &mut self,
+        name: &str,
+        at: u32,
+        p: &FormalParameters<'_>,
+        body: &FunctionBody<'_>,
+        exported: bool,
+    ) {
+        self.start(name, at, p, exported);
+        self.returning = false;
+        self.visit_function_body(body);
+        self.returning = false;
+        self.owner.clear();
+    }
+    fn start(&mut self, name: &str, at: u32, p: &FormalParameters<'_>, exported: bool) {
+        self.owner = format!("{}::{name}", self.file);
+        self.params.clear();
+        if exported {
+            self.out.exports.insert(self.owner.clone());
+        }
+        self.out.add(
+            self.file,
+            self.lines.at(at),
+            Kind::Declare,
+            &self.owner,
+            &self.owner,
+            "function",
+        );
+        for (i, param) in p.items.iter().enumerate() {
+            if let BindingPattern::BindingIdentifier(id) = &param.pattern {
+                self.params.insert(id.span.start, i + 1);
+                let ty = param
+                    .type_annotation
+                    .as_ref()
+                    .and_then(|t| type_ref(&t.type_annotation))
+                    .map(|id| id.name.as_str())
+                    .unwrap_or("?");
+                self.out.add(
+                    self.file,
+                    self.lines.at(id.span.start),
+                    Kind::Argument,
+                    &self.owner,
+                    &format!("{}#{}", self.owner, i + 1),
+                    &format!("parameter {} {ty}", id.name),
+                );
+            } else {
+                self.unknown(param.span.start, "destructured parameter")
+            }
+        }
+    }
+}
+
+struct Query<'s> {
+    model: &'s str,
+    op: &'s str,
+    line: u64,
+    prisma: bool,
+}
+impl Collector<'_> {
+    fn flow_source(&self, value: &Expression<'_>) -> Option<String> {
+        let mut base = value;
+        while let Expression::StaticMemberExpression(m) = base {
+            base = &m.object;
+        }
+        let Expression::Identifier(id) = base else {
+            return None;
+        };
+        let sym = self
+            .scopes
+            .get_reference(id.reference_id.get()?)
+            .symbol_id()?;
+        if self
+            .scopes
+            .get_resolved_references(sym)
+            .any(|r| r.is_write())
+        {
+            return None;
+        }
+        self.params
+            .get(&self.scopes.symbol_span(sym).start)
+            .map(|i| format!("{}#{i}", self.owner))
+    }
+    fn database(
+        &mut self,
+        call: &CallExpression<'_>,
+        m: &StaticMemberExpression<'_>,
+        receiver: &str,
+    ) -> bool {
+        let op = m.property.name.as_str();
+        let at = m.property.span.start;
+        let line = self.lines.at(at);
+        if matches!(
+            op,
+            "query" | "$queryRawUnsafe" | "$executeRawUnsafe" | "execute"
+        ) {
+            if let Some(Expression::StringLiteral(s)) =
+                call.arguments.first().and_then(Argument::as_expression)
+                && s.span.end - s.span.start == s.value.len() as u32 + 2
+            {
+                sql::collect(
+                    self.out,
+                    self.file,
+                    self.lines.at(s.span.start),
+                    &self.owner,
+                    s.value.as_str(),
+                );
+            } else {
+                self.unknown(at, "dynamic SQL text or escaping")
+            }
+            return true;
+        }
+        let Some(rest) = receiver.strip_prefix("this.").filter(|_| self.instance) else {
+            return false;
+        };
+        let (param, delegate) = rest
+            .split_once('.')
+            .map_or((rest, None), |(a, b)| (a, Some(b)));
+        let Some(binding) = self.bindings.get(param) else {
+            return false;
+        };
+        let prisma = binding.ty.to_ascii_lowercase().contains("prisma") && delegate.is_some();
+        let model = if prisma {
+            let name = delegate.unwrap();
+            let mut matched = self.out.models.iter().filter(|model| {
+                let mut d = (*model).clone();
+                d[..1].make_ascii_lowercase();
+                d == name
+            });
+            let Some(model) = matched.next() else {
+                self.unknown(at, "Prisma delegate has no unique schema model");
+                return true;
+            };
+            if matched.next().is_some() {
+                self.unknown(at, "ambiguous Prisma delegate");
+                return true;
+            }
+            model.clone()
+        } else if let Some(entity) = &binding.entity
+            && delegate.is_none()
+        {
+            entity.clone()
+        } else {
+            return false;
+        };
+        self.out.add(
+            self.file,
+            binding.line,
+            Kind::Inject,
+            &self.owner,
+            &model,
+            &format!("this.{param} {} repository type", binding.ty),
+        );
+        let q = Query {
+            model: &model,
+            op,
+            line,
+            prisma,
+        };
+        let mut handled = false;
+        for (i, arg) in call.arguments.iter().enumerate() {
+            let Some(expr) = arg.as_expression() else {
+                self.unknown(at, "spread query arguments");
+                continue;
+            };
+            let direct = if prisma {
+                None
+            } else {
+                match (op, i) {
+                    (
+                        "findOneBy" | "findOneByOrFail" | "findBy" | "countBy" | "existsBy"
+                        | "delete" | "softDelete" | "update" | "restore",
+                        0,
+                    ) => Some(("where", Kind::Filter)),
+                    ("update", 1) => Some(("data", Kind::Update)),
+                    ("insert", 0) => Some(("data", Kind::Insert)),
+                    ("save" | "upsert" | "create", 0) => Some(("data", Kind::Update)),
+                    _ => None,
+                }
+            };
+            if let Some((role, kind)) = direct {
+                handled = true;
+                if op == "create" && !prisma {
+                    self.unknown(
+                        at,
+                        "TypeORM create constructs an object; persistence unknown",
+                    );
+                    continue;
+                }
+                self.fields(&q, expr, role, kind, 0);
+                continue;
+            }
+            if i != 0
+                || !(matches!(
+                    op,
+                    "find"
+                        | "findAndCount"
+                        | "findOne"
+                        | "findOneOrFail"
+                        | "findFirst"
+                        | "findFirstOrThrow"
+                        | "findUnique"
+                        | "findUniqueOrThrow"
+                        | "findMany"
+                        | "count"
+                        | "exists"
+                        | "aggregate"
+                        | "groupBy"
+                ) || prisma
+                    && matches!(
+                        op,
+                        "update"
+                            | "create"
+                            | "createMany"
+                            | "createManyAndReturn"
+                            | "updateMany"
+                            | "delete"
+                            | "deleteMany"
+                            | "upsert"
+                    ))
+            {
+                continue;
+            }
+            let Expression::ObjectExpression(obj) = expr else {
+                self.unknown(at, "query options are not literal");
+                continue;
+            };
+            for pair in &obj.properties {
+                let Some((role, option)) = prop(pair) else {
+                    self.unknown(pair.span().start, "spread or dynamic query option");
+                    continue;
+                };
+                let kind = match role {
+                    "where" => Kind::Filter,
+                    "select" => Kind::Select,
+                    "order" | "orderBy" => Kind::Order,
+                    "create" | "data" if op.starts_with("create") || role == "create" => {
+                        Kind::Insert
+                    }
+                    "data" | "update" => Kind::Update,
+                    "include" | "relations" | "omit" | "distinct" | "by" | "having" => {
+                        self.unknown(
+                            pair.span().start,
+                            "relation, projection or grouping options unresolved",
+                        );
+                        continue;
+                    }
+                    _ => continue,
+                };
+                handled = true;
+                self.fields(&q, &option.value, role, kind, 0);
+            }
+        }
+        if !handled {
+            self.unknown(
+                at,
+                &format!("{model}.{op} implicit columns or unsupported query shape"),
+            );
+        }
+        if matches!(op, "delete" | "deleteMany" | "softDelete") {
+            self.out
+                .add(self.file, line, Kind::Delete, &self.owner, &model, op);
+        }
+        true
+    }
+
+    fn fields(&mut self, q: &Query<'_>, value: &Expression<'_>, role: &str, kind: Kind, depth: u8) {
+        let at = value.span().start;
+        if depth > 6 {
+            self.unknown(at, "nested query depth limit");
+            return;
+        }
+        match value {
+            Expression::ObjectExpression(obj) => {
+                for pair in &obj.properties {
+                    let pos = pair.span().start;
+                    let Some((name, p)) = prop(pair) else {
+                        self.unknown(pos, &format!("{} {role} spread or computed column", q.op));
+                        continue;
+                    };
+                    if q.prisma && kind == Kind::Filter && matches!(name, "AND" | "OR" | "NOT") {
+                        self.fields(q, &p.value, role, kind, depth + 1);
+                        continue;
+                    }
+                    if kind == Kind::Select {
+                        match &p.value {
+                            Expression::BooleanLiteral(v) if !v.value => continue,
+                            Expression::BooleanLiteral(_) => (),
+                            _ => {
+                                self.unknown(pos, "conditional or nested selection");
+                                continue;
+                            }
+                        }
+                    }
+                    self.column(q, role, kind, name, pos);
+                    if matches!(kind, Kind::Insert | Kind::Update | Kind::Filter)
+                        && let Some(input) = access(&p.value)
+                    {
+                        if let Some(param) = self.flow_source(&p.value) {
+                            self.out.add(
+                                self.file,
+                                self.lines.at(pos),
+                                Kind::Argument,
+                                &param,
+                                &format!("{}.{name}", q.model),
+                                &format!("{role} from {input}"),
+                            );
+                        }
+                        self.out.add(
+                            self.file,
+                            self.lines.at(p.value.span().start),
+                            Kind::Argument,
+                            &self.owner,
+                            &format!("{}.{name}", q.model),
+                            &format!("value from {input}"),
+                        );
+                    }
+                    if matches!(p.value, Expression::ObjectExpression(_)) {
+                        self.unknown(pos, "nested field operator or relation data");
+                    }
+                }
+            }
+            Expression::ArrayExpression(list) => {
+                for elem in &list.elements {
+                    if let Some(expr) = elem.as_expression() {
+                        self.fields(q, expr, role, kind, depth + 1)
+                    } else {
+                        self.unknown(elem.span().start, "spread or array hole")
+                    }
+                }
+            }
+            Expression::StringLiteral(s)
+                if !q.prisma && kind == Kind::Select && ident(s.value.as_str()) =>
+            {
+                self.column(q, role, kind, s.value.as_str(), at)
+            }
+            _ => self.unknown(at, &format!("{} {role} nonliteral columns", q.op)),
+        }
+    }
+    fn column(&mut self, q: &Query<'_>, role: &str, kind: Kind, name: &str, pos: u32) {
+        let to = format!("{}.{name}", q.model);
+        self.out.add(
+            self.file,
+            self.lines.at(pos),
+            kind,
+            &self.owner,
+            &to,
+            &format!("{} L{} {role}", q.op, q.line),
+        );
+    }
+
+    fn direct(&mut self, c: &CallExpression<'_>) {
+        let at = c.span.start;
+        if self.nested > 0 || c.optional {
+            self.unknown(
+                at,
+                if self.nested > 0 {
+                    "nested callback or closure"
+                } else {
+                    "optional call"
+                },
+            );
+            return;
+        }
+        let (target, description) = match &c.callee {
+            Expression::Identifier(id) => {
+                let Some((target, imported)) = self.refer(id) else {
+                    self.unknown(at, "unresolved function binding");
+                    return;
+                };
+                (
+                    target,
+                    format!("{} {}", if imported { "import" } else { "local" }, id.name),
+                )
+            }
+            Expression::StaticMemberExpression(m) if !m.optional => {
+                let Some(receiver) = access(&m.object) else {
+                    self.unknown(at, "computed or chained receiver");
+                    return;
+                };
+                if receiver == "this" {
+                    return;
+                } // Same-owner edges are supplied by the existing recognizer.
+                if self.database(c, m, &receiver) {
+                    return;
+                }
+                let Some(name) = receiver.strip_prefix("this.").filter(|_| self.instance) else {
+                    self.unknown(at, "unresolved external or dynamic receiver");
+                    return;
+                };
+                let Some(b) = self.bindings.get(name) else {
+                    self.unknown(at, "receiver has no constructor property");
+                    return;
+                };
+                self.out.add(
+                    self.file,
+                    b.line,
+                    Kind::Inject,
+                    &self.owner,
+                    &b.ty,
+                    &format!("receiver {name} type, runtime binding unknown"),
+                );
+                let Some(class) = &b.target else {
+                    self.unknown(
+                        at,
+                        &format!(
+                            "{receiver}.{} type {} import unresolved",
+                            m.property.name, b.ty
+                        ),
+                    );
+                    return;
+                };
+                (
+                    format!("{class}.{}", m.property.name),
+                    format!(
+                        "{receiver}.{} declared type {} L{} runtime unknown",
+                        m.property.name, b.ty, b.line
+                    ),
+                )
+            }
+            _ => {
+                self.unknown(at, "computed, optional or indirect call");
+                return;
+            }
+        };
+        self.out.add(
+            self.file,
+            self.lines.at(at),
+            Kind::Call,
+            &self.owner,
+            &target,
+            &description,
+        );
+        if self.returning {
+            self.out.add(
+                self.file,
+                self.lines.at(at),
+                Kind::Return,
+                &self.owner,
+                &target,
+                "returned expression",
+            );
+        }
+        for (i, arg) in c.arguments.iter().enumerate() {
+            let Some(e) = arg.as_expression() else {
+                self.unknown(arg.span().start, "spread changes argument positions");
+                break;
+            };
+            if let Some(value) = access(e) {
+                if let Some(param) = self.flow_source(e) {
+                    self.out.add(
+                        self.file,
+                        self.lines.at(arg.span().start),
+                        Kind::Argument,
+                        &param,
+                        &format!("{target}#{}", i + 1),
+                        &format!("passes {value}"),
+                    );
+                }
+                self.out.add(
+                    self.file,
+                    self.lines.at(arg.span().start),
+                    Kind::Argument,
+                    &self.owner,
+                    &format!("{target}#{}", i + 1),
+                    &format!("argument {} from {value}", i + 1),
+                );
+            } else if matches!(
+                e,
+                Expression::ObjectExpression(_) | Expression::CallExpression(_)
+            ) {
+                self.unknown(arg.span().start, "constructed argument flow unresolved");
+            }
+        }
+    }
+}
+impl<'a> Visit<'a> for Collector<'_> {
+    fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        self.direct(c);
+        let before = std::mem::take(&mut self.returning);
+        walk::walk_call_expression(self, c);
+        self.returning = before;
+    }
+    fn visit_return_statement(&mut self, r: &ReturnStatement<'a>) {
+        if self.nested == 0
+            && let Some(arg) = &r.argument
+        {
+            if let Some(v) = access(arg) {
+                if let Some(param) = self.flow_source(arg) {
+                    self.out.add(
+                        self.file,
+                        self.lines.at(arg.span().start),
+                        Kind::Return,
+                        &param,
+                        &format!("{}#result", self.owner),
+                        &format!("returns {v}"),
+                    );
+                }
+                self.out.add(
+                    self.file,
+                    self.lines.at(arg.span().start),
+                    Kind::Return,
+                    &self.owner,
+                    &self.owner,
+                    &format!("return {v}"),
+                );
+            } else if !matches!(
+                arg,
+                Expression::CallExpression(_) | Expression::AwaitExpression(_)
+            ) {
+                self.unknown(r.span.start, "derived return value");
+            }
+        }
+        let before = self.returning;
+        self.returning=self.nested==0 && r.argument.as_ref().is_some_and(|a|matches!(a,Expression::CallExpression(_)) || matches!(a,Expression::AwaitExpression(v) if matches!(v.argument,Expression::CallExpression(_))));
+        walk::walk_return_statement(self, r);
+        self.returning = before;
+    }
+    fn visit_function(&mut self, f: &Function<'a>, flags: ScopeFlags) {
+        self.nested += 1;
+        walk::walk_function(self, f, flags);
+        self.nested -= 1;
+    }
+    fn visit_arrow_function_expression(&mut self, f: &ArrowFunctionExpression<'a>) {
+        self.nested += 1;
+        walk::walk_arrow_function_expression(self, f);
+        self.nested -= 1;
+    }
+    fn visit_class(&mut self, c: &Class<'a>) {
+        self.unknown(c.span.start, "nested class")
+    }
+    fn visit_tagged_template_expression(&mut self, t: &TaggedTemplateExpression<'a>) {
+        self.unknown(t.span.start, "tagged template or dynamic SQL");
+    }
+}

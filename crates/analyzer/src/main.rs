@@ -46,11 +46,17 @@ fn main() -> ExitCode {
             if command == "mcp" {
                 return mcp::serve(pipeline::Session::open(root)?).map_err(|e| e.to_string());
             }
-            let catalog = command == "mermaid"
-                && arguments
-                    .get_one::<String>("view")
-                    .is_some_and(|v| v == "catalog");
-            let snapshot = pipeline::snapshot_with_catalog(&root, &pipeline::utc_now()?, catalog)?;
+            let mode = if command == "changes" {
+                pipeline::Index::Trace
+            } else {
+                pipeline::Index::for_view(
+                    arguments
+                        .get_one::<String>("view")
+                        .map(String::as_str)
+                        .unwrap_or("graph"),
+                )
+            };
+            let snapshot = pipeline::snapshot_indexed(&root, &pipeline::utc_now()?, mode)?;
             if command == "changes" {
                 return impact::changed(&snapshot.analysis.graph);
             }
@@ -78,10 +84,18 @@ fn main() -> ExitCode {
     }
     match cli::analyze(path, |root| {
         let analyzed_at = codebasecanvas_analyzer::pipeline::utc_now()?;
-        Ok(
-            pipeline::snapshot_with_catalog(root, &analyzed_at, arguments.get_flag("catalog"))?
-                .analysis,
-        )
+        Ok(pipeline::snapshot_indexed(
+            root,
+            &analyzed_at,
+            if arguments.get_flag("trace") {
+                pipeline::Index::Trace
+            } else if arguments.get_flag("catalog") {
+                pipeline::Index::Catalog
+            } else {
+                pipeline::Index::Basic
+            },
+        )?
+        .analysis)
     }) {
         Ok(summary) => {
             println!(

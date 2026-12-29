@@ -128,6 +128,7 @@ enum FileKind {
     TypeScript,
     Prisma,
     Rails,
+    Trace,
 }
 
 /// Schema candidates share the walk, but never enter the TypeScript source list.
@@ -143,6 +144,11 @@ pub(crate) fn discover_rails(
     discover_kind(root, FileKind::Rails)
 }
 
+pub(crate) fn discover_trace(
+    root: &RepositoryRoot,
+) -> Result<(Vec<String>, Vec<Diagnostic>), String> {
+    discover_kind(root, FileKind::Trace)
+}
 fn discover_kind(
     root: &RepositoryRoot,
     kind: FileKind,
@@ -280,6 +286,19 @@ fn walk(
                 .is_some_and(|name| match kind {
                     FileKind::TypeScript => is_source(name),
                     FileKind::Prisma => name == "schema.prisma",
+                    FileKind::Trace => {
+                        name.ends_with(".sql")
+                            || (name.ends_with(".rb")
+                                && [
+                                    "app/models",
+                                    "app/controllers",
+                                    "app/services",
+                                    "db/migrate",
+                                ]
+                                .iter()
+                                .any(|dir| resolved.starts_with(root.path().join(dir))))
+                            || resolved == root.path().join("db/schema.rb")
+                    }
                     FileKind::Rails => {
                         resolved == root.path().join("config/routes.rb")
                             || name.ends_with(".rb")

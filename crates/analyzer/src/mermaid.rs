@@ -627,6 +627,9 @@ fn declarations(
 
 pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<String, Failure> {
     let graph = &snapshot.analysis.graph;
+    if view == "trace" {
+        return trace_view(graph, focus);
+    }
     if view == "catalog" {
         return catalog(graph, focus);
     }
@@ -1168,6 +1171,189 @@ fn summary(
     .unwrap();
     if out.len() > 16000 {
         return Err("Diagram exceeds 16 KB. Choose a narrower focus.".into());
+    }
+    Ok(out)
+}
+
+fn trace_view(graph: &SystemGraph, focus: Option<&str>) -> Result<String, Failure> {
+    use codebasecanvas_analyzer::trace::{Kind, reach, short};
+    use std::collections::BTreeSet;
+    let query = focus.ok_or("Trace needs a qualified method, route, function or Model.field")?;
+    let facts = graph
+        .metadata
+        .source_index
+        .as_ref()
+        .and_then(|i| i.trace.as_ref())
+        .ok_or("Trace was not collected. Refresh the snapshot.")?;
+    let mut keys = BTreeSet::new();
+    for f in facts {
+        for s in [&f.from, &f.to] {
+            if s != "?"
+                && (s == query
+                    || short(s) == query
+                    || (s == &f.from
+                        && query
+                            .strip_suffix(short(s))
+                            .is_some_and(|prefix| prefix == format!("{}:{}::", f.file, f.line))))
+            {
+                keys.insert(s.as_str());
+            }
+        }
+    }
+    if keys.len() > 1 {
+        return Err(Failure {
+            reason: "ambiguous",
+            message: format!(
+                "UNKNOWN ambiguous trace; use a qualified selector: {}",
+                keys.iter()
+                    .take(4)
+                    .map(|k| label(k))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        });
+    }
+    let Some(&root) = keys.first() else {
+        let mut out = String::from(
+            "flowchart LR\n  n0[\"UNKNOWN no matching static trace; verify selector and project scope\"]\n",
+        );
+        for gap in facts
+            .iter()
+            .filter(|f| f.kind == Kind::Unknown && f.from == f.file)
+            .take(3)
+        {
+            writeln!(
+                out,
+                "  %% UNKNOWN {}:{} {}",
+                label(&gap.file),
+                gap.line,
+                label(&gap.note)
+            )
+            .unwrap();
+        }
+        return Ok(out);
+    };
+    let (forward, more_a) = reach(facts, &keys, false);
+    let (back, more_b) = reach(facts, &keys, true);
+    let mut adjacent = BTreeSet::new();
+    for f in facts.iter().filter(|f| f.link()) {
+        if f.from == root {
+            adjacent.insert(f.to.as_str());
+        }
+        if f.to == root {
+            adjacent.insert(f.from.as_str());
+        }
+    }
+    let owners: BTreeSet<_> = adjacent
+        .iter()
+        .copied()
+        .chain([root])
+        .filter_map(|s| {
+            s.rsplit_once('.')
+                .filter(|(file, _)| file.contains("::"))
+                .map(|(s, _)| s)
+        })
+        .collect();
+    let mut chosen = Vec::new();
+    for f in facts {
+        let direct = f.from == root || f.to == root;
+        let upstream = back.contains(f.from.as_str()) && back.contains(f.to.as_str());
+        let downstream = forward.contains(f.from.as_str());
+        if !(direct
+            || upstream
+            || downstream
+            || (f.kind == Kind::Declare && owners.contains(f.from.as_str()))
+            || (f.kind == Kind::Unknown && back.contains(f.from.as_str())))
+        {
+            continue;
+        }
+        let rank = if direct {
+            match f.kind {
+                Kind::Declare | Kind::Column => 0,
+                Kind::Call | Kind::Route => 1,
+                Kind::Argument | Kind::Return | Kind::Unknown => 4,
+                _ => 2,
+            }
+        } else if (adjacent.contains(f.from.as_str()) || owners.contains(f.from.as_str()))
+            && matches!(f.kind, Kind::Declare | Kind::Column)
+        {
+            3
+        } else {
+            5
+        };
+        chosen.push((rank, f));
+    }
+    chosen.sort_by_key(|(r, _)| *r);
+    let mut out = String::from("flowchart LR\n");
+    let mut ids = HashMap::from([(root, 0)]);
+    writeln!(out, "  n0[\"{}\"]", label(short(root))).unwrap();
+    let mut omitted = more_a || more_b;
+    let mut lines = 0;
+    let mut edges = HashSet::new();
+    for (_, f) in chosen {
+        if lines >= 40 || out.len() > 13000 {
+            omitted = true;
+            break;
+        }
+        let kind = if f.kind == Kind::Unknown {
+            "UNKNOWN".into()
+        } else {
+            format!("{:?}", f.kind)
+        };
+        let a = label(short(&f.from));
+        let b = label(short(&f.to));
+        let note = label(&f.note);
+        let file = label(&f.file);
+        if a.ends_with("...")
+            || b.ends_with("...")
+            || file.ends_with("...")
+            || note.ends_with("...")
+        {
+            omitted = true;
+        }
+        let target = if f.to == f.from || f.to == "?" {
+            String::new()
+        } else {
+            format!(" to {b}")
+        };
+        writeln!(out, "  %% {file}:{} {kind} {a}{target} {note}", f.line).unwrap();
+        lines += 1;
+        if !f.link() || !edges.insert((&f.from, &f.to, f.kind)) {
+            continue;
+        }
+        if ids.len() + 2 > MAX_NODES || edges.len() > MAX_EDGES {
+            omitted = true;
+            continue;
+        }
+        for s in [&f.from, &f.to] {
+            if !ids.contains_key(s.as_str()) {
+                let id = ids.len();
+                ids.insert(s.as_str(), id);
+                writeln!(out, "  n{id}[\"{}\"]", label(short(s))).unwrap();
+            }
+        }
+        writeln!(
+            out,
+            "  n{} -->|{kind} L{}| n{}",
+            ids[f.from.as_str()],
+            f.line,
+            ids[f.to.as_str()]
+        )
+        .unwrap();
+    }
+    if omitted {
+        out.push_str("  %% UNKNOWN output or depth limit. Narrow focus.\n");
+    }
+    if graph
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error)
+    {
+        out.push_str("  %% UNKNOWN partial analysis. Inspect diagnostics.\n");
+    }
+    out.push_str("  %% Static syntax only. Runtime, implicit columns and completeness unknown.\n");
+    if out.len() > 16000 {
+        return Err("Trace exceeds 16 KB. Narrow focus.".into());
     }
     Ok(out)
 }

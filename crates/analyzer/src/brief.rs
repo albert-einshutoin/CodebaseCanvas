@@ -109,7 +109,102 @@ fn words(text: &str) -> Vec<(&str, bool)> {
     out
 }
 
+pub(crate) fn trace_view(question: &str, targets: &[String]) -> bool {
+    tracing(question)
+        && targets
+            .iter()
+            .any(|t| t.contains('.') || t.contains(" /") || !class_name(t))
+}
+fn tracing(question: &str) -> bool {
+    let q = question.to_ascii_lowercase();
+    [
+        "関数",
+        "呼び",
+        "呼ん",
+        "呼ぶ",
+        "呼ば",
+        "呼出",
+        "利用箇所",
+        "使用箇所",
+        "使って",
+        "使われ",
+        "引数の伝播",
+        "戻り値",
+        "逆引",
+        "メソッドを使",
+        "参照元",
+        "参照先",
+        "カラム",
+        "データベース",
+        "クエリ",
+        "フィールド",
+        "列名",
+        "列が",
+        "どの列",
+        "絞って",
+        "フィルター",
+        "検索条件",
+        "データ取得",
+        "格納",
+        "保存先",
+        "並べ替え",
+        "条件に",
+        "読み書き",
+        "絞り込",
+        "更新する",
+        "テーブル",
+        "フィルタ",
+        "マイグレーション",
+        "prisma",
+        "typeorm",
+        "active record",
+        "database",
+        "column",
+        "filter",
+        "where clause",
+        "query",
+        "sql ",
+        "order by",
+        "orderby",
+        "field",
+        "reads from",
+        "writes to",
+        "accesses",
+        "caller",
+        "callee",
+        "calls ",
+        "called ",
+        "call ",
+        "invok",
+        "invocation",
+        "return value",
+        "data flow",
+        "used by",
+        "function ",
+        "method use",
+        "method does",
+        "call?",
+        "calling",
+        "which class",
+        "uses ",
+        " use ",
+        "referenced",
+        "references ",
+        "operation",
+        "predicate",
+        "lookup",
+        "read or write",
+        "reader",
+        "writer",
+        "method is used",
+        "which methods",
+        "what methods",
+    ]
+    .iter()
+    .any(|t| q.contains(t))
+}
 pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
+    let trace = tracing(question);
     let mut targets = Vec::new();
     let mut words = words(question).into_iter().peekable();
     let mut pending = None;
@@ -172,9 +267,23 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
             if quoted && !symbol.is_ascii() && class_name(boundary(symbol).0) {
                 return Err("Quoted identifier requires an exact --focus selector.");
             }
-            if !symbol
-                .split(|c| !oxc_syntax::identifier::is_identifier_part(c))
-                .any(class_name)
+            let trace_target = trace
+                && (symbol.split_once('.').is_some_and(|(a, b)| {
+                    !a.is_empty()
+                        && !matches!(b, "ts" | "tsx" | "sql" | "rb" | "json" | "js" | "prisma")
+                        && !b.contains('.')
+                        && [a, b].iter().all(|part| {
+                            part.is_ascii() && oxc_syntax::identifier::is_identifier_name(part)
+                        })
+                }) || (token.ends_with("()")
+                    || quoted
+                        && symbol.chars().any(|c| c.is_ascii_uppercase())
+                        && symbol.starts_with(|c: char| c.is_ascii_lowercase()))
+                    && oxc_syntax::identifier::is_identifier_name(symbol));
+            if !trace_target
+                && !symbol
+                    .split(|c| !oxc_syntax::identifier::is_identifier_part(c))
+                    .any(class_name)
             {
                 if word.split('.').any(class_name) {
                     return Err("Unknown class boundary. Specify the exact class with --focus.");
@@ -338,7 +447,17 @@ pub fn run(root: &Path, focus: Option<&str>) -> Result<(), String> {
     if targets.is_empty() {
         return Err("Unknown target. Name a class or route or specify --focus.".into());
     }
-    let diagram = match fetch(root, &targets, "summary").map_err(|e| e.to_string())? {
+    let diagram = match fetch(
+        root,
+        &targets,
+        if trace_view(&question, &targets) {
+            "trace"
+        } else {
+            "summary"
+        },
+    )
+    .map_err(|e| e.to_string())?
+    {
         Lookup::Diagram(parts) => parts.join("\n"),
         Lookup::Unknown { detail, .. } => return Err(detail),
     };
