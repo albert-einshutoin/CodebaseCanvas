@@ -126,7 +126,9 @@ pub(crate) fn trace_view(question: &str, targets: &[String]) -> Option<&'static 
 fn trace_intent(question: &str) -> Option<&'static str> {
     let q = question.to_ascii_lowercase();
     let any = |terms: &[&str]| terms.iter().any(|t| q.contains(t));
-    if any(&[
+    // A question about direct uses can also describe excluded paths.
+    // Test path intent only in sentences that ask for those paths.
+    let paths = [
         "引数の伝播",
         "戻り値",
         "マイグレーション",
@@ -145,7 +147,48 @@ fn trace_intent(question: &str) -> Option<&'static str> {
         "end-to-end",
         "through to",
         "間接",
-    ]) {
+    ];
+    if q.split(['。', '？', '?', '!', '！', '\n', ';', '；'])
+        .any(|sentence| {
+            paths.iter().any(|term| {
+                sentence.match_indices(term).any(|(i, _)| {
+                    let (before, after) = sentence.split_at(i);
+                    // A Japanese list can span several commas. Stop at a
+                    // request verb so exclusions on the next clause stay local.
+                    let end = [
+                        "教えて",
+                        "見せて",
+                        "示して",
+                        "ください",
+                        "知りたい",
+                        "調べて",
+                        "調べたい",
+                        "追って",
+                        "出して",
+                        "確認して",
+                        "見たい",
+                    ]
+                    .iter()
+                    .filter_map(|verb| after.find(verb))
+                    .min()
+                    .unwrap_or(after.len());
+                    let prefix = before.rsplit([',', '.', '、']).next().unwrap_or_default();
+                    !["除いて", "除く", "対象外", "含めない", "不要"]
+                        .iter()
+                        .any(|t| after[..end].contains(t))
+                        && ![
+                            "excluding ",
+                            "exclude ",
+                            "ignore ",
+                            "do not include ",
+                            "without ",
+                        ]
+                        .iter()
+                        .any(|t| prefix.contains(t))
+                })
+            })
+        })
+    {
         return Some("trace");
     }
     // File restrictions and background text can name the ORM even in a

@@ -110,6 +110,7 @@ pub(crate) struct Trace {
     clients: BTreeSet<String>,
     written_clients: BTreeSet<String>,
     client_queries: Vec<ClientQuery>,
+    callback_sites: Vec<std::ops::Range<usize>>,
     instance_methods: BTreeSet<String>,
     same_owner: BTreeMap<String, BTreeMap<u32, Result<(), String>>>,
 }
@@ -323,6 +324,38 @@ impl Trace {
                 invalid.insert((f.from.clone(), f.to.clone()));
                 f.kind = Kind::Unknown;
                 f.note = format!("{} unresolved or ambiguous declaration", f.note);
+            }
+        }
+        // Validate client, method and column identities first. A written
+        // site in an arrow is not a direct hop from the containing method.
+        for range in self.callback_sites {
+            for f in &mut self.facts[range] {
+                let syntax = match f.kind {
+                    Kind::TypedCall => "call",
+                    Kind::Select
+                    | Kind::Order
+                    | Kind::Filter
+                    | Kind::Insert
+                    | Kind::Update
+                    | Kind::Write => "key",
+                    Kind::Unknown => {
+                        if f.note.starts_with("written ") {
+                            f.note.push_str(" nested arrow callback execution unknown");
+                        }
+                        continue;
+                    }
+                    _ => {
+                        f.kind = Kind::Unknown;
+                        f.to = "?".into();
+                        f.note = "nested arrow callback execution and flow unknown".into();
+                        continue;
+                    }
+                };
+                f.kind = Kind::Unknown;
+                f.note = format!(
+                    "written {syntax} {} nested arrow callback execution unknown",
+                    f.note
+                );
             }
         }
         self.facts.retain(|f| {

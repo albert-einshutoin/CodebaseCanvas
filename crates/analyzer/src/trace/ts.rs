@@ -1027,7 +1027,14 @@ impl Collector<'_> {
 
     fn direct(&mut self, c: &CallExpression<'_>) {
         let at = c.span.start;
-        if self.nested > 0 || c.optional {
+        // Only an arrow preserves the surrounding instance. Keep raw
+        // SQL, dynamic receivers and nested functions outside this scope.
+        let nested_receiver = self.nested > 0
+            && self.instance
+            && matches!(&c.callee,Expression::StaticMemberExpression(m)
+            if !m.optional && !matches!(m.property.name.as_str(),"query" | "$queryRawUnsafe" | "$executeRawUnsafe")
+            && access(&m.object).is_some_and(|s|s.starts_with("this.")));
+        if (self.nested > 0 && !nested_receiver) || c.optional {
             self.unknown(
                 at,
                 if self.nested > 0 {
@@ -1198,7 +1205,11 @@ impl Collector<'_> {
 }
 impl<'a> Visit<'a> for Collector<'_> {
     fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        let start = self.out.facts.len();
         self.direct(c);
+        if self.nested > 0 && start < self.out.facts.len() {
+            self.out.callback_sites.push(start..self.out.facts.len());
+        }
         let before = std::mem::take(&mut self.returning);
         walk::walk_call_expression(self, c);
         self.returning = before;
@@ -1214,7 +1225,9 @@ impl<'a> Visit<'a> for Collector<'_> {
     }
     fn visit_function(&mut self, f: &Function<'a>, flags: ScopeFlags) {
         self.nested += 1;
+        let before = std::mem::take(&mut self.instance);
         walk::walk_function(self, f, flags);
+        self.instance = before;
         self.nested -= 1;
     }
     fn visit_arrow_function_expression(&mut self, f: &ArrowFunctionExpression<'a>) {

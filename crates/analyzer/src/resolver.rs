@@ -1212,6 +1212,7 @@ fn project_sources(
     raw: &serde_json::Value,
     sources: &[String],
 ) -> std::collections::BTreeSet<String> {
+    let mut extension_trees = Vec::new();
     let mut excluded_suffixes = Vec::new();
     let mut excluded_children = Vec::new();
     // TypeScript may run on a case-insensitive host. Withhold ownership
@@ -1233,6 +1234,20 @@ fn project_sources(
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             {
                 excluded_suffixes.push(suffix.to_uppercase());
+                continue;
+            }
+            // Keep extension globs distinct from plain directory trees:
+            // src/**/*.ts does not claim sibling TSX sources.
+            if key == "include"
+                && let Some((parent, ext)) = path.rsplit_once("/**/*.")
+                && matches!(ext, "ts" | "tsx")
+                && !parent.is_empty()
+                && !parent.contains(['*', '?', '\\', '$'])
+                && Path::new(parent)
+                    .components()
+                    .all(|part| matches!(part, Component::CurDir | Component::Normal(_)))
+            {
+                extension_trees.push((normalized(&root.path().join(parent)), ext));
                 continue;
             }
             // TypeScript excludes matching child directories as well as files.
@@ -1282,6 +1297,9 @@ fn project_sources(
             let source = Path::new(file);
             let path = root.path().join(source);
             if !implicit
+                && !extension_trees.iter().any(|(dir, ext)| {
+                    path.starts_with(dir) && path.extension().is_some_and(|e| e == *ext)
+                })
                 && !included
                     .iter()
                     .any(|dir| path.starts_with(dir) && (dir.extension().is_none() || dir == &path))

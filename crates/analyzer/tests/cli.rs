@@ -1923,10 +1923,34 @@ import {UserService} from './user.service';
         ),
         (
             "UserService.find から呼び出す関数は？",
-            &["clean tools.ts:1", "call L6 import trim"][..],
+            &["clean tools.ts:1 arg1 value L1", "call L6 import trim"][..],
+        ),
+        (
+            "UserService.find のクエリのカラムを教えて。間接参照や変数経由は除いて。",
+            &["findUnique L7 where key L8", "User.email"][..],
+        ),
+        (
+            "Which function does UserService.find call? Exclude transitive calls.",
+            &["clean tools.ts:1 arg1 value L1", "call L6 import trim"][..],
+        ),
+        (
+            "Which function does UserService.find call, but exclude all transitive calls?",
+            &["clean tools.ts:1 arg1 value L1", "call L6 import trim"][..],
+        ),
+        (
+            "ApiController.list からDBまでの経路を教えて、マイグレーションは除いて。",
+            &["UserService.find", "users.email_address"][..],
+        ),
+        (
+            "ApiController.list がサービス経由で読むカラムは？",
+            &["UserService.find", "users.email_address"][..],
         ),
         (
             "Trace ApiController.list through to the database columns end to end",
+            &["UserService.find", "users.email_address"][..],
+        ),
+        (
+            "Trace ApiController.list through to the database columns end to end without changing files",
             &["UserService.find", "users.email_address"][..],
         ),
         (
@@ -2757,4 +2781,75 @@ fn trace_missing_solution_files_allow_only_unbound_spelling_and_local_gaps() {
             && !delegated.contains("WRITTEN"),
         "{delegated}"
     );
+}
+
+#[test]
+fn trace_reports_lexical_arrow_sites_without_promoting_callbacks() {
+    use codebasecanvas_analyzer::trace::{Kind, reach};
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"include":["src/**/*.ts"]}"#,
+    )
+    .unwrap();
+    fs::create_dir(repo.0.join("src")).unwrap();
+    let path = repo.0.to_str().unwrap();
+    fs::write(
+        repo.0.join("src/api.ts"),
+        r#"import { Column, Repository } from 'typeorm';
+class User { @Column() email: string }
+class Store { check() {} }
+class Api {
+ constructor(private users: Repository<User>, private store: Store) {}
+ run(){
+   register(() => {
+     this.users.update({email:'old'}, {email:'new'});
+     this.store.check();
+     this.users.query("SELECT price FROM items");
+   });
+   register(function(){ this.store.check(); register(() => this.store.check()); });
+ }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("other.ts"),
+        "import {Column} from 'typeorm'; class Other { @Column() name:string }",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("src/button.tsx"),
+        "import {Column} from 'typeorm'; class Button { @Column() label:string }",
+    )
+    .unwrap();
+    assert!(cli(&["analyze", path, "--trace"]).status.success());
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    assert!(
+        !facts
+            .iter()
+            .any(|f| f.kind == Kind::Column && f.file != "src/api.ts" || f.to == "items.price")
+    );
+    let owner = "src/api.ts::Api.run";
+    assert_eq!(reach(&facts, &[owner].into(), false, true).0.len(), 1);
+    for (key, sites) in [
+        ("src/api.ts::User.email", 2),
+        ("src/api.ts::Store.check", 1),
+    ] {
+        let subset: Vec<_> = facts
+            .iter()
+            .filter(|f| f.from == owner && f.to == key)
+            .collect();
+        assert_eq!(subset.len(), sites, "{facts:?}");
+        assert!(subset.iter().all(|f| f.kind == Kind::Unknown && !f.link()));
+        let result = cli(&["mermaid", path, "--view", "direct", "--focus", key]);
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            result.status.success()
+                && text.contains("Api.run src/api.ts:6")
+                && text.contains("UNKNOWN nested arrow callback execution")
+                && !text.contains("-->")
+                && !text.contains("UnsupportedConfig"),
+            "{text}"
+        );
+    }
 }

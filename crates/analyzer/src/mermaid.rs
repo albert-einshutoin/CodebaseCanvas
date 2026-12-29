@@ -1450,7 +1450,29 @@ fn direct_sites(
     }
     let mut declarations = HashMap::new();
     let mut classes = HashMap::new();
+    let mut parameters: HashMap<&str, Vec<_>> = HashMap::new();
     for f in facts {
+        if f.kind == Kind::Argument
+            && !short(&f.from).contains('.')
+            && symbols.contains(&f.from.as_str())
+            && let Some(name) = f
+                .note
+                .strip_prefix("parameter ")
+                .and_then(|p| p.split_ascii_whitespace().next())
+            && let Some(position) =
+                f.to.strip_prefix(&f.from)
+                    .and_then(|p| p.strip_prefix('#'))
+                    .and_then(|n| n.parse::<usize>().ok())
+        {
+            if position <= 3 {
+                parameters
+                    .entry(f.from.as_str())
+                    .or_default()
+                    .push((position, name, f.line));
+            } else {
+                omitted = true;
+            }
+        }
         if f.kind == Kind::Declare || f.kind == Kind::Column {
             if f.note == "class" {
                 classes.insert(f.from.as_str(), f.line);
@@ -1477,6 +1499,13 @@ fn direct_sites(
                 }
                 write!(title, " class L{line}").unwrap();
             }
+            if f.note == "function"
+                && let Some(params) = parameters.get(symbol)
+            {
+                for &(pos, name, line) in params {
+                    write!(title, " arg{pos} {} L{line}", label(name)).unwrap();
+                }
+            }
             if f.note == "interface field" || f.note == "property" {
                 write!(title, " {}", f.note).unwrap();
             }
@@ -1500,13 +1529,28 @@ fn direct_sites(
     if !written.is_empty() {
         // Comments cite two observations. Do not draw even a dotted edge.
         for f in written {
-            let note = f
-                .note
-                .trim_start_matches("written ")
-                .trim_end_matches(" UnsupportedConfig");
-            let note = label(note);
+            let written = f.note.trim_start_matches("written ");
+            let arrow = written.strip_suffix(" nested arrow callback execution unknown");
+            let statement = arrow.unwrap_or(written);
+            let inherited = statement.strip_suffix(" UnsupportedConfig");
+            let reason = match (inherited.is_some(), arrow.is_some()) {
+                (true, true) => {
+                    "nested arrow execution and import binding UnsupportedConfig and project ownership"
+                }
+                (false, true) => "nested arrow callback execution",
+                (true, false) => "import binding UnsupportedConfig and project ownership",
+                (false, false) => "unverified syntax",
+            };
+            let note = label(inherited.unwrap_or(statement));
             omitted |= note.contains("...");
-            writeln!(out, "  %% WRITTEN n{} L{} {note} matching declaration n{} UNKNOWN import binding UnsupportedConfig and project ownership",ids[f.from.as_str()],f.line,ids[f.to.as_str()]).unwrap();
+            writeln!(
+                out,
+                "  %% WRITTEN n{} L{} {note} matching declaration n{} UNKNOWN {reason}",
+                ids[f.from.as_str()],
+                f.line,
+                ids[f.to.as_str()]
+            )
+            .unwrap();
         }
     } else if links.is_empty() && roots.iter().all(|s| classes.contains_key(s)) {
         out.push_str("  %% Class scope. Use Class.method for sites.\n");
