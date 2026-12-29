@@ -1216,6 +1216,11 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>, view: &str) -> Result<St
     {
         keys.remove(query);
     }
+    // A field and a DTO can have the same name. Show the separate
+    // declarations for direct lookups without choosing a traversal root.
+    if view == "direct" && !query.contains(" /") && (2..=4).contains(&keys.len()) {
+        return direct_sites(graph, facts, &keys, view);
+    }
     if keys.len() > 1 {
         return Err(Failure {
             reason: "ambiguous",
@@ -1250,7 +1255,7 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>, view: &str) -> Result<St
         return Ok(out);
     };
     if view != "trace" {
-        return direct_sites(graph, facts, root, view);
+        return direct_sites(graph, facts, &keys, view);
     }
     let (forward, more_a) = reach(facts, &keys, false, true);
     let (back, more_b) = reach(facts, &keys, true, true);
@@ -1383,20 +1388,28 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>, view: &str) -> Result<St
 fn direct_sites(
     graph: &SystemGraph,
     facts: &[codebasecanvas_analyzer::trace::Fact],
-    root: &str,
+    roots: &std::collections::BTreeSet<&str>,
     view: &str,
 ) -> Result<String, Failure> {
     use codebasecanvas_analyzer::trace::{Kind, short};
     let mut links = Vec::new();
-    let mut symbols = vec![root];
+    let mut symbols: Vec<_> = roots.iter().copied().collect();
+    let mut written = Vec::new();
     let mut gaps = Vec::new();
     let mut omitted = false;
-    for f in facts.iter().filter(|f| f.from == root || f.to == root) {
-        if f.kind == Kind::Unknown {
+    for f in facts
+        .iter()
+        .filter(|f| roots.contains(f.from.as_str()) || roots.contains(f.to.as_str()))
+    {
+        if f.kind == Kind::Unknown && !f.note.starts_with("written ") {
             gaps.push(f);
             continue;
         }
         let relevant = match f.kind {
+            Kind::Unknown => {
+                (f.note.starts_with("written call ") && view != "columns")
+                    || (f.note.starts_with("written key ") && view != "calls")
+            }
             Kind::Call | Kind::TypedCall => view != "columns",
             Kind::Select
             | Kind::Order
@@ -1411,21 +1424,30 @@ fn direct_sites(
         if !relevant {
             continue;
         }
-        let other = if f.from == root {
+        let other = if roots.contains(f.from.as_str()) {
             f.to.as_str()
         } else {
             f.from.as_str()
         };
-        if links.len() >= MAX_EDGES || (!symbols.contains(&other) && symbols.len() == MAX_NODES) {
+        if links.len() + written.len() >= MAX_EDGES
+            || (!symbols.contains(&other) && symbols.len() == MAX_NODES)
+        {
             omitted = true;
             continue;
         }
         if !symbols.contains(&other) {
             symbols.push(other);
         }
-        links.push(f);
+        if f.kind == Kind::Unknown {
+            written.push(f);
+        } else {
+            links.push(f);
+        }
     }
     let mut out = String::from("flowchart LR\n");
+    if roots.len() > 1 {
+        out.push_str("  %% UNKNOWN ambiguous selector. Separate matches. Qualify by path before traversal.\n");
+    }
     let mut declarations = HashMap::new();
     let mut classes = HashMap::new();
     for f in facts {
@@ -1455,6 +1477,12 @@ fn direct_sites(
                 }
                 write!(title, " class L{line}").unwrap();
             }
+            if f.note == "interface field" || f.note == "property" {
+                write!(title, " {}", f.note).unwrap();
+            }
+            if f.note.starts_with("property with ") {
+                write!(title, " {} UNKNOWN decorator binding", label(&f.note)).unwrap();
+            }
             if f.kind == Kind::Column {
                 write!(title, " {}", label(&f.note)).unwrap();
                 if f.candidate && f.to != short(symbol) {
@@ -1469,7 +1497,18 @@ fn direct_sites(
         }
         writeln!(out, "  n{id}[\"{title}\"]").unwrap();
     }
-    if links.is_empty() && classes.contains_key(root) {
+    if !written.is_empty() {
+        // Comments cite two observations. Do not draw even a dotted edge.
+        for f in written {
+            let note = f
+                .note
+                .trim_start_matches("written ")
+                .trim_end_matches(" UnsupportedConfig");
+            let note = label(note);
+            omitted |= note.contains("...");
+            writeln!(out, "  %% WRITTEN n{} L{} {note} matching declaration n{} UNKNOWN import binding UnsupportedConfig and project ownership",ids[f.from.as_str()],f.line,ids[f.to.as_str()]).unwrap();
+        }
+    } else if links.is_empty() && roots.iter().all(|s| classes.contains_key(s)) {
         out.push_str("  %% Class scope. Use Class.method for sites.\n");
     } else if links.is_empty() {
         writeln!(
@@ -1501,7 +1540,8 @@ fn direct_sites(
         .unwrap();
     }
     for f in gaps.iter().take(MAX_NOTES) {
-        let site = if f.from == root
+        let site = if roots.len() == 1
+            && roots.contains(f.from.as_str())
             && declarations
                 .get(f.from.as_str())
                 .is_some_and(|d| d.is_some_and(|d| d.file == f.file))

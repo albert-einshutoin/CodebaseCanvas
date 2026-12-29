@@ -143,7 +143,7 @@ function TracePanel({ facts }: { facts: TraceFact[] }) {
     return facts.filter(f => {
       if (gaps && f.kind !== 'unknown') return false;
       if (focus) {
-        if (f.kind === 'unknown') return f.from === focus;
+        if (f.kind === 'unknown') return f.from === focus || (direction !== 'outgoing' && f.to === focus);
         return (direction !== 'incoming' && f.from === focus) || (direction !== 'outgoing' && f.to === focus);
       }
       return !search || [f.from, f.to, f.file, f.kind, f.note].some(s => s.toLowerCase().includes(search));
@@ -158,7 +158,7 @@ function TracePanel({ facts }: { facts: TraceFact[] }) {
   }
   return <details className="declarations trace-panel" open>
     <summary>Calls and columns · {facts.length} observations</summary>
-    <p>Follow a symbol to see its direct callers, query fields and mappings. Lines cite static syntax. Runtime dispatch and implicit fields remain unknown.</p>
+    <p>Follow a symbol to see its direct callers, query fields and mappings. Lines cite static syntax. UNKNOWN entries explain gaps and unverified matches. Runtime dispatch and implicit fields remain unknown.</p>
     <div className="catalog-controls">
       <label>Find a method or column <input type="search" value={query} placeholder="User.email, findOne, file…"
         onChange={e => { setQuery(e.target.value); setFocus(''); setLimit(40); }} /></label>

@@ -69,7 +69,15 @@ pub(super) fn collect(out: &mut Trace, resolver: &ImportResolver, file: &str, sr
             _ => statement.as_declaration(),
         };
         match decl {
-            Some(Declaration::ClassDeclaration(c)) => visitor.class(c),
+            Some(Declaration::ClassDeclaration(c)) => {
+                if exported && let Some(id) = &c.id {
+                    visitor
+                        .out
+                        .exported_classes
+                        .insert(format!("{file}::{}", id.name));
+                }
+                visitor.class(c)
+            }
             Some(Declaration::FunctionDeclaration(f)) => visitor.function(f, exported),
             Some(Declaration::VariableDeclaration(v)) => {
                 for item in &v.declarations {
@@ -127,8 +135,11 @@ struct Binding {
     ty: String,
     target: Option<String>,
     reason: String,
+    written_type: Option<String>,
     entity: Option<String>,
+    written_repo: bool,
     client: bool,
+    written_client: bool,
     sql: bool,
     line: u64,
 }
@@ -260,6 +271,22 @@ impl Collector<'_> {
             .as_ref()?;
         Some((format!("{target}::{}", binding.exported_name), true))
     }
+    fn written_export(&self, id: &IdentifierReference<'_>) -> Option<String> {
+        let r = self.resolver.at_reference(self.file, id.span.start)?;
+        Some(format!(
+            "{}::{}",
+            r.written_module.as_ref()?,
+            self.resolver.import_for(r).exported_name
+        ))
+    }
+    fn written_import(&self, id: &IdentifierReference<'_>, module: &str, name: &str) -> bool {
+        self.resolver
+            .at_reference(self.file, id.span.start)
+            .is_some_and(|r| {
+                let imp = self.resolver.import_for(r);
+                r.inherited_syntax && imp.specifier == module && imp.exported_name == name
+            })
+    }
     fn origin(&self, id: &IdentifierReference<'_>, module: &str, name: &str) -> bool {
         self.resolver
             .at_reference(self.file, id.span.start)
@@ -320,10 +347,12 @@ impl Collector<'_> {
         let class = id.name.as_str();
         let full = format!("{}::{class}", self.file);
         self.add(id.span.start, Kind::Declare, &full, &full, "class");
-        if let Some(Expression::Identifier(base)) = c.heritage.as_ref().map(|h| &h.expression)
-            && self.origin(base, "@prisma/client", "PrismaClient")
-        {
-            self.out.clients.insert(full.clone());
+        if let Some(Expression::Identifier(base)) = c.heritage.as_ref().map(|h| &h.expression) {
+            if self.origin(base, "@prisma/client", "PrismaClient") {
+                self.out.clients.insert(full.clone());
+            } else if self.written_import(base, "@prisma/client", "PrismaClient") {
+                self.out.written_clients.insert(full.clone());
+            }
         }
         self.bindings.clear();
         let constructors = crate::nestjs_di::constructors(c);
@@ -340,26 +369,34 @@ impl Collector<'_> {
                 };
                 let Some(t) = type_ref(ty) else { continue };
                 let mut entity = None;
-                if self.origin(t, "typeorm", "Repository")
+                let mut written_repo = self.written_import(t, "typeorm", "Repository");
+                if (written_repo || self.origin(t, "typeorm", "Repository"))
                     && let TSType::TSTypeReference(r) = ty
                     && let Some(params) = &r.type_arguments
                     && let [first] = params.params.as_slice()
                     && let Some(model) = type_ref(first)
                 {
-                    entity = self.refer(model).map(|p| p.0);
+                    entity = self.refer(model).map(|p| p.0).or_else(|| {
+                        let candidate = self.written_export(model);
+                        written_repo |= candidate.is_some();
+                        candidate
+                    });
                 }
                 for d in &p.decorators {
                     if let Expression::CallExpression(call) = &d.expression
-                        && crate::source_index::typeorm_origin(
-                            self.resolver,
-                            self.file,
-                            &call.callee,
-                            "InjectRepository",
-                        )
+                        && let Expression::Identifier(inject) = &call.callee
+                        && (self.origin(inject, "@nestjs/typeorm", "InjectRepository")
+                            || self.written_import(inject, "@nestjs/typeorm", "InjectRepository"))
                         && let [arg] = call.arguments.as_slice()
                         && let Some(Expression::Identifier(e)) = arg.as_expression()
                     {
-                        let token = self.refer(e).map(|p| p.0);
+                        written_repo |=
+                            self.written_import(inject, "@nestjs/typeorm", "InjectRepository");
+                        let token = self.refer(e).map(|p| p.0).or_else(|| {
+                            let candidate = self.written_export(e);
+                            written_repo |= candidate.is_some();
+                            candidate
+                        });
                         if entity.is_some() && entity != token {
                             entity = None;
                             self.out.unknown(
@@ -380,7 +417,10 @@ impl Collector<'_> {
                         target: self.refer(t).map(|p| p.0),
                         reason: self.unresolved(t),
                         client: self.origin(t, "@prisma/client", "PrismaClient"),
-                        sql: entity.is_some()
+                        written_client: self.written_import(t, "@prisma/client", "PrismaClient"),
+                        written_type: self.written_export(t),
+                        written_repo,
+                        sql: (entity.is_some() && !written_repo)
                             || self.origin(t, "typeorm", "DataSource")
                             || self.origin(t, "typeorm", "EntityManager"),
                         entity,
@@ -425,7 +465,7 @@ impl Collector<'_> {
                     let Some(name) = key(&p.key) else { continue };
                     let field = format!("{full}.{name}");
                     let at = p.key.span().start;
-                    let col = [
+                    const COLUMN_DECORATORS: &[&str] = &[
                         "Column",
                         "PrimaryColumn",
                         "PrimaryGeneratedColumn",
@@ -433,9 +473,10 @@ impl Collector<'_> {
                         "CreateDateColumn",
                         "DeleteDateColumn",
                         "VersionColumn",
-                    ]
-                    .iter()
-                    .find_map(|kind| self.decorator(&p.decorators, kind).map(|d| (*kind, d)));
+                    ];
+                    let col = COLUMN_DECORATORS
+                        .iter()
+                        .find_map(|kind| self.decorator(&p.decorators, kind).map(|d| (*kind, d)));
                     if let Some((kind, call)) = col {
                         let column = self.orm_name(call, false);
                         let mapping = match (&physical, &column) {
@@ -457,6 +498,33 @@ impl Collector<'_> {
                                 "physical name depends on TypeORM naming strategy",
                             );
                         }
+                    } else if let Some(kind) = p.decorators.iter().find_map(|d| {
+                        let Expression::CallExpression(c) = &d.expression else {
+                            return None;
+                        };
+                        let Expression::Identifier(id) = &c.callee else {
+                            return None;
+                        };
+                        let r = self.resolver.at_reference(self.file, id.span.start)?;
+                        let name = self.resolver.import_for(r).exported_name.as_str();
+                        (!c.optional
+                            && COLUMN_DECORATORS.contains(&name)
+                            && self.written_import(id, "typeorm", name))
+                        .then(|| name.to_owned())
+                    }) {
+                        self.add(
+                            at,
+                            Kind::Declare,
+                            &field,
+                            &field,
+                            &format!("property with {kind} syntax"),
+                        );
+                        self.out.unknown(
+                            self.file,
+                            self.lines.at(at),
+                            &field,
+                            "UnsupportedConfig TypeORM decorator origin and mapping unknown",
+                        );
                     } else if let Some(rel) = ["OneToOne", "OneToMany", "ManyToOne", "ManyToMany"]
                         .into_iter()
                         .find(|k| self.decorator(&p.decorators, k).is_some())
@@ -664,10 +732,9 @@ impl Collector<'_> {
         let Some(binding) = self.bindings.get(param) else {
             return false;
         };
-        if matches!(
-            op,
-            "query" | "$queryRawUnsafe" | "$executeRawUnsafe" | "execute"
-        ) {
+        if matches!(op, "query" | "$queryRawUnsafe" | "$executeRawUnsafe")
+            && (binding.sql || binding.client)
+        {
             if !(delegate.is_none()
                 && ((op == "query" && binding.sql)
                     || (binding.client && matches!(op, "$executeRawUnsafe" | "$queryRawUnsafe"))))
@@ -691,10 +758,20 @@ impl Collector<'_> {
             }
             return true;
         }
-        let prisma = delegate.is_some() && (binding.client || binding.target.is_some());
+        let prisma = delegate.is_some()
+            && (binding.client
+                || binding.written_client
+                || binding.target.is_some()
+                || binding.written_type.is_some());
         let start = self.out.facts.len();
-        let requires_client = prisma && !binding.client;
-        let client = binding.target.clone();
+        let requires_client = prisma && !binding.client && !binding.written_client;
+        let direct_unverified = prisma && binding.written_client;
+        let client = binding
+            .target
+            .clone()
+            .or_else(|| binding.written_type.clone());
+        let written_repo = binding.written_repo;
+        let unresolved_import = binding.written_type.is_some();
         let model = if prisma {
             let name = delegate.unwrap();
             let mut matched = self.out.models.iter().filter(|model| {
@@ -840,10 +917,15 @@ impl Collector<'_> {
             self.out
                 .add(self.file, line, Kind::Delete, &self.owner, &model, op);
         }
+        let range = start..self.out.facts.len();
         if requires_client {
-            self.out
-                .client_queries
-                .push((start..self.out.facts.len(), client));
+            self.out.client_queries.push(super::ClientQuery {
+                range,
+                client,
+                unresolved_import,
+            });
+        } else if direct_unverified || (!prisma && written_repo) {
+            super::unverified_query(&mut self.out.facts[range], true);
         }
         true
     }
@@ -959,6 +1041,17 @@ impl Collector<'_> {
         let (target, description) = match &c.callee {
             Expression::Identifier(id) => {
                 let Some((target, imported)) = self.refer(id) else {
+                    if let Some(target) = self.written_export(id) {
+                        self.out.add(
+                            self.file,
+                            self.lines.at(at),
+                            Kind::Unknown,
+                            &self.owner,
+                            &target,
+                            &format!("written call import {} UnsupportedConfig", id.name),
+                        );
+                        return;
+                    }
                     self.unknown(
                         at,
                         &format!(
@@ -1025,6 +1118,12 @@ impl Collector<'_> {
                         &format!("receiver {name} type {} runtime binding unknown", b.ty),
                     );
                     let Some(class) = &b.target else {
+                        if let Some(class) = &b.written_type {
+                            self.out.add(self.file,self.lines.at(at),Kind::Unknown,&self.owner,
+                                &format!("{class}.{}",m.property.name),
+                                &format!("written call {receiver}.{} constructor type {} L{} UnsupportedConfig",m.property.name,b.ty,b.line));
+                            return;
+                        }
                         self.unknown(
                             at,
                             &format!(

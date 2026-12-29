@@ -338,6 +338,9 @@ test('trace follows a column back to its consumer and exposes uncertainty', asyn
       "    return this.db.user.findUnique({where: {id, ...options}});",
       "  }",
       "}",
+      "class Unverified { constructor(private client: Users) {}",
+      "  search() { this.client.user.findUnique({where: {id: 1}}); }",
+      "}",
       "class Api { constructor(private users: Users) {}",
       "  get(id: number) { return this.users.read(id, {}); }",
       "}",
@@ -351,6 +354,13 @@ test('trace follows a column back to its consumer and exposes uncertainty', asyn
   const panel = page.locator('.trace-panel');
   await panel.getByRole('searchbox').fill('User.id');
   const lookup = panel.locator('li').filter({ hasText: 'findUnique L5 where' });
+  await lookup.getByRole('button', { name: 'schema.prisma::User.id', exact: true }).click();
+  await panel.getByLabel('Unknown only').check();
+  const uncertain = panel.locator('li').filter({ hasText: 'Unverified target schema.prisma::User.id' });
+  await expect(uncertain).toContainText('unverified Prisma client origin');
+  await expect(uncertain).toContainText('UNKNOWN');
+  await expect(uncertain).not.toContainText('→');
+  await panel.getByLabel('Unknown only').uncheck();
   await lookup.getByRole('button', { name: 'user.ts::Users.read', exact: true }).click();
   await panel.getByLabel('Direction').selectOption('incoming');
   await expect(panel.getByText('user.ts::Api.get', { exact: true }).first()).toBeVisible();

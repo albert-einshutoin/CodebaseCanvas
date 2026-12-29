@@ -802,7 +802,11 @@ fn record_trace(
                 K::Column,
                 &key,
                 &format!("{table}.{column}"),
-                &format!("Prisma {category} {ty}{flags}"),
+                &format!(
+                    "Prisma {category} {}{flags}",
+                    ty.strip_suffix("[]")
+                        .map_or_else(|| ty.to_owned(), |t| format!("{t} list"))
+                ),
             );
         }
     }

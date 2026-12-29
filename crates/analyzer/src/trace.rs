@@ -69,15 +69,47 @@ pub(crate) fn ident(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+// The key and its location are literal even when an ORM import cannot
+// be resolved. Withhold every link in the query, including value flow.
+fn unverified_query(facts: &mut [Fact], written: bool) {
+    for f in facts {
+        if f.kind == Kind::Unknown {
+            continue;
+        }
+        let key = matches!(
+            f.kind,
+            Kind::Select | Kind::Order | Kind::Filter | Kind::Insert | Kind::Update | Kind::Write
+        );
+        if written && key {
+            f.note = format!("written key {} UnsupportedConfig", f.note);
+        } else if written {
+            f.to = "?".into();
+            f.note = format!("{} UnsupportedConfig ORM origin unknown", f.note);
+        } else {
+            f.note = format!("{} unverified Prisma client origin", f.note);
+        }
+        f.kind = Kind::Unknown;
+        f.candidate = false;
+    }
+}
+
+struct ClientQuery {
+    range: std::ops::Range<usize>,
+    client: Option<String>,
+    unresolved_import: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Trace {
     facts: Vec<Fact>,
     files: Vec<FileDigest>,
     pub(crate) models: BTreeSet<String>,
     exports: BTreeSet<String>,
+    exported_classes: BTreeSet<String>,
     pub(crate) schema: Option<String>,
     clients: BTreeSet<String>,
-    client_queries: Vec<(std::ops::Range<usize>, Option<String>)>,
+    written_clients: BTreeSet<String>,
+    client_queries: Vec<ClientQuery>,
     instance_methods: BTreeSet<String>,
     same_owner: BTreeMap<String, BTreeMap<u32, Result<(), String>>>,
 }
@@ -209,18 +241,57 @@ impl Trace {
                 *physical.entry(f.to.clone()).or_insert(0) += 1;
             }
         }
-        for (range, client) in self.client_queries {
-            if client.is_none_or(|key| !self.clients.contains(&key)) {
-                for f in &mut self.facts[range] {
-                    if f.kind != Kind::Unknown {
-                        f.kind = Kind::Unknown;
-                        f.note = format!("{} unverified Prisma client origin", f.note);
-                    }
-                }
+        for q in self.client_queries {
+            let verified = q
+                .client
+                .as_ref()
+                .is_some_and(|key| self.clients.contains(key));
+            if q.unresolved_import || !verified {
+                let written = q.client.as_ref().is_some_and(|key| {
+                    (verified || self.written_clients.contains(key))
+                        && declared.get(key) == Some(&1)
+                        && (!q.unresolved_import || self.exported_classes.contains(key))
+                });
+                unverified_query(&mut self.facts[q.range], written);
             }
         }
+        let written_fields: BTreeSet<_> = self
+            .facts
+            .iter()
+            .filter(|f| f.kind == Kind::Declare && f.note.starts_with("property with "))
+            .map(|f| f.from.clone())
+            .collect();
         let mut invalid = BTreeSet::new();
         for f in &mut self.facts {
+            if f.kind == Kind::Unknown && f.note.starts_with("written ") {
+                let found = if f.note.starts_with("written call ") {
+                    declared.get(&f.to) == Some(&1)
+                        && if f.note.starts_with("written call import ") {
+                            self.exports.contains(&f.to)
+                        } else {
+                            self.instance_methods.contains(&f.to)
+                                && f.to.rsplit_once('.').is_some_and(|(class, _)| {
+                                    self.exported_classes.contains(class)
+                                        && declared.get(class) == Some(&1)
+                                })
+                        }
+                } else {
+                    (columns.get(&f.to) == Some(&1)
+                        || (declared.get(&f.to) == Some(&1) && written_fields.contains(&f.to)))
+                        && (f.to.contains(".prisma::")
+                            || f.to.rsplit_once('.').is_some_and(|(class, _)| {
+                                declared.get(class) == Some(&1)
+                                    && (self.exported_classes.contains(class)
+                                        || class
+                                            .split_once("::")
+                                            .is_some_and(|(file, _)| file == f.file))
+                            }))
+                };
+                if !found || declared.get(&f.from) != Some(&1) {
+                    f.to = "?".into();
+                    f.note = "UnsupportedConfig and missing or ambiguous declaration".into();
+                }
+            }
             let column_access = matches!(
                 f.kind,
                 Kind::Select
@@ -270,6 +341,10 @@ impl Trace {
         for f in &mut self.facts {
             if f.kind == Kind::Unknown {
                 f.candidate = false;
+                // Resolution can append a diagnostic after the initial size check.
+                if f.note.len() > 1024 {
+                    f.note = "unresolved reference with oversized diagnostic".into();
+                }
             }
         }
         index.files.append(&mut self.files);
