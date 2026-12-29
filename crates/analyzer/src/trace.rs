@@ -318,7 +318,16 @@ pub(crate) fn connect(graph: &mut SystemGraph) -> Result<(), String> {
     // Stable order keeps written key order for keys on one line. Sorting by
     // the destination symbol would turn that order into alphabetical order.
     facts.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
-    facts.dedup();
+    let mut line = BTreeSet::<Fact>::new();
+    facts.retain(|f| {
+        if line
+            .first()
+            .is_some_and(|prev| prev.line != f.line || prev.file != f.file)
+        {
+            line.clear();
+        }
+        line.insert(f.clone())
+    });
     graph.validate()
 }
 

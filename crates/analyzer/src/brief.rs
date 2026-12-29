@@ -141,6 +141,9 @@ fn trace_intent(question: &str) -> Option<&'static str> {
         "lineage",
         "migration",
         "call chain",
+        "end to end",
+        "end-to-end",
+        "through to",
         "間接",
     ]) {
         return Some("trace");

@@ -1926,6 +1926,10 @@ import {UserService} from './user.service';
             &["clean tools.ts:1", "call L6 import trim"][..],
         ),
         (
+            "Trace ApiController.list through to the database columns end to end",
+            &["UserService.find", "users.email_address"][..],
+        ),
+        (
             "GET /users からDBのカラムまでの経路は？",
             &[
                 "ApiController.list",
@@ -2407,7 +2411,11 @@ fn trace_direct_keeps_source_order_for_multiple_keys_on_the_same_line() {
 class Users {
  constructor(private client:PrismaClient){}
  read(){return this.client.user.findMany({where:{zone:"x", account:"y"}})}
-}"#,
+}
+function f(){}
+function g(){}
+function run(){ f(); g(); f(); }
+"#,
     )
     .unwrap();
     let result = cli(&[
@@ -2425,4 +2433,6 @@ class Users {
         "{diagram}"
     );
     assert_eq!(diagram.matches("findMany L4 where key L4").count(), 2);
+    let calls = trace_diagram(&repo, "run");
+    assert_eq!(calls.matches("Call run to f").count(), 1, "{calls}");
 }
