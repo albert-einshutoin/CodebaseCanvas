@@ -7,15 +7,53 @@ pub struct Repository {
     directory: std::fs::File,
 }
 
+#[cfg(unix)]
+fn hook_path(client: &str) -> Result<(&'static str, &'static str), String> {
+    match client {
+        "codex" => Ok((".codex", "hooks.json")),
+        "claude" => Ok((".claude", "settings.local.json")),
+        _ => Err("Invalid client".into()),
+    }
+}
+
 impl Repository {
+    #[cfg(unix)]
+    pub fn read_hook(&self, client: &str) -> Result<Option<Vec<u8>>, String> {
+        use rustix::{
+            fs::{Mode, OFlags, openat},
+            io::Errno,
+        };
+        use std::io::Read;
+        self.root.verify_directory(&self.directory)?;
+        let (dir, name) = hook_path(client)?;
+        let directory = match openat(&self.directory, dir, unix::DIR_FLAGS, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(_) => return Err(format!("Cannot safely open {dir}")),
+        };
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let file = match openat(directory, name, flags, Mode::empty()) {
+            Ok(fd) => std::fs::File::from(fd),
+            Err(Errno::NOENT) => return Ok(None),
+            Err(_) => return Err(format!("Cannot safely open {dir}/{name}")),
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(format!("Expected a regular file at {dir}/{name}"));
+        }
+        let mut bytes = Vec::new();
+        file.take(262145)
+            .read_to_end(&mut bytes)
+            .map_err(|_| format!("Cannot read {dir}/{name}"))?;
+        if bytes.len() > 262144 {
+            return Err(format!("Settings exceed 256 KiB at {dir}/{name}"));
+        }
+        Ok(Some(bytes))
+    }
+
     #[cfg(unix)]
     pub fn create_hook(&self, client: &str, config: &[u8]) -> Result<(), String> {
         use std::io::Write;
-        let (dir, name) = match client {
-            "codex" => (".codex", "hooks.json"),
-            "claude" => (".claude", "settings.local.json"),
-            _ => return Err("Invalid client".into()),
-        };
+        let (dir, name) = hook_path(client)?;
         self.root.verify_directory(&self.directory)?;
         unix::publish(&self.directory, dir, name, |file| file.write_all(config))
             .map_err(|e| format!("Cannot create {dir}/{name}: {e}. Existing settings are never replaced. Run init without --write to inspect the hook."))?;

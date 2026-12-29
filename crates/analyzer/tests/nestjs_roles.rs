@@ -208,6 +208,8 @@ fn unresolved_config_and_snapshot_stay_fail_closed() {
         r#"{"compilerOptions":{"baseUrl":"."}}"#,
     )
     .unwrap();
+    assert_eq!(kind(&graph(&repo.resolver(), true), "A"), NodeKind::Service);
+    fs::create_dir(repo.0.join("@nestjs")).unwrap();
     let r = repo.resolver();
     fs::write(repo.0.join("main.ts"), "class Changed {}").unwrap();
     let g = graph(&r, true);

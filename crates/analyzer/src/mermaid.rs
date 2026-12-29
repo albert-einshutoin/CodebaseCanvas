@@ -146,6 +146,14 @@ struct Coverage {
     errors: usize,
 }
 
+fn observation(d: &Diagnostic) -> String {
+    if d.message.starts_with("Observed ") {
+        format!(" / {}", label(&d.message))
+    } else {
+        String::new()
+    }
+}
+
 // Count attributed diagnostics independently of the display budget. A file
 // warning can affect resolution without being attributable to this symbol.
 fn gaps(
@@ -171,7 +179,12 @@ fn gaps(
         if count <= 4 {
             // Group only consecutive rows with the same scope, code and raw
             // file. Escaped or shortened display paths may collide.
-            let key = (scope.to_owned(), d.code.clone(), d.file.clone());
+            let key = (
+                scope.to_owned(),
+                d.code.clone(),
+                d.file.clone(),
+                observation(d),
+            );
             if previous.as_ref() == Some(&key)
                 && let Some(line) = d.line
             {
@@ -185,6 +198,7 @@ fn gaps(
                     location(d.file.as_deref(), d.line)
                 )
                 .unwrap();
+                notes.push_str(&key.3);
             }
             previous = Some(key);
             if let Some(skipped) = d.skipped_count {
@@ -235,6 +249,12 @@ fn gaps(
     if graph.diagnostics.iter().any(|d| d.code == RAILS_UNKNOWN) {
         snapshot.push_str(" / Rails routes not analyzed");
     }
+    if graph.diagnostics.iter().any(|d| {
+        d.code == "TS_IMPORT_BOUNDARYVIOLATION" && d.file.as_deref() == Some("tsconfig.json")
+    }) {
+        snapshot
+            .push_str(" / TS_IMPORT_BOUNDARYVIOLATION tsconfig.json / root config only / referenced projects unverified");
+    }
     let failures = graph
         .diagnostics
         .iter()
@@ -267,8 +287,67 @@ fn gaps(
     }
 }
 
+fn catalog(graph: &SystemGraph, focus: Option<&str>) -> Result<String, Failure> {
+    use codebasecanvas_analyzer::catalog::Kind;
+    let facts = graph
+        .metadata
+        .source_index
+        .as_ref()
+        .and_then(|i| i.catalog.as_ref())
+        .ok_or("Catalog not loaded. Request refresh or restart with catalog first.")?;
+    let hits: Vec<_> = facts
+        .iter()
+        .filter(|f| {
+            focus.is_none_or(|q| q == f.file || q == f.name || Some(q) == f.target.as_deref())
+        })
+        .collect();
+    if hits.is_empty() {
+        return Err("Unknown: no catalog match. Use an exact file, declaration or route. Unsupported syntax may be present.".into());
+    }
+    let mut out = String::from(
+        "flowchart LR\n  %% Syntax and file conventions only. No runtime verification or inferred bindings.\n",
+    );
+    let mut shown = 0;
+    for fact in &hits {
+        let target = fact
+            .target
+            .as_deref()
+            .map(|s| format!(" / {}", label(s)))
+            .unwrap_or_default();
+        let row = format!(
+            "  n{shown}[\"{:?} / {}{target} / {}:{}\"]\n",
+            fact.kind,
+            label(&fact.name),
+            label(&fact.file),
+            fact.line
+        );
+        if shown == MAX_NODES || out.len() + row.len() > 15700 {
+            break;
+        }
+        out.push_str(&row);
+        shown += 1;
+    }
+    writeln!(
+        out,
+        "  %% matches {} / omitted {} / UNKNOWN syntax in snapshot {} / graph errors {}",
+        hits.len(),
+        hits.len() - shown,
+        facts.iter().filter(|f| f.kind == Kind::Unknown).count(),
+        graph
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count()
+    )
+    .unwrap();
+    Ok(out)
+}
+
 pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<String, Failure> {
     let graph = &snapshot.analysis.graph;
+    if view == "catalog" {
+        return catalog(graph, focus);
+    }
     let unavailable = |mut failure: Failure| {
         let mut message = format!("Unknown: {}", failure.message);
         if graph.diagnostics.iter().any(|d| d.code == RAILS_UNKNOWN) {
@@ -303,7 +382,7 @@ pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<St
         .map_err(unavailable)?;
     let nodes: HashMap<_, _> = graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let coverage = gaps(graph, root, &nodes);
-    if view == "impact" && root.is_none() {
+    if matches!(view, "impact" | "transitive") && root.is_none() {
         return Err("Impact requires a focus".into());
     }
     if view == "summary"
@@ -318,7 +397,15 @@ pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<St
     let mut selected = Vec::<&str>::new();
     let mut related = HashSet::new();
     let mut candidates = Vec::new();
-    if let Some(root) = root {
+    let mut depth_limit = false;
+    if let Some(root) = root
+        && view == "transitive"
+    {
+        selected.push(root.id.as_str());
+        let result = crate::impact::incoming(graph, std::iter::once(root.id.as_str()));
+        candidates = result.edges;
+        depth_limit = result.truncated;
+    } else if let Some(root) = root {
         selected.push(root.id.as_str());
         // One hop plus explicit registration evidence for imported modules and requested tokens.
         for e in &graph.edges {
@@ -362,6 +449,9 @@ pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<St
     let mut links = String::new();
     let mut emitted = 0;
     for (_, e) in &candidates {
+        if view == "transitive" && !selected.contains(&e.to.as_str()) {
+            continue;
+        }
         if emitted == MAX_EDGES {
             break;
         }
@@ -405,7 +495,13 @@ pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<St
             ));
         }
     }
-    let scope = if view == "impact" {
+    let scope = if view == "transitive" {
+        if depth_limit {
+            "incoming to n0 through 4 hops / UNKNOWN beyond depth limit"
+        } else {
+            "incoming to n0 through 4 hops"
+        }
+    } else if view == "impact" {
         "direct incoming to n0"
     } else if root.is_some() {
         "focus n0 + registrations"
@@ -552,6 +648,7 @@ fn summary(
     // Keep type evidence separate from token resolution. A line may declare
     // several parameters, so correlate the two by position, never by line.
     let mut unresolved = Vec::new();
+    let mut reasons = std::collections::BTreeMap::<&str, Vec<String>>::new();
     for p in parameters {
         let line = p.site.line;
         let ty = match &p.annotation {
@@ -569,6 +666,9 @@ fn summary(
             let arg = format!("arg{}", p.parameter_index + 1);
             note(&mut out, format!("{arg} L{line} {ty}"));
             if unresolved.len() < MAX_NOTES {
+                if let Err(code) = &p.target {
+                    reasons.entry(code).or_default().push(arg.clone());
+                }
                 unresolved.push(arg);
             }
         }
@@ -719,6 +819,9 @@ fn summary(
     if !unresolved.is_empty() {
         writeln!(out, "  %% DI token unresolved: {}", unresolved.join(", ")).unwrap();
     }
+    for (code, args) in reasons {
+        writeln!(out, "  %% {} {}", label(code), args.join(", ")).unwrap();
+    }
     out.push_str(notes);
     for d in graph.diagnostics.iter().filter(|d| {
         d.related_node_id
@@ -735,9 +838,10 @@ fn summary(
         note(
             &mut out,
             format!(
-                "{scope}{} {}",
+                "{scope}{} {}{}",
                 label(&d.code),
-                location(d.file.as_deref(), d.line)
+                location(d.file.as_deref(), d.line),
+                observation(d)
             ),
         );
     }

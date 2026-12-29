@@ -24,6 +24,20 @@ describe('whole snapshot diagnostics', () => {
     expect(html).toContain('Dependencies unknown');
     expect(render()).not.toContain('Rails coverage unknown');
   });
+  it('only imports the catalog with valid bounds, version and file identity', () => {
+    const file = 'config/routes.rb';
+    const declaration = { file, line: 2, kind: 'rails_route', name: 'GET /posts', target: 'PostsController.index' };
+    const sourceIndex = { files: [{ file, sha256: '0'.repeat(64) }], sites: [], catalog: [declaration] };
+    const data = { ...graph, schemaVersion: '0.1.2', metadata: { ...graph.metadata, sourceIndex } };
+    const html = render(SystemGraphSchema.parse(data));
+    expect(html).toContain('PostsController.index');
+    expect(html).toContain('7 skipped');
+    expect(SystemGraphSchema.safeParse({ ...data, schemaVersion: '0.1.1' }).success).toBe(false);
+    for (const invalid of [{ file: 'other.rb' }, { line: 0 }, { name: '🙈'.repeat(257) }, { kind: 'runtime' }, { target: null }]) {
+      const index = { ...sourceIndex, catalog: [{ ...declaration, ...invalid }] };
+      expect(SystemGraphSchema.safeParse({ ...data, metadata: { ...data.metadata, sourceIndex: index } }).success).toBe(false);
+    }
+  });
   it('retains every fixture field and separates global counters from local details', () => {
     const model = graphDiagnostics(graph);
     expect(model.counts).toEqual({ info: 0, warning: 15, error: 0 });

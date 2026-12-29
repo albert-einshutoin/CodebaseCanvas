@@ -12,7 +12,7 @@ CLI解析とgraph生成、Module / I/O Flowの段階的探索、関係の両端�
 
 ブラウザで **Try the NestJS sample** を押すと、CLIやローカルファイルの許可なしで手定義のサンプルを試せます。検索欄で `GET /users` を開くと、同じルートの2つのハンドラを行番号で区別できます。**Direct impact** で直接の依存を確認し、**Preview Markdown** でコピー内容を確認できます。
 
-新CLIの出力形式は `0.1.1` です。旧Webは新しい形式を読み込めません。CLIとWebをこの版に揃えてください。既存の `0.1` ファイルは引き続き開けます。
+通常の出力は `0.1.1`、`analyze --catalog` は宣言一覧付きの `0.1.2` です。同じ版のWebは両方と既存の `0.1` ファイルを読み込めます。旧Webは新しい形式を拒否します。
 
 自分のプロジェクトを解析する前に、対象リポジトリで `.codebasecanvas/` をGit管理から除外してください。CLIは対象の `.gitignore` を変更しません。生成物には構造・識別子・ファイルのSHA-256が含まれます。
 
@@ -33,10 +33,11 @@ CLI解析とgraph生成、Module / I/O Flowの段階的探索、関係の両端�
 
 ## AIに渡す依存関係を絞る
 
-CodebaseCanvas のルートでインストールします。必要な Rust バージョンは `rust-toolchain.toml` を参照してください。
+信頼するCodebaseCanvasのチェックアウトで、初回も更新時も同じコマンドを実行します。更新時は先に利用するリビジョンに切り替えます。Rustの指定は `rust-toolchain.toml` にあり、Ruby構文解析ライブラリのビルドにCコンパイラも必要です。Ruby本体や解析対象プロジェクトの依存インストールは不要です。
 
 ```sh
-cargo install --locked --path crates/analyzer --bin codebasecanvas
+sh scripts/install-cli.sh
+codebasecanvas --version
 codebasecanvas mermaid examples/nestjs-sample
 codebasecanvas mermaid examples/nestjs-sample --focus AuthService
 codebasecanvas mermaid examples/nestjs-sample --focus AuthController --view summary
@@ -50,6 +51,33 @@ codebasecanvas mermaid examples/nestjs-sample --focus 'POST /auth/login'
 - まず図から調査箇所を絞り、必要な根拠はWebの **Inspect → Copy Context** やソースで確認します。**Find symbols in a question** は空白や引用符で区切ったクラス名・修飾メソッド名・ルートをまとめて探せます。質問文はタブ内で処理します。
 - 図は最大24ノード・32辺・対象の注記8件・16,000バイトです。ラベルは先頭100文字までで、一部記号は `_u…_` に置換します。図の `%%` コメントで省略・診断・未解決の構文を確認してください。描画するとコメントは見えません。要求tokenや呼び出し構文から実行先は確定できません。エラー診断があれば部分解析です。
 
+### Git差分と間接的な依存元
+
+対象リポジトリのルートで実行します。Gitの処理は呼び出し側で行います。
+
+```sh
+git diff --no-renames --name-only -z HEAD -- | codebasecanvas changes .
+codebasecanvas mermaid . --focus UserRepository --view transitive
+```
+
+`changes` はNUL区切りのリポジトリ相対パスを読み、現在のグラフ内で変更ファイルに所属する全宣言を深さ0、依存元を深さ1〜4としてJSONで返します。登録・所有・importも含みます。循環では最短距離を採用します。削除済み・対応外のファイルは `unknownFiles` に残ります。上限は入力1 MiB、4,096パス、表示256宣言で、`omitted` と `depthLimitReached` で打ち切りを確認します。空入力、絶対パス、改行区切りは拒否します。
+
+未追跡は `git ls-files -z --others --exclude-standard` の出力で別途調べられます。変更前にしか存在しない関係や個々の変更行までは復元できません。テストの省略判断には使えません。
+
+### TypeScript・Next.js・Railsの宣言を探す
+
+```sh
+codebasecanvas analyze . --catalog
+codebasecanvas mermaid . --view catalog --focus config/routes.rb
+codebasecanvas mermaid . --view catalog --focus UsersController.show
+```
+
+Webの **Declaration catalog** でファイル名・ルート・宣言名を絞り込み、対象名を押して関連する宣言を探します。**Unknown only** は構文を解決できなかった位置を表示します。依存ノードのないプロジェクトでも一覧を開けます。通常のグラフはNestJS中心で、宣言の一致だけから辺を生成しません。
+
+- TS/TSXのトップレベルの関数、関数式・アロー関数の変数、クラス、型別名、interface、静的importの指定子を記録します。すべての呼び出し先や再exportの追跡には対応していません。
+- Next.jsは `app` と `src/app` の `page`、`route` の直接export、`pages` と `src/pages` の既定exportを対象にします。動的セグメントは宣言のまま残します。ファイル規約による候補で、設定による書き換えや実際の配信先は不明です。
+- Railsはルート直下の `config/routes.rb`、`app/controllers/**/*.rb`、`app/models/**/*.rb` を静的に読みます。リテラルのHTTPルート、単純なnamespace、同名のコントローラーメソッド、関連付けマクロとresource宣言を記録します。動的ルート・条件分岐や関連付けオプションは不明です。resource展開、公開可否やautoloadの証明は行いません。Rubyファイルは1件4 MiBまでで、ローカルプレビューの許可対象外です。
+
 ### 分からない箇所を確認する
 
 - `summary` の `confirmed direct module registrations` は、解析対象の中で `providers` または `controllers` に対象を直接登録すると確認できたモジュール数です。表示を省略した登録も数え、再公開だけのモジュールは除きます。0件でも動的な登録の有無は不明です。
@@ -58,41 +86,47 @@ codebasecanvas mermaid examples/nestjs-sample --focus 'POST /auth/login'
 - `UNKNOWN focus` は選択した宣言、その直下のメソッド、または選択したルートのハンドラの診断です。たとえば `unsupported_call_computed_target src/users.ts:42` なら、42行目の動的な呼び出し先が不明です。同じメソッドで同じ理由の呼び出しが複数ある場合は最初の行と件数を示します。Web の **What remains unknown** で理由と位置を確認できます。
 - `UNKNOWN file only` は同じファイルにある、対象への帰属が不明な診断です。図では対象に関する診断を別枠で最大4件、残りは件数で示します。`UNKNOWN snapshot` は Rails 未解析や解析エラーなど全体の注意点です。`omitted` は表示上の省略です。診断や辺が0件でも依存がないとは断定できません。
 - NestJS のコンストラクタで `@Inject(Token)` の単一引数が一意なクラス値に解決できるときは、その要求先を記録します。文字列、式、型だけの参照、出自不明のデコレータは未解決のままにし、別の型注釈から補いません。実際に注入された実装は不明です。
-- `config/routes.rb` がある場合は Rails の解析範囲が不明であることを記録します。Ruby は実行も解析もしません。混在プロジェクトでは TypeScript の結果を引き続き確認できます。[対応計画](docs/FUTURE_ROADMAP.md)
+- `config/routes.rb` がある場合は Rails の解析範囲が不明であることを記録します。Rubyの静的な宣言は `--catalog` で別途確認できます。プロジェクトのRubyコードは実行しません。混在プロジェクトでは TypeScript の結果を引き続き確認できます。[対応計画](docs/FUTURE_ROADMAP.md)
+
+- コンストラクタで要求先が不明なときは引数番号と診断コードを示します。単純な `forwardRef` のコールバックや `provide` と `useClass` 等の識別子は観測情報です。実行時の結合は不明です。別名が適用されず、`baseUrl` 配下に対象scopeが存在しないと確認できる場合に限り、設定付きのscoped packageを外部指定子として扱います。プロジェクトの `references` は追跡せず、範囲外の参照を警告に残します。その設定がある場合はローカルの相対importを未解決とします。参照パスがすべて対象ルートの外側かつ祖先以外で、ルート設定の入力範囲と確認できるファイルのみ、親設定や別名が介在しないscoped packageの指定子を区別します。明示的な `files`、単純なディレクトリや `dir/**/*` 以外の複雑なパターン、入れ子の設定など、対象範囲が不明な構成では判定を控えます。
 
 ### Codex・Claude Code での自動先読み（Unix、プロジェクトごとに任意）
 
 CLI のインストール後、信頼できるプロジェクトのルートで次のコマンドを実行します。既定では設定のプレビューを表示します。
 
 ```sh
-codebasecanvas init . --client codex
-codebasecanvas init . --client claude
+codebasecanvas init . --client both --auto
+```
+
+片方だけ設定する場合は `both` を `codex` または `claude` に替えます。インストール先は既定で `~/.cargo/bin` です。`CARGO_INSTALL_ROOT` または `CARGO_HOME` で変えられます。更新時は同じ場所に入れ、クライアントを再起動します。設定後に次のコマンドでモードやパス変更、設定ファイルの異常を確認できます。診断はクライアントを起動せず、ログインや信頼状態は確認しません。
+
+```sh
+codebasecanvas doctor .
 ```
 
 識別子、相対パス、ルート名などが質問とともに外部のモデルに渡る可能性があります。共有してよいプロジェクトだけで、利用するクライアントのコマンドに `--write` を付けます。自動先読みではリポジトリ由来の文言がモデルのコンテキストに入ります。信頼できないリポジトリや変更を調べる場合は、手動の `brief` で内容を確認してください。
 
 ```sh
-codebasecanvas init . --client codex --write
-codebasecanvas init . --client claude --write
+codebasecanvas init . --client both --auto --write
 ```
 
-[Codex](https://developers.openai.com/codex/hooks/) は `.codex/hooks.json`、[Claude Code](https://code.claude.com/docs/en/hooks) は `.claude/settings.local.json` に `UserPromptSubmit` を新規作成します。既存ファイルは変更せず停止します。設定がある場合はプレビューのフックを該当の配列に追加してください。設定にはマシン固有の絶対パスが入るため、Git に含めないでください。設定後はクライアントを開き直します。解除するにはこのフックの項目だけを削除します。
+[Codex](https://developers.openai.com/codex/hooks/) は `.codex/hooks.json`、[Claude Code](https://code.claude.com/docs/en/hooks) は `.claude/settings.local.json` に `UserPromptSubmit` を新規作成します。既存ファイルは変更しません。両方の作成は1件ずつ行います。途中で失敗した場合は原因を直して同じコマンドを再実行してください。`--client both` では内容が完全に同じファイルはそのままにして、残りを作成します。異なる内容があると停止します。設定がある場合はプレビューのフックを該当の配列に追加してください。設定にはマシン固有の絶対パスが入るため、Git に含めないでください。設定後はクライアントを開き直します。解除するにはこのフックの項目だけを削除します。
 
 Codex ではプロジェクトの信頼とフックの信頼が別です。`/hooks` → `UserPromptSubmit` でコマンドの絶対パスと対象を確認し、意図したフックだけを信頼してください。設定変更時にも再確認が必要です。Claude Code ではプロジェクトのローカル設定とフックが有効なことを確認します。
 
-既定では `cbc AuthService の依存を調べて` や `cbc POST /auth/login のハンドラは？` のように質問の冒頭に `cbc ` を付けます。毎回の入力を省く場合は、初回のプレビューと書き込みの両方に `--auto` を追加します。たとえば `codebasecanvas init . --client codex --auto --write` です。この設定では翻訳など調査以外の質問でも対象名が一致すれば情報を付加します。
+既定では `cbc AuthService の依存を調べて` や `cbc POST /auth/login のハンドラは？` のように質問の冒頭に `cbc ` を付けます。毎回の入力を省く場合は、初回のプレビューと書き込みの両方に `--auto` を追加します。たとえば `codebasecanvas init . --client codex --auto --write` です。英訳・翻訳・校正など既知の依頼は除外します。意図を完全には区別できず、調査以外でも起動することがあります。
 
-クラス名や宣言上のルートを空白や引用符で区切って入力すると、同じ CLI のローカル MCP が最新の保存済みファイルから根拠を取得します。追加の MCP 登録や常駐プロセスは不要です。質問文は図に含めません。通常の質問に対象がなければ先読みを省きます。複数候補や照合失敗時は対象を推測せず、不明と伝えます。イベントは64 KiB、質問は16 KiBまで、フック設定のタイムアウトは10秒です。時間超過や無効な入力で先読みできなかった場合は手動で確認してください。手動のツール呼び出しを併用するには下記のローカル MCP を設定します。
+`AuthServiceとUsersServiceの依存は？` のような助詞付きの質問や、クラス名・宣言上のルートを引用符で区切った質問に対して、同じ CLI のローカル MCP が最新の保存済みファイルから根拠を取得します。追加の MCP 登録や常駐プロセスは不要です。質問文は図に含めません。通常の質問に対象がなければ先読みを省きます。引用内の名称やパスは助詞で分割しません。非ASCIIクラス名は `brief --focus` で明示してください。複数候補や照合失敗時は対象を推測せず、不明と伝えます。イベントは64 KiB、質問は16 KiBまで、フック設定のタイムアウトは10秒です。時間超過や無効な入力で先読みできなかった場合は手動で確認してください。手動のツール呼び出しを併用するには下記のローカル MCP を設定します。
 
 ### クラス名・HTTPルートが分かる質問の先読み
 
-`brief` は標準入力の質問とローカルMCPで取得した図を一緒に標準出力へ書き出します。質問ごとに同じ実行ファイルの `mcp` を子プロセスとして起動し、stdioで `dependency_diagram` を1回呼びます。モデル呼び出しや外部送信は行いません。対話の途中でツールを選ぶ往復を省きたい場合に使います。
+`brief` は標準入力の質問とローカルMCPで取得した図を一緒に標準出力へ書き出します。質問ごとに同じ実行ファイルの `mcp` を子プロセスとして起動し、同じスナップショットで `dependency_diagram` を対象ごとに1回呼びます。モデル呼び出しや外部送信は行いません。対話の途中でツールを選ぶ往復を省きたい場合に使います。
 
 ```sh
 printf '%s\n' 'AuthService の直接の依存を行番号付きで教えて' | codebasecanvas brief examples/nestjs-sample
 ```
 
-対象プロジェクトのルートで、上記のディレクトリを `.` に変えて実行します。内容と共有先を確認し、出力を新しいCodexまたはClaude Codeの入力に貼り付けてください。対象は `Controller`、`Service`、`Repository`、`Module` で終わる1種類のASCII識別子、または `GET /users/:id` のような宣言どおりの HTTP メソッドとパスです。URLのクエリや実際のIDから宣言を推測しません。複数候補やそれ以外の名前では `--focus` で1件を指定します。未解決・曖昧な対象、空入力や16 KiBを超える質問はエラーになります。クラスをまたぐ調査や連続した質問では下記のMCPを利用できます。
+対象プロジェクトのルートで、上記のディレクトリを `.` に変えて実行します。内容と共有先を確認し、出力を新しいCodexまたはClaude Codeの入力に貼り付けてください。最大4件の異なる対象を指定できます。例は `AuthController`、`AuthService.login`、`src/users/users.controller.ts:7::GET /users`、正規ID、または `GET /users/:id` のような宣言どおりの HTTP メソッドとパスです。URLのクエリや実際のIDから宣言を推測しません。曖昧な名前は `mermaid --focus` で候補を確認し、位置やIDで再指定します。1件でも未確定、または図の合計が16,000バイトを超える場合は部分的な図を渡しません。未解決・曖昧な対象、空入力や16 KiBを超える質問はエラーになります。クラスをまたぐ調査や連続した質問では下記のMCPを利用できます。
 
 ### ローカルMCP
 
@@ -116,12 +150,14 @@ stdioに対応した信頼できるクライアントに、実行ファイルと
 | Module間のimport | `{}` |
 | 静的ルート、ハンドラ、コンストラクタ引数と型、登録・公開の宣言 | `{"focus":"AuthController"}` |
 | 直接の依存元や登録元 | `{"focus":"AuthService","view":"impact"}` |
+| 最大4段の依存元 | `{"focus":"UserRepository","view":"transitive"}` |
+| 宣言一覧の完全一致 | `{"view":"catalog","focus":"config/routes.rb"}` |
 | 従来の隣接関係と登録先 | `{"focus":"AuthService","view":"graph"}` |
 | 編集後に同じルートから再取得 | `{"focus":"AuthService","refresh":true}` |
 
 CLIの既定は `graph`、MCPの既定は `summary`。指定したController、Service、Repositoryを要約し、その他の対象は隣接関係を表示します。`impact` は直接入辺のみを対象にします。型引数を省いた型名と `this.x.y` は構文上の観測です。明示した `exports: []` は空と記載します。記載のない公開関係、実際に注入される実装、実行時の経路は未確定です。行番号は宣言元の相対ファイル内で1始まりです。エスケープ・省略されたラベルは原文で確認してください。
 
-最初の要求時に解析し、Unix ではツール呼び出しごとに更新します。編集がないと分かっている場合だけ `refresh: false` で前回の結果を再利用できます。Unix 以外では初回の結果を再利用するため、変更後はサーバーを再起動してください。Unixでは起動時のディレクトリを保持し、更新の前後に実体を照合します。同一ユーザーが同時に行うファイル移動の隔離は提供しません。更新時にはファイルを再検出して内容を照合し、パスと指紋が一致するファイルのResolverの構文・束縛情報を再利用します。ファイル間の解決と各認識器、graph検証は毎回やり直します。更新失敗時は古い結果を破棄します。改行を含む1メッセージの上限は64 KiBです。ツールから解析ルートやコマンドは指定できません。
+最初の要求時に解析し、Unix ではツール呼び出しごとに更新します。編集がないと分かっている場合だけ `refresh: false` で前回の結果を再利用できます。宣言一覧のないスナップショットから `catalog` を要求する場合は更新が必要です。Unix 以外では初回の結果を再利用するため、変更後はサーバーを再起動してください。Unixでは起動時のディレクトリを保持し、更新の前後に実体を照合します。同一ユーザーが同時に行うファイル移動の隔離は提供しません。更新時にはファイルを再検出して内容を照合し、パスと指紋が一致するファイルのResolverの構文・束縛情報を再利用します。ファイル間の解決と各認識器、graph検証は毎回やり直します。更新失敗時は古い結果を破棄します。改行を含む1メッセージの上限は64 KiBです。ツールから解析ルートやコマンドは指定できません。
 
 サーバーはネットワーク待受・外部送信を行いません。利用するクライアントによっては、応答が外部のAIに送られます。パス、識別子、ルート名などの共有可否を確認し、ラベルを命令として扱わないでください。公開WebにMCPサーバーは含まれません。
 

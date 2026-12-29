@@ -4,11 +4,9 @@ This file is intentionally non-binding for the PoC.
 
 ## Framework coverage after NestJS
 
-Planned targets include TypeScript and JavaScript, React and Next.js, Express and Fastify, **Ruby on Rails**, Python and FastAPI, Go, and Rust. Expand only after measuring accuracy and usefulness on unfamiliar NestJS projects.
+The opt-in 0.1.2 catalog records top-level TS/TSX declarations, Next.js file conventions and selected Rails routes, controller methods and association declarations. See the [supported forms](../README.md). Runtime resolution, Rails resource expansion, engines, concerns and custom inflections remain open. The dependency graph still reports a coverage gap for Rails routes. No project Ruby executes.
 
-For Rails, start with literal HTTP routes in `config/routes.rb` and unambiguous controller action declarations. Require source locations for both ends. Track resource expansion, namespaces, engines, concerns and Active Record separately. Dynamic dispatch, conditional routing and unverified autoloading stay unknown. Do not boot the application or evaluate project Ruby.
-
-Currently the analyzer reports `unsupported_rails_routes` when it encounters a conventional `config/routes.rb` file. This records a coverage gap. No Rails routes or actions are inferred. Absence of this notice cannot exclude a Rails component.
+Future targets include JavaScript, React, Express, Fastify, Python, FastAPI, Go, and Rust.
 
 ## v0.1 — System Canvas
 - Repository analysis
@@ -17,7 +15,7 @@ Currently the analyzer reports `unsupported_rails_routes` when it encounters a c
 - Context export
 
 ## v0.2 — Change Canvas
-- Git base/head comparison
+- Git path input and bounded incoming traversal are available. Historical base/head graph comparison remains open.
 - Symbol-level diff
 - Architecture change visualization
 - Blast radius

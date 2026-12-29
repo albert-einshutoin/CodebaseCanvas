@@ -175,7 +175,7 @@ function App() {
           <p>First add <code>.codebasecanvas/</code> to the target repository’s <code>.gitignore</code>. From a CodebaseCanvas checkout with Rust installed, run</p>
           <pre>cargo run --locked -p codebasecanvas-analyzer -- analyze "&lt;absolute repository path&gt;"</pre>
           <p>Choose <code>&lt;repo&gt;/.codebasecanvas/graph.json</code> above. On macOS, press ⌘⇧G in the file picker to enter the path.</p>
-          <p>This file contains structure, names and file fingerprints. Re-run after changes.</p>
+          <p>For TypeScript declarations, Next.js file routes and Rails conventions, append <code>--catalog</code>. This includes fingerprints and names from controllers, models and routes. Re-run after changes.</p>
           <p>For a smaller AI input, use the same CLI with <code>mermaid &lt;repo&gt; --focus &quot;ClassName&quot;</code>. Inspect labels and file paths before sharing.</p>
           <p>For source previews, follow <code>docs/LOCAL_TRIAL.md</code> to start the optional local helper. Permission is scoped to that session.</p>
         </details>
@@ -196,8 +196,9 @@ function App() {
               <dt>Schema</dt><dd>{state.graph.schemaVersion}</dd>
             </dl>
           </section>
-          <details className="snapshot-disclosure"><summary>Snapshot analysis · {state.graph.nodes.length} nodes / {state.graph.edges.length} relations / {state.graph.diagnostics.length} diagnostics · source may have changed</summary><AnalysisPanel key={canvasState.generation} graph={state.graph} generation={canvasState.generation} visibleIds={activeView!.visibleIds}
-            onNavigate={(id, generation) => changeCanvas({ type: 'navigate', id, generation })} /></details>
+          <AnalysisPanel key={canvasState.generation} graph={state.graph} generation={canvasState.generation} visibleIds={activeView!.visibleIds}
+            onNavigate={(id, generation) => changeCanvas({ type: 'navigate', id, generation })} />
+          {(state.graph.nodes.length > 0 || !state.graph.metadata.sourceIndex?.catalog?.length) && <>
           <div className="view-switch" role="group" aria-label="Graph view">
             <button type="button" aria-pressed={mode === 'module'} onClick={() => changeMode('module')}>Module Canvas</button>
             <button type="button" aria-pressed={mode === 'flow'} onClick={() => changeMode('flow')}>I/O Flow View</button>
@@ -235,6 +236,7 @@ function App() {
               onClose={() => changeCanvas({ type: 'select', id: null })}
               onNavigate={id => changeCanvas({ type: 'navigate', id, generation: canvasState.generation })} />
           </div>
+          </>}
         </SourceAccess>
       )}
     </main>

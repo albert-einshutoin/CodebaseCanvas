@@ -6,7 +6,7 @@ The serialized JSON graph is the canonical contract between the Rust analyzer an
 
 ```ts
 interface SystemGraph {
-  schemaVersion: "0.1" | "0.1.1";
+  schemaVersion: "0.1" | "0.1.1" | "0.1.2";
   metadata: GraphMetadata;
   nodes: GraphNode[];
   edges: GraphEdge[];
@@ -19,6 +19,14 @@ interface GraphMetadata {
   rootName?: string;
   sourceIndex?: {
     files: { file: string; sha256: string }[];
+    catalog?: {
+      file: string;
+      line: number;
+      kind: "import" | "function" | "type" | "class" | "next_route" | "next_page"
+        | "rails_route" | "rails_resource" | "controller_method" | "association" | "unknown";
+      name: string;
+      target?: string;
+    }[];
     sites: {
       nodeId: string;
       line: number;
@@ -39,11 +47,13 @@ interface GraphMetadata {
 }
 ```
 
-The current CLI emits 0.1.1, which requires `metadata.sourceIndex`. It is forbidden in 0.1 and experimental 0.2. The current Web imports 0.1.1 and 0.1, including the hand-authored 0.1 oracle. Older 0.1-only readers reject 0.1.1. Build the CLI and Web from the same revision. No removal date is set for 0.1 while the fixture and existing snapshots use it. Retire input support only after those consumers migrate. No legacy reparse is attempted. The CLI records a unique repository-relative path per TS/TSX source read by the resolver, with a lowercase 64-digit SHA-256 of its UTF-8 bytes. A file match checks only those bytes against the selected snapshot. The index grants no access. No source text or configuration values are stored.
+The CLI defaults to 0.1.1. Opting into `analyze --catalog` emits 0.1.2. Both require `metadata.sourceIndex`. It is forbidden in 0.1 and experimental 0.2. The current Web imports 0.1.2, 0.1.1 and 0.1, including the hand-authored 0.1 oracle. Older 0.1-only readers reject 0.1.1. Build the CLI and Web from the same revision. No removal date is set for 0.1 while the fixture and existing snapshots use it. Retire input support only after those consumers migrate. No legacy reparse is attempted. The CLI records a unique repository-relative path per TS/TSX source read by the resolver, with a lowercase 64-digit SHA-256 of its UTF-8 bytes. A file match checks only those bytes against the selected snapshot. The index grants no access. No source text or configuration values are stored.
+
+Only 0.1.2 requires and accepts `sourceIndex.catalog`, including an empty array. Each entry has a positive safe integer line and a path in `files`, which also covers the indexed Rails inputs in this version. Name and optional target contain 1–1024 UTF-8 bytes without control characters. Entries are observations. The optional target gives a name for lookup, without asserting runtime dispatch. Unknown entries describe the local limitation. Catalog items do not alter call counters or establish graph edges.
 
 Every site uses a positive one-based line and references a node with a fingerprinted file. A receiver call belongs to a method. A repository request belongs to a module, controller, service or repository. TypeORM module declarations belong to modules. Multiple sites on a line are allowed. Only direct, unambiguous value imports from `@nestjs/typeorm` qualify, including renamed imports. A single entity identifier is supported for `@InjectRepository`, and simple identifier arrays for `forFeature`. The configuration of `forRoot` is intentionally omitted. These observations do not add dependency edges, resolve tokens, change call totals or establish that any SQL ran.
 
-This document is the canonical 0.1 and 0.1.1 contract. Issue #26 added the fixture end-to-end test, which builds the analyzer from the current checkout, generates a fresh graph, and imports that exact file through the production File API and Zod validator. A saved graph cannot substitute for current Rust output.
+This document is the canonical 0.1, 0.1.1 and 0.1.2 contract. Issue #26 added the fixture end-to-end test, which builds the analyzer from the current checkout, generates a fresh graph, and imports that exact file through the production File API and Zod validator. A saved graph cannot substitute for current Rust output.
 
 Issue #30 has a separate [experimental 0.2 repository-request contract](DATA_MODEL_V02_DRAFT.md). Its dedicated readers are not connected to production CLI output or File import.
 

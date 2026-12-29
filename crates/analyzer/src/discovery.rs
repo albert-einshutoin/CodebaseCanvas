@@ -4,8 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const RAILS_UNKNOWN: &str = "unsupported_rails_routes";
-pub const RAILS_NOTICE: &str =
-    "Unknown: config/routes.rb is present. Rails routes and controller actions are not analyzed.";
+pub const RAILS_NOTICE: &str = "Unknown: config/routes.rb is present. Rails routes are outside the dependency graph. Use --catalog for static declaration evidence.";
 
 const EXCLUDED_DIRS: &[&str] = &[
     ".git",
@@ -128,11 +127,25 @@ pub fn discover(root: &RepositoryRoot) -> Result<DiscoveredRepository, String> {
 enum FileKind {
     TypeScript,
     Prisma,
+    Rails,
 }
 
 /// Schema candidates share the walk, but never enter the TypeScript source list.
 pub(crate) fn discover_prisma(
     root: &RepositoryRoot,
+) -> Result<(Vec<String>, Vec<Diagnostic>), String> {
+    discover_kind(root, FileKind::Prisma)
+}
+
+pub(crate) fn discover_rails(
+    root: &RepositoryRoot,
+) -> Result<(Vec<String>, Vec<Diagnostic>), String> {
+    discover_kind(root, FileKind::Rails)
+}
+
+fn discover_kind(
+    root: &RepositoryRoot,
+    kind: FileKind,
 ) -> Result<(Vec<String>, Vec<Diagnostic>), String> {
     let mut files = Vec::new();
     let mut diagnostics = Vec::new();
@@ -144,7 +157,7 @@ pub(crate) fn discover_prisma(
         &mut visited,
         &mut files,
         &mut diagnostics,
-        FileKind::Prisma,
+        kind,
     )?;
     files.sort();
     files.dedup();
@@ -267,6 +280,12 @@ fn walk(
                 .is_some_and(|name| match kind {
                     FileKind::TypeScript => is_source(name),
                     FileKind::Prisma => name == "schema.prisma",
+                    FileKind::Rails => {
+                        resolved == root.path().join("config/routes.rb")
+                            || name.ends_with(".rb")
+                                && (resolved.starts_with(root.path().join("app/controllers"))
+                                    || resolved.starts_with(root.path().join("app/models")))
+                    }
                 })
         {
             files.push(root.relative_path(&resolved)?);

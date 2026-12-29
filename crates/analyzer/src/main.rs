@@ -1,6 +1,7 @@
 mod brief;
 mod cli;
 mod hook;
+mod impact;
 mod mcp;
 mod mermaid;
 mod output;
@@ -17,8 +18,14 @@ fn main() -> ExitCode {
     let Some(path) = arguments.get_one::<std::path::PathBuf>("repository") else {
         return ExitCode::FAILURE;
     };
-    if matches!(command, "mermaid" | "mcp" | "brief" | "hook" | "init") {
+    if command != "analyze" {
         let result = RepositoryRoot::open(path).and_then(|root| {
+            if command == "doctor" {
+                return hook::doctor(
+                    root.path(),
+                    arguments.get_one::<String>("client").expect("default"),
+                );
+            }
             if command == "init" {
                 return hook::init(
                     root.path(),
@@ -39,7 +46,14 @@ fn main() -> ExitCode {
             if command == "mcp" {
                 return mcp::serve(pipeline::Session::open(root)?).map_err(|e| e.to_string());
             }
-            let snapshot = pipeline::snapshot(&root, &pipeline::utc_now()?)?;
+            let catalog = command == "mermaid"
+                && arguments
+                    .get_one::<String>("view")
+                    .is_some_and(|v| v == "catalog");
+            let snapshot = pipeline::snapshot_with_catalog(&root, &pipeline::utc_now()?, catalog)?;
+            if command == "changes" {
+                return impact::changed(&snapshot.analysis.graph);
+            }
             let diagram = mermaid::render(
                 &snapshot,
                 arguments.get_one::<String>("focus").map(String::as_str),
@@ -64,7 +78,10 @@ fn main() -> ExitCode {
     }
     match cli::analyze(path, |root| {
         let analyzed_at = codebasecanvas_analyzer::pipeline::utc_now()?;
-        codebasecanvas_analyzer::pipeline::analyze(root, &analyzed_at)
+        Ok(
+            pipeline::snapshot_with_catalog(root, &analyzed_at, arguments.get_flag("catalog"))?
+                .analysis,
+        )
     }) {
         Ok(summary) => {
             println!(
@@ -85,6 +102,11 @@ fn main() -> ExitCode {
             );
             if summary.errors > 0 {
                 println!("Partial analysis: error diagnostics are present; see graph.json");
+            }
+            if let Some((entries, unknown)) = summary.catalog {
+                println!(
+                    "Catalog: {entries} entries including {unknown} unknown. File conventions do not establish runtime routes."
+                );
             }
             if summary.rails_unknown {
                 println!("{}", codebasecanvas_analyzer::discovery::RAILS_NOTICE);

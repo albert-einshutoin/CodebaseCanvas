@@ -1,6 +1,6 @@
 import { SourceLocation } from './SourceInspection';
-import { useMemo, useState } from 'react';
-import type { SystemGraph } from './graph';
+import { useMemo, useRef, useState } from 'react';
+import type { Declaration, SystemGraph } from './graph';
 import { candidateDescription, navigationLabel } from './canvasView';
 import { sourcePosition } from './NodeDetailsPanel';
 import { diagnosticPage, graphDiagnostics, type DiagnosticFilters } from './graphDiagnostics';
@@ -24,12 +24,34 @@ export function AnalysisPanel({ graph, generation, visibleIds, onNavigate }: Pro
   const calls = graph.metadata.callAnalysis;
   function filter(next: DiagnosticFilters) { setFilters(next); setLimit(50); }
 
-  return <section className="analysis-panel" aria-label="Analysis">
+  const snapshot = useRef<HTMLDetailsElement>(null);
+  const diagnostics = useRef<HTMLHeadingElement>(null);
+  const catalog = graph.metadata.sourceIndex?.catalog;
+  function show(next: DiagnosticFilters) {
+    filter(next);
+    setOpen(true);
+    snapshot.current!.open = true;
+    requestAnimationFrame(() => diagnostics.current?.focus());
+  }
+
+  return <>
+    <div className="coverage" role="group" aria-label="Analysis coverage">
+      <strong>{graph.nodes.length === 0 ? 'Dependencies unknown' : 'Call sites'}</strong>
+      {calls.examinedCalls > 0 && <span>{calls.emittedCalls} recorded of {calls.examinedCalls} examined</span>}
+      {calls.skippedCalls > 0 && <button onClick={() => show({ ...allFilters, skippedOnly: true })}>{calls.skippedCalls} skipped</button>}
+      {model.counts.warning > 0 && <button onClick={() => show({ ...allFilters, severity: 'warning' })}>{model.counts.warning} warning{model.counts.warning === 1 ? '' : 's'}</button>}
+      {model.counts.error > 0 && <button onClick={() => show({ ...allFilters, severity: 'error' })}>{model.counts.error} error{model.counts.error === 1 ? '' : 's'}</button>}
+      {calls.examinedCalls === 0 && <span>No call coverage recorded</span>}
+    </div>
+    {catalog && <DeclarationList facts={catalog} expanded={!graph.nodes.length} />}
+    <details className="snapshot-disclosure" ref={snapshot}>
+    <summary>Snapshot analysis · {graph.nodes.length} nodes / {graph.edges.length} relations / {model.rows.length} diagnostics · source may have changed</summary>
+    <section className="analysis-panel" aria-label="Analysis">
     <h2>Analysis snapshot</h2>
     <p>In file: {graph.nodes.length} nodes · {graph.edges.length} edges · {model.rows.length} diagnostics</p>
     <p>info: {model.counts.info} · warning: {model.counts.warning} · error: {model.counts.error}</p>
     {model.codes.includes('unsupported_rails_routes') && <p className="observations">
-      <strong>Rails coverage unknown.</strong> This snapshot reports a config/routes.rb file. Rails routes and actions were not analyzed.
+      <strong>Rails coverage unknown.</strong> Routes are outside the dependency graph. {catalog ? 'See the declaration catalog for syntax evidence.' : 'Run analyze with --catalog to inspect supported declarations.'}
     </p>}
     {graph.nodes.length === 0 && <p className="observations"><strong>Dependencies unknown.</strong> An empty graph does not establish that the project has no dependencies.</p>}
     {model.counts.error > 0 && <p className="error"><strong>Graph may be incomplete.</strong> Analyzer error diagnostics are recorded in this validated snapshot.</p>}
@@ -49,7 +71,7 @@ export function AnalysisPanel({ graph, generation, visibleIds, onNavigate }: Pro
       {calls.skippedCalls > 0 && <button type="button" onClick={() => { filter({ ...allFilters, skippedOnly: true }); setOpen(true); }}>Show skipped-call diagnostics</button>}
     </div>
     <div id="diagnostic-list" hidden={!open}>
-      <h3>Analyzer diagnostics</h3>
+      <h3 tabIndex={-1} ref={diagnostics}>Analyzer diagnostics</h3>
       <div className="diagnostic-filters">
         <label>Diagnostic severity <select value={filters.severity} onChange={e => filter({ ...filters, severity: e.currentTarget.value })}>
           <option value="">All severities</option>{(['info', 'warning', 'error'] as const).map(s => <option key={s}>{s}</option>)}
@@ -76,5 +98,35 @@ export function AnalysisPanel({ graph, generation, visibleIds, onNavigate }: Pro
       })}</ul>
       {page.rows.length < page.total && <button type="button" onClick={() => setLimit(current => current + 50)}>Show 50 more diagnostics</button>}
     </div>
-  </section>;
+    </section>
+    </details>
+  </>;
+}
+
+function DeclarationList({ facts, expanded }: { facts: Declaration[]; expanded: boolean }) {
+  const [query, setQuery] = useState('');
+  const [limit, setLimit] = useState(40);
+  const [unknown, setUnknown] = useState(false);
+  const needle = query.trim().toLowerCase();
+  const hits = useMemo(() => facts.filter(f => (!unknown || f.kind === 'unknown') &&
+    (!needle || [f.file, f.kind, f.name, f.target].some(s => s?.toLowerCase().includes(needle)))), [facts, unknown, needle]);
+  const gaps = useMemo(() => facts.filter(f => f.kind === 'unknown').length, [facts]);
+  return <details className="declarations" open={expanded}>
+    <summary>Declaration catalog · {facts.length} entries · {gaps} syntax gaps</summary>
+    <p>These are static declarations and file conventions. Verify runtime routes, resource expansion and model bindings in source.</p>
+    <div className="catalog-controls">
+      <label>Filter declarations <input type="search" placeholder="File, name or route" value={query}
+        onChange={e => { setQuery(e.target.value); setLimit(40); }} /></label>
+      <label><input type="checkbox" checked={unknown} onChange={e => { setUnknown(e.target.checked); setLimit(40); }} /> Unknown only</label>
+      <span role="status">{hits.length} matches</span>
+    </div>
+    <ul>{hits.slice(0, limit).map((f, i) =>
+      <li key={i}>
+        <span>{f.kind.replaceAll('_', ' ')}</span>
+        <strong>{f.name} {f.target && <button onClick={() => { setQuery(f.target!); setLimit(40); }}>{f.target}</button>}</strong>
+        <code>{f.file}:{f.line}</code>
+        {!f.file.endsWith('.rb') && <SourceLocation value={f} label={f.name} />}
+      </li>)}</ul>
+    {hits.length > limit && <button type="button" onClick={() => setLimit(limit + 40)}>Show 40 more declarations</button>}
+  </details>;
 }

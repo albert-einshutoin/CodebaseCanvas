@@ -767,18 +767,46 @@ fn identity_aliases_use_only_discovered_typescript_and_do_not_guess_remaps() {
         r.imports()[3].resolution,
         Resolution::ExternalSymbol { .. }
     ));
-    for config in [
-        r#"{"compilerOptions":{"paths":{"src/*":["./src/*"],"*":["./src/*"]}}}"#,
-        r#"{"compilerOptions":{"paths":{"src/*":["./src/*","./lib/*"]}}}"#,
-        r#"{"compilerOptions":{"paths":{"src/*":["./src/*"]},"baseUrl":"."}}"#,
-        r#"{"compilerOptions":{"paths":{"src/*":["./src/*"]},"moduleSuffixes":[".native",""]}}"#,
+    for (config, unshadowed) in [
+        (
+            r#"{"compilerOptions":{"paths":{"src/*":["./src/*"],"*":["./src/*"]}}}"#,
+            false,
+        ),
+        (
+            r#"{"compilerOptions":{"paths":{"src/*":["./src/*","./lib/*"]}}}"#,
+            true,
+        ),
+        (
+            r#"{"compilerOptions":{"paths":{"src/*":["./src/*"]},"baseUrl":"."}}"#,
+            true,
+        ),
+        (
+            r#"{"compilerOptions":{"paths":{"src/*":["./src/*"]},"moduleSuffixes":[".native",""]}}"#,
+            false,
+        ),
+        (
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@nestjs/*":["./lib/*"]}}}"#,
+            false,
+        ),
+        (
+            r#"{"compilerOptions":{"paths":{"@nestjs/common":["./mock"]}}}"#,
+            false,
+        ),
     ] {
         repo.put("tsconfig.json", config);
+        let resolver = repo.resolve();
         assert!(
-            repo.resolve()
-                .imports()
+            resolver.imports()[..3]
                 .iter()
                 .all(|i| matches!(i.resolution, Resolution::Unresolved { .. }))
+        );
+        assert_eq!(
+            matches!(
+                resolver.imports()[3].resolution,
+                Resolution::ExternalSymbol { .. }
+            ),
+            unshadowed,
+            "{config}"
         );
     }
 }
@@ -812,5 +840,139 @@ fn identity_alias_checks_symlink_boundaries_and_canonical_keys() {
         Resolution::Unresolved {
             reason: UnresolvedReason::BoundaryViolation
         }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_config_with_a_different_anchor_cannot_prove_external_identity() {
+    let repo = Repo::new();
+    repo.put(
+        "config/tsconfig.json",
+        r#"{"compilerOptions":{"baseUrl":"."}}"#,
+    );
+    repo.put("config/@nestjs/common.ts", "export class Controller {}");
+    repo.put(
+        "app.ts",
+        "import {Controller} from '@nestjs/common'; class App extends Controller {}",
+    );
+    std::os::unix::fs::symlink("config/tsconfig.json", repo.0.join("tsconfig.json")).unwrap();
+    assert!(matches!(
+        repo.resolve().imports()[0].resolution,
+        Resolution::Unresolved { .. }
+    ));
+}
+
+#[test]
+fn project_references_do_not_override_scoped_package_lookups() {
+    let repo = Repo::new();
+    repo.put("app.ts","import { Controller } from '@vendor/pkg'; import { X } from './x'; class App extends Controller { x:X }");
+    repo.put("x.ts", "export class X {}");
+    for (config, external) in [
+        (
+            r#"{"compilerOptions":{"baseUrl":"./","allowJs":true},"references":[{"path":"../../shared/x"}]}"#,
+            true,
+        ),
+        (
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@vendor/*":["local/*"]}},"references":[{"path":"../../shared/x"}]}"#,
+            false,
+        ),
+        (
+            r#"{"compilerOptions":{"baseUrl":"../outside"},"references":[{"path":"../../shared/x"}]}"#,
+            false,
+        ),
+        (
+            r#"{"extends":"../other.json","references":[{"path":"../../shared/x"}]}"#,
+            false,
+        ),
+    ] {
+        repo.put("tsconfig.json", config);
+        let resolver = repo.resolve();
+        assert!(
+            resolver
+                .diagnostics()
+                .iter()
+                .any(|d| d.code == "TS_IMPORT_BOUNDARYVIOLATION"
+                    && d.file.as_deref() == Some("tsconfig.json"))
+        );
+        assert_eq!(
+            matches!(
+                resolver.imports()[0].resolution,
+                Resolution::ExternalSymbol { .. }
+            ),
+            external,
+            "{config}"
+        );
+        assert!(matches!(
+            resolver.imports()[1].resolution,
+            Resolution::Unresolved { .. }
+        ));
+    }
+}
+
+#[test]
+fn solution_config_does_not_override_a_nested_projects_alias() {
+    let repo = Repo::new();
+    repo.put(
+        "apps/api/api.ts",
+        "import { Controller } from '@nestjs/common'; @Controller('items') class Items {}",
+    );
+    repo.put(
+        "apps/api/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@nestjs/common":["./mock"]}}}"#,
+    );
+    repo.put("apps/api/mock.ts", "export class Controller {}");
+    for config in [
+        r#"{"files":[],"references":[{"path":"./apps/api"}]}"#,
+        r#"{"references":[{"path":"../shared"},{"path":"./apps/api"}]}"#,
+    ] {
+        repo.put("tsconfig.json", config);
+        let resolver = repo.resolve();
+        assert!(matches!(
+            resolver.imports()[0].resolution,
+            Resolution::Unresolved { .. }
+        ));
+    }
+}
+
+#[test]
+fn external_reference_paths_never_prove_root_project_membership() {
+    let repo = Repo::new();
+    repo.put(
+        "apps/api.ts",
+        "import { Controller } from '@nestjs/common'; @Controller('items') class Items {}",
+    );
+    for config in [
+        r#"{"files":[],"references":[{"path":"../shared"}]}"#,
+        r#"{"include":["other/**/*"],"references":[{"path":"../shared"}]}"#,
+        r#"{"exclude":["apps"],"references":[{"path":"../shared"}]}"#,
+        r#"{"compilerOptions":{"outDir":"./apps"},"references":[{"path":"../shared"}]}"#,
+    ] {
+        repo.put("tsconfig.json", config);
+        assert!(matches!(
+            repo.resolve().imports()[0].resolution,
+            Resolution::Unresolved { .. }
+        ));
+    }
+    repo.put("tsconfig.json", r#"{"references":[{"path":"../shared"}]}"#);
+    assert!(matches!(
+        repo.resolve().imports()[0].resolution,
+        Resolution::ExternalSymbol { .. }
+    ));
+    repo.put(
+        "tsconfig.json",
+        r#"{"include":["apps/**/*"],"exclude":["dist"],"references":[{"path":"../shared"}]}"#,
+    );
+    assert!(matches!(
+        repo.resolve().imports()[0].resolution,
+        Resolution::ExternalSymbol { .. }
+    ));
+    repo.put(
+        "apps/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@nestjs/common":["./mock"]}}}"#,
+    );
+    assert!(matches!(
+        repo.resolve().imports()[0].resolution,
+        Resolution::Unresolved { .. }
     ));
 }

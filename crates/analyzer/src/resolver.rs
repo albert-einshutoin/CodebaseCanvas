@@ -209,6 +209,7 @@ impl ImportResolver {
             root,
             &filesystem,
             discovered.tsconfig.as_deref(),
+            &discovered.files,
             &mut result.diagnostics,
         )?;
         let module_resolver = ResolverGeneric::new_with_file_system(
@@ -845,7 +846,10 @@ fn resolve_target(
         return unresolved(UnresolvedReason::BoundaryViolation);
     }
     // Validated explicit node: identities cannot be redirected by repository aliases.
-    if config.bare && !raw.specifier.starts_with("node:") {
+    if config.bare
+        && !raw.specifier.starts_with("node:")
+        && !config.unshadowed_scope(file, &raw.specifier)
+    {
         return unresolved(UnresolvedReason::UnsupportedConfig);
     }
     if raw.unsupported {
@@ -973,12 +977,134 @@ struct ConfigImpact {
     bare: bool,
     relative: bool,
     identity: Vec<String>,
+    scopes: Option<ScopedImports>,
+}
+
+struct ScopedImports {
+    base: Option<PathBuf>,
+    patterns: Vec<String>,
+    owners: std::collections::BTreeSet<String>,
+}
+
+impl ConfigImpact {
+    // For @scope/pkg, local resolution via baseUrl needs an @scope
+    // directory. Only ENOENT is proof. Never follow a scope symlink or
+    // infer that a paths substitution failed just because it isn't indexed.
+    fn unshadowed_scope(&self, file: &str, specifier: &str) -> bool {
+        let Some(config) = &self.scopes else {
+            return false;
+        };
+        let Some((scope, _)) = specifier.split_once('/') else {
+            return false;
+        };
+        if !config.owners.contains(file)
+            || !scope.starts_with('@')
+            || scope.len() < 2
+            || config.patterns.iter().any(|p| {
+                if let Some((prefix, suffix)) = p.split_once('*') {
+                    specifier.starts_with(prefix) && specifier.ends_with(suffix)
+                } else {
+                    specifier == p
+                }
+            })
+        {
+            return false;
+        }
+        config.base.as_ref().is_none_or(|base| {
+            fs::symlink_metadata(base.join(scope))
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        })
+    }
+}
+
+// A reference path alone says nothing about ownership. Support the root's
+// default TS/TSX inputs and explicit directory trees. More general globs
+// require the full TypeScript project model, so keep them unknown.
+fn project_sources(
+    root: &RepositoryRoot,
+    raw: &serde_json::Value,
+    sources: &[String],
+) -> std::collections::BTreeSet<String> {
+    let trees = |key: &str| -> Option<Vec<PathBuf>> {
+        let Some(paths) = raw.get(key) else {
+            return Some(Vec::new());
+        };
+        paths
+            .as_array()?
+            .iter()
+            .map(|v| {
+                let path = v.as_str()?;
+                let path = path.strip_suffix("/**/*").unwrap_or(path);
+                if path.is_empty()
+                    || path.contains(['*', '?', '\\', '$'])
+                    || Path::new(path).is_absolute()
+                {
+                    return None;
+                }
+                Some(normalized(&root.path().join(path)))
+            })
+            .collect()
+    };
+    let (Some(included), Some(mut excluded)) = (trees("include"), trees("exclude")) else {
+        return Default::default();
+    };
+    if raw.get("files").is_some() {
+        return Default::default();
+    }
+    let implicit = raw.get("include").is_none();
+    for key in ["outDir", "declarationDir"] {
+        if let Some(value) = raw["compilerOptions"].get(key) {
+            let Some(dir) = value.as_str() else {
+                return Default::default();
+            };
+            if dir.contains(['$', '\\']) {
+                return Default::default();
+            }
+            excluded.push(normalized(&root.path().join(dir)));
+        }
+    }
+    sources
+        .iter()
+        .filter(|file| {
+            let source = Path::new(file);
+            let path = root.path().join(source);
+            if !implicit
+                && !included
+                    .iter()
+                    .any(|dir| path.starts_with(dir) && (dir.extension().is_none() || dir == &path))
+            {
+                return false;
+            }
+            if source.components().any(|c| {
+                let part = c.as_os_str().to_string_lossy();
+                part.starts_with('.')
+                    || matches!(part.as_ref(), "bower_components" | "jspm_packages")
+            }) || excluded.iter().any(|dir| path.starts_with(dir))
+                || file.ends_with(".tsx")
+                    && sources
+                        .binary_search_by(|s| s.as_str().cmp(&file[..file.len() - 1]))
+                        .is_ok()
+            {
+                return false;
+            }
+            source
+                .ancestors()
+                .skip(1)
+                .take_while(|p| !p.as_os_str().is_empty())
+                .all(|dir| {
+                    fs::symlink_metadata(root.path().join(dir).join("tsconfig.json"))
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                })
+        })
+        .cloned()
+        .collect()
 }
 
 fn check_config(
     root: &RepositoryRoot,
     filesystem: &RootFileSystem,
     file: Option<&str>,
+    sources: &[String],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<ConfigImpact, String> {
     let Some(file) = file else {
@@ -1006,13 +1132,17 @@ fn check_config(
         .map_err(|_| "resolver config cannot be parsed".to_owned())?;
     // Unevaluated inherited/project settings can change relative lookup too.
     // paths/baseUrl alone affect bare specifiers, not the supported relative lookup.
-    let relative = config.extends.is_some()
-        || !config.references.is_empty()
+    // The supported config anchor is the project root. A symlink to a
+    // nested config can move paths and baseUrl independently of the root.
+    let inherited_or_custom = path.parent() != Some(root.path())
+        || config.extends.is_some()
         || config.compiler_options.root_dirs.is_some()
         || module_suffixes;
+    let relative = inherited_or_custom || !config.references.is_empty();
     let mut impact = ConfigImpact {
         relative,
         identity: Vec::new(),
+        scopes: None,
         bare: relative
             || config.compiler_options.base_url.is_some()
             || config.compiler_options.paths.is_some(),
@@ -1022,11 +1152,14 @@ fn check_config(
     }
     // Do not follow unsupported config chains. Validate their direct path
     // boundaries without reading referenced configs or sources.
-    let mut candidates: Vec<PathBuf> = config
+    // A project reference does not inherit compiler options or redirect
+    // a scoped specifier. Keep its boundary diagnostic and withhold local
+    // resolution, independently of the importing project's scope checks.
+    let reference_violation = config
         .references
         .iter()
-        .map(|r| root.path().join(&r.path))
-        .collect();
+        .any(|r| filesystem.candidate(&root.path().join(&r.path)).is_err());
+    let mut candidates = Vec::new();
     if let Some(base) = &config.compiler_options.base_url {
         candidates.push(root.path().join(base));
     }
@@ -1056,7 +1189,38 @@ fn check_config(
             }
         }
     }
-    let violation = candidates.iter().any(|p| filesystem.candidate(p).is_err());
+    let options_violation = candidates.iter().any(|p| filesystem.candidate(p).is_err());
+    let violation = reference_violation || options_violation;
+    // A solution can delegate files under this root to another tsconfig
+    // with its own aliases. Accept only disjoint project roots here.
+    let separate_projects = config.references.iter().all(|r| {
+        let project = normalized(&root.path().join(&r.path));
+        !project.starts_with(root.path()) && !root.path().starts_with(project)
+    });
+    if !inherited_or_custom && !options_violation && separate_projects {
+        let base = config
+            .compiler_options
+            .base_url
+            .as_ref()
+            .map(|path| root.path().join(path));
+        let patterns = config
+            .compiler_options
+            .paths
+            .as_ref()
+            .map(|paths| paths.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        if base
+            .as_ref()
+            .is_none_or(|p| p.is_dir() && p.canonicalize().is_ok_and(|c| c == normalized(p)))
+            && patterns.iter().all(|p| p.matches('*').count() <= 1)
+        {
+            impact.scopes = Some(ScopedImports {
+                base,
+                patterns,
+                owners: project_sources(root, &raw, sources),
+            });
+        }
+    }
     // A wildcard, remapping, baseUrl or inherited option can also shadow
     // package imports. In those cases retain the conservative diagnostic.
     if !violation

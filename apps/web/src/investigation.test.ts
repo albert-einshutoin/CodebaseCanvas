@@ -13,6 +13,14 @@ it('looks up literal mentions without guessing a route or merging duplicates', (
   const matches = mentions(graph, 'AuthService and 「GET /users」 and AuthService');
   expect(matches.map(n => n.name).sort()).toEqual(['AuthService', 'GET /users', 'GET /users']);
   expect(mentions(graph, '"GET /users",AuthService')).toEqual(matches);
+  expect(mentions(graph, 'AuthServiceとUsersServiceの依存は？').map(n => n.name).sort()).toEqual(['AuthService', 'UsersService']);
+  expect(mentions(graph, 'GET /usersの処理は？')).toHaveLength(2);
+  expect(mentions(graph, 'GET /usersとPOST /auth/loginの処理は？')).toHaveLength(3);
+  expect(mentions(graph, '顧客AuthServiceの依存')).toEqual([]);
+  expect(mentions(graph, '「AuthServiceの補助」「GET /usersの詳細」')).toEqual([]);
+  expect(mentions(graph, '「 GET /usersの詳細」')).toEqual([]);
+  expect(mentions(graph, '「 GET /users 」')).toHaveLength(2);
+  expect(mentions(graph, '「 GET /users」')).toHaveLength(2);
   expect(mentions(graph, 'FakeAuthService GET /users/missing')).toEqual([]);
 });
 

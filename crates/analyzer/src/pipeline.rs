@@ -47,7 +47,15 @@ impl Snapshot {
 }
 
 pub fn snapshot(root: &RepositoryRoot, analyzed_at: &str) -> Result<Snapshot, String> {
-    assemble(root, analyzed_at, ImportResolver::analyze(root)?)
+    snapshot_with_catalog(root, analyzed_at, false)
+}
+
+pub fn snapshot_with_catalog(
+    root: &RepositoryRoot,
+    analyzed_at: &str,
+    catalog: bool,
+) -> Result<Snapshot, String> {
+    assemble(root, analyzed_at, ImportResolver::analyze(root)?, catalog)
 }
 
 /// Read-only, single-root cache, confined to the lifetime of one stdio session.
@@ -83,17 +91,20 @@ impl Session {
             current: None,
         })
     }
-    fn load(&mut self) -> Result<(), String> {
+    fn load(&mut self, catalog: bool) -> Result<(), String> {
         #[cfg(unix)]
         self.root.verify_directory(&self.directory)?;
         let resolver = ImportResolver::analyze_cached(&self.root, Some(&mut self.cache))?;
-        let snapshot = assemble(&self.root, &utc_now()?, resolver)?;
+        let snapshot = assemble(&self.root, &utc_now()?, resolver, catalog)?;
         #[cfg(unix)]
         self.root.verify_directory(&self.directory)?;
         self.current = Some(snapshot);
         Ok(())
     }
     pub fn get(&mut self, refresh: bool) -> Result<&Snapshot, String> {
+        self.get_with_catalog(refresh, false)
+    }
+    pub fn get_with_catalog(&mut self, refresh: bool, catalog: bool) -> Result<&Snapshot, String> {
         if refresh || !self.requested {
             self.requested = true;
             // A failed refresh must not leave an older answer available.
@@ -102,7 +113,7 @@ impl Session {
             if refresh {
                 return Err("Refresh requires Unix directory identity. Restart the server.".into());
             }
-            self.load()?;
+            self.load(catalog)?;
         } else {
             #[cfg(unix)]
             self.root.verify_directory(&self.directory)?;
@@ -117,6 +128,7 @@ fn assemble(
     root: &RepositoryRoot,
     analyzed_at: &str,
     resolver: ImportResolver,
+    catalog: bool,
 ) -> Result<Snapshot, String> {
     let typescript_sources = resolver.sources().count();
     let root_name = root
@@ -187,7 +199,11 @@ fn assemble(
         .flat_map(|m| m.sites)
         .chain(di.sites)
         .chain(calls.observations);
-    let graph = builder.finish_indexed(crate::source_index::SourceIndex::new(&resolver, sites))?;
+    let mut index = crate::source_index::SourceIndex::new(&resolver, sites);
+    if catalog {
+        crate::catalog::collect(root, &resolver, &mut index)?;
+    }
+    let graph = builder.finish_indexed(index)?;
     Ok(Snapshot {
         handler_lines: routes
             .routes

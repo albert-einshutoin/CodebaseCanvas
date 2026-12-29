@@ -294,3 +294,30 @@ test('network guard detects a forbidden request before it can leave the page', a
   await page.evaluate(async path => { try { await fetch(path); } catch { /* asset-shaped fetch is also blocked */ } }, [...builtAssets][0]);
   expect(rejected).toEqual(['POST http://127.0.0.1:4186/upload', `GET ${origin}${[...builtAssets][0]}`]);
 });
+
+test('shortcuts reveal skipped calls and catalog search follows a named controller', async ({ page }) => {
+  const rejected = await guardNetwork(page);
+  await page.goto('/');
+  await page.locator('#graph-file').setInputFiles(graphPath!);
+  await page.getByRole('button', { name: /^\d+ skipped$/ }).click();
+  await expect(page.getByRole('heading', { name: 'Analyzer diagnostics' })).toBeFocused();
+  await expect(page.getByLabel('Skipped-call diagnostics only')).toBeChecked();
+  const catalog = [
+    { file: 'config/routes.rb', line: 2, kind: 'rails_route', name: 'GET /users/:id', target: 'UsersController.show' },
+    { file: 'app/controllers/users_controller.rb', line: 3, kind: 'controller_method', name: 'UsersController.show' },
+    { file: 'config/routes.rb', line: 4, kind: 'unknown', name: 'Dynamic route' },
+  ];
+  const graph = generated();
+  const files = [...new Set(catalog.map(f => f.file))].map(file => ({ file, sha256: '1'.repeat(64) }));
+  const data = { ...graph, schemaVersion: '0.1.2', metadata: { ...graph.metadata, sourceIndex: { files, sites: [], catalog } } };
+  await page.locator('#graph-file').setInputFiles({ name: 'catalog.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(data)) });
+  await page.getByText(/Declaration catalog · 3 entries/).click();
+  await page.getByLabel('Filter declarations').fill('GET /users');
+  await page.getByRole('button', { name: 'UsersController.show', exact: true }).click();
+  await expect(page.getByText('app/controllers/users_controller.rb:3')).toBeVisible();
+  await page.getByLabel('Filter declarations').fill('');
+  await page.getByLabel('Unknown only').check();
+  await expect(page.locator('.declarations li')).toHaveCount(1);
+  await expect(page.locator('.declarations li')).toContainText('Dynamic route');
+  expect(rejected).toEqual([]);
+});
