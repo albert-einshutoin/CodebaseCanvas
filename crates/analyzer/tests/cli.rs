@@ -1891,6 +1891,21 @@ import {UserService} from './user.service';
     assert!(SystemGraph::from_json(&wire.to_string()).is_err());
     for (question, tokens) in [
         (
+            "Review src and prisma/schema.prisma. Which other function does ApiController.list call?",
+            &[
+                "call L5 this.users.find constructor type UserService L4",
+                "user.service.ts:5",
+            ][..],
+        ),
+        (
+            "対象は .ts と schema.prisma。UserService.find から別ファイルに処理を渡す箇所とDBカラムは？",
+            &[
+                "clean tools.ts:1",
+                "call L6 import trim",
+                "findUnique L7 where key L8",
+            ][..],
+        ),
+        (
             "User.emailはどの関数から参照されるカラム？",
             &[
                 "findUnique L7 where key L8",
@@ -2376,4 +2391,38 @@ class Store { constructor(private db:Repository<User>){}
             "{parent:?}: {diagram}"
         );
     }
+}
+
+#[test]
+fn trace_direct_keeps_source_order_for_multiple_keys_on_the_same_line() {
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("schema.prisma"),
+        "model User {\n zone String\n account String\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("user.ts"),
+        r#"import {PrismaClient} from '@prisma/client';
+class Users {
+ constructor(private client:PrismaClient){}
+ read(){return this.client.user.findMany({where:{zone:"x", account:"y"}})}
+}"#,
+    )
+    .unwrap();
+    let result = cli(&[
+        "mermaid",
+        repo.0.to_str().unwrap(),
+        "--view",
+        "direct",
+        "--focus",
+        "Users.read",
+    ]);
+    let diagram = String::from_utf8(result.stdout).unwrap();
+    assert!(result.status.success());
+    assert!(
+        diagram.find("User.zone").unwrap() < diagram.find("User.account").unwrap(),
+        "{diagram}"
+    );
+    assert_eq!(diagram.matches("findMany L4 where key L4").count(), 2);
 }

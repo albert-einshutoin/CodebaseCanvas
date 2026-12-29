@@ -1037,7 +1037,7 @@ impl Collector<'_> {
                     (
                         format!("{class}.{}", m.property.name),
                         format!(
-                            "{receiver}.{} declared type {} L{} runtime unknown",
+                            "{receiver}.{} constructor type {} L{} runtime unknown",
                             m.property.name, b.ty, b.line
                         ),
                     )

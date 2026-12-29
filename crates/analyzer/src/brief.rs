@@ -145,7 +145,10 @@ fn trace_intent(question: &str) -> Option<&'static str> {
     ]) {
         return Some("trace");
     }
-    let columns = any(&[
+    // File restrictions and background text can name the ORM even in a
+    // question about callers. Match a direct lookup by the actual symbol,
+    // not by trying to classify these two intents from the whole prompt.
+    if any(&[
         "カラム",
         "データベース",
         "クエリ",
@@ -204,24 +207,16 @@ fn trace_intent(question: &str) -> Option<&'static str> {
         "並び順",
         "更新対象",
         "列を",
-    ]);
-    if columns {
-        return Some(
-            if any(&[
-                "呼び出しと",
-                "呼び出す関数と",
-                "calls and",
-                "callers and",
-                "through to",
-                "end to end",
-            ]) {
-                "trace"
-            } else {
-                "columns"
-            },
-        );
-    }
-    if any(&[
+        "別ファイル",
+        "処理を渡",
+        "処理を委譲",
+        "呼出し先",
+        "どの処理",
+        "クラスの型",
+        "メソッド",
+        "direct call",
+        "across files",
+        "another file",
         "関数",
         "呼び",
         "呼ん",
@@ -270,7 +265,7 @@ fn trace_intent(question: &str) -> Option<&'static str> {
         "受け手",
         "実行先",
     ]) {
-        return Some("calls");
+        return Some("direct");
     }
     None
 }

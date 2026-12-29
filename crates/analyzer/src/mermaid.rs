@@ -627,7 +627,7 @@ fn declarations(
 
 pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<String, Failure> {
     let graph = &snapshot.analysis.graph;
-    if matches!(view, "trace" | "calls" | "columns") {
+    if matches!(view, "trace" | "direct" | "calls" | "columns") {
         return trace_view(graph, focus, view);
     }
     if view == "catalog" {
@@ -1396,19 +1396,16 @@ fn direct_sites(
             gaps.push(f);
             continue;
         }
-        let relevant = match view {
-            "calls" => matches!(f.kind, Kind::Call | Kind::TypedCall),
-            "columns" => matches!(
-                f.kind,
-                Kind::Select
-                    | Kind::Order
-                    | Kind::Filter
-                    | Kind::Write
-                    | Kind::Update
-                    | Kind::Insert
-                    | Kind::Delete
-                    | Kind::Alter
-            ),
+        let relevant = match f.kind {
+            Kind::Call | Kind::TypedCall => view != "columns",
+            Kind::Select
+            | Kind::Order
+            | Kind::Filter
+            | Kind::Write
+            | Kind::Update
+            | Kind::Insert
+            | Kind::Delete
+            | Kind::Alter => view != "calls",
             _ => false,
         };
         if !relevant {
@@ -1472,7 +1469,7 @@ fn direct_sites(
     } else if links.is_empty() {
         writeln!(
             out,
-            "  %% UNKNOWN no verified direct {view} for this selector"
+            "  %% UNKNOWN no verified sites for this selector in {view}"
         )
         .unwrap();
     }
@@ -1481,7 +1478,7 @@ fn direct_sites(
         if f.candidate {
             note.push_str(" candidate DB identity UNKNOWN");
         }
-        let evidence = if view == "calls" {
+        let evidence = if matches!(f.kind, Kind::Call | Kind::TypedCall) {
             format!("call L{} {note}", f.line)
         } else {
             format!("{note} key L{} {:?}", f.line, f.kind)

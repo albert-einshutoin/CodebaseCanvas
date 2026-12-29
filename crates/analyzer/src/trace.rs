@@ -315,7 +315,9 @@ pub(crate) fn connect(graph: &mut SystemGraph) -> Result<(), String> {
         .and_then(|i| i.trace.as_mut())
         .ok_or("Missing trace")?;
     facts.append(&mut extra.facts);
-    facts.sort();
+    // Stable order keeps written key order for keys on one line. Sorting by
+    // the destination symbol would turn that order into alphabetical order.
+    facts.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
     facts.dedup();
     graph.validate()
 }
