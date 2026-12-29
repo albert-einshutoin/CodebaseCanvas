@@ -1046,10 +1046,12 @@ impl Collector<'_> {
                     }
                 }
             }
-            Expression::StringLiteral(s)
-                if !q.prisma && kind == Kind::Select && ident(s.value.as_str()) =>
-            {
-                self.column(q, role, kind, s.value.as_str(), at)
+            Expression::StringLiteral(s) if !q.prisma && kind == Kind::Select => {
+                if depth == 1 && ident(s.value.as_str()) {
+                    self.column(q, "select string projection", kind, s.value.as_str(), at)
+                } else {
+                    self.unknown(at, "unsupported TypeORM string projection shape or name");
+                }
             }
             _ => self.unknown(at, &format!("{} {role} nonliteral columns", q.op)),
         }
@@ -1059,7 +1061,7 @@ impl Collector<'_> {
         let operation = format!("{} L{} {role}", q.op, q.line);
         let mut note = format!("{}.{operation}", q.receiver);
         if note.len()
-            + "written key  UnsupportedConfig nested arrow callback execution unknown".len()
+            + "written item  UnsupportedConfig nested arrow callback execution unknown".len()
             > 1024
         {
             note = format!("{operation} - receiver omitted at display limit");

@@ -1256,14 +1256,14 @@ fn project_sources(
             // src/**/*.ts does not claim sibling TSX sources.
             if key == "include"
                 && let Some((parent, ext)) = path.rsplit_once("/**/*.")
-                && matches!(ext, "ts" | "tsx")
+                && matches!(ext, "ts" | "tsx" | "d.ts")
                 && !parent.is_empty()
                 && !parent.contains(['*', '?', '\\', '$'])
                 && Path::new(parent)
                     .components()
                     .all(|part| matches!(part, Component::CurDir | Component::Normal(_)))
             {
-                extension_trees.push((normalized(&root.path().join(parent)), ext));
+                extension_trees.push((normalized(&root.path().join(parent)), format!(".{ext}")));
                 continue;
             }
             // TypeScript excludes matching child directories as well as files.
@@ -1313,9 +1313,9 @@ fn project_sources(
             let source = Path::new(file);
             let path = root.path().join(source);
             if !implicit
-                && !extension_trees.iter().any(|(dir, ext)| {
-                    path.starts_with(dir) && path.extension().is_some_and(|e| e == *ext)
-                })
+                && !extension_trees
+                    .iter()
+                    .any(|(dir, suffix)| path.starts_with(dir) && file.ends_with(suffix))
                 && !included
                     .iter()
                     .any(|dir| path.starts_with(dir) && (dir.extension().is_none() || dir == &path))

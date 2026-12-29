@@ -2338,8 +2338,11 @@ class UserService {
  constructor(@InjectRepository(User) private db:Repository<User>){}
  find(input:Input) {
   return this.db.findOne({
-    where:{email:input.email}
-  })
+    where:{email:input.email},
+    select:["email"]
+  });
+  this.db.findOne({select:"email"});
+  this.db.findOne({select:[["email"]]});
  }
 }"#,
     )
@@ -2361,9 +2364,13 @@ class UserService {
         "User.email entity.ts:4",
         "UserService.find service.ts:6",
         "findOne L7 where key L8",
+        "findOne L7 select string projection item L9",
+        "UNKNOWN L11 unsupported TypeORM string projection shape or name",
+        "UNKNOWN L12 unsupported TypeORM string projection shape or name",
     ] {
         assert!(evidence.contains(expected), "{evidence}");
     }
+    assert_eq!(evidence.matches("projection item").count(), 1);
     fs::write(
         repo.0.join("typeorm.d.ts"),
         "export declare function Column(): any;",
@@ -2543,7 +2550,7 @@ class Api {
  constructor(private repo: Repository<User>, private store: Data, private r: Renamed, private hidden: Hidden){}
  run(){
    this.r.execute();
-   this.repo.findOne({where:{email:"x"}});
+   this.repo.findOne({where:{email:"x"},select:["email"]});
    this.store.account.findMany({orderBy:{name:'asc'}});
    this.hidden.fetch();
    read();
@@ -2573,6 +2580,8 @@ class Api {
             result.status.success()
                 && text.contains("Api.run api.ts:5")
                 && text.contains("WRITTEN n1 L")
+                && (!key.ends_with("User.email")
+                    || text.contains("item this.repo.findOne L7 select string projection"))
                 && text.contains("UNKNOWN import binding UnsupportedConfig")
                 && !text.contains("-->")
                 && !text.contains("-.->"),
@@ -2792,7 +2801,7 @@ fn trace_reports_lexical_arrow_sites_without_promoting_callbacks() {
     let repo = Repo::new();
     fs::write(
         repo.0.join("tsconfig.json"),
-        r#"{"include":["src/**/*.ts"]}"#,
+        r#"{"include":["src/**/*.ts","src/**/*.d.ts"]}"#,
     )
     .unwrap();
     fs::create_dir(repo.0.join("src")).unwrap();
@@ -3010,6 +3019,71 @@ class A {
             && missing.contains("tsconfig.json"),
         "{missing}"
     );
+}
+
+#[test]
+fn trace_preserves_argument_count_and_hyphenated_physical_candidates() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    let name = "receiver".repeat(10);
+    fs::write(
+        repo.0.join("schema.prisma"),
+        r#"model Cart {
+ id Int @map("item-id")
+ bad Int @map("ambiguous.name")
+ @@map("cart-items")
+}"#,
+    )
+    .unwrap();
+    fs::write(repo.0.join("app.ts"),format!("class Store {{ load(id:number){{}} }} class Service {{constructor(private {name}:Store){{}} run(){{this.{name}.load(3)}} }}")).unwrap();
+    let result = cli(&[
+        "mermaid",
+        path,
+        "--view",
+        "direct",
+        "--focus",
+        "Service.run",
+    ]);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        result.status.success() && text.contains("written argument count 1"),
+        "{text}"
+    );
+    let diagram = trace_diagram(&repo, "Cart.id");
+    assert!(
+        diagram.contains("cart-items.item-id")
+            && diagram.contains("Candidate Column DB identity UNKNOWN"),
+        "{diagram}"
+    );
+    let bad = trace_diagram(&repo, "Cart.bad");
+    assert!(
+        bad.contains("unsupported Prisma mapping") && !bad.contains("ambiguous.name"),
+        "{bad}"
+    );
+}
+
+#[test]
+fn trace_declaration_only_glob_does_not_grant_ownership_of_ts_files() {
+    use codebasecanvas_analyzer::trace::Kind;
+    let repo = Repo::new();
+    fs::create_dir(repo.0.join("src")).unwrap();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"include":["src/**/*.d.ts"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("src/entry.ts"),
+        "import {Column} from 'typeorm'; class User { @Column() email:string }",
+    )
+    .unwrap();
+    assert!(
+        cli(&["analyze", repo.0.to_str().unwrap(), "--trace"])
+            .status
+            .success()
+    );
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    assert!(!facts.iter().any(|f| f.kind == Kind::Column));
 }
 
 #[test]

@@ -704,7 +704,7 @@ fn record_trace(
             (part[i + 2].symbol(b'(')
                 && token.kind == Kind::String
                 && part.get(i + 4)?.symbol(b')')
-                && ident(name))
+                && name.split('-').all(ident))
             .then(|| name.to_string())
         };
         let table = rows(body).find(|row| {

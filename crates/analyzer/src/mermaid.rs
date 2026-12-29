@@ -1426,7 +1426,8 @@ fn direct_sites(
         let relevant = match f.kind {
             Kind::Unknown => {
                 (f.note.starts_with("written call ") && view != "columns")
-                    || (f.note.starts_with("written key ") && view != "calls")
+                    || ((f.note.starts_with("written key ") || f.note.starts_with("written item "))
+                        && view != "calls")
             }
             Kind::Call | Kind::TypedCall => view != "columns",
             Kind::Select
@@ -1560,7 +1561,7 @@ fn direct_sites(
                 (true, false) => "import binding UnsupportedConfig and project ownership",
                 (false, false) => "unverified syntax",
             };
-            let note = bounded_label(inherited.unwrap_or(statement), 220);
+            let note = bounded_label(inherited.unwrap_or(statement), 384);
             omitted |= note.contains("...");
             writeln!(
                 out,
@@ -1581,14 +1582,14 @@ fn direct_sites(
         .unwrap();
     }
     for f in links {
-        let mut note = bounded_label(&f.note, 220);
+        let mut note = bounded_label(&f.note, 384);
         if f.candidate {
             note.push_str(" candidate DB identity UNKNOWN");
         }
         let evidence = if matches!(f.kind, Kind::Call | Kind::TypedCall) {
             format!("call L{} {note}", f.line)
         } else {
-            format!("{note} key L{} {:?}", f.line, f.kind)
+            format!("{note} {} L{} {:?}", f.field_site(), f.line, f.kind)
         };
         if note.contains("...") {
             omitted = true;

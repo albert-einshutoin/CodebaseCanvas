@@ -57,6 +57,14 @@ impl Fact {
                 .into_iter()
                 .all(|s| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control))
     }
+    // Projection strings cite the array item, not an object property.
+    pub fn field_site(&self) -> &'static str {
+        if self.kind == Kind::Select && self.note.contains(" select string projection") {
+            "item"
+        } else {
+            "key"
+        }
+    }
     pub fn link(&self) -> bool {
         !matches!(self.kind, Kind::Unknown | Kind::Declare | Kind::Inject) && self.from != self.to
     }
@@ -81,7 +89,7 @@ fn unverified_query(facts: &mut [Fact], written: bool) {
             Kind::Select | Kind::Order | Kind::Filter | Kind::Insert | Kind::Update | Kind::Write
         );
         if written && key {
-            f.note = format!("written key {} UnsupportedConfig", f.note);
+            f.note = format!("written {} {} UnsupportedConfig", f.field_site(), f.note);
         } else if written {
             f.to = "?".into();
             f.note = format!("{} UnsupportedConfig ORM origin unknown", f.note);
@@ -337,7 +345,7 @@ impl Trace {
                     | Kind::Filter
                     | Kind::Insert
                     | Kind::Update
-                    | Kind::Write => "key",
+                    | Kind::Write => f.field_site(),
                     Kind::Unknown => {
                         if f.note.starts_with("written ") {
                             f.note.push_str(" nested arrow callback execution unknown");
