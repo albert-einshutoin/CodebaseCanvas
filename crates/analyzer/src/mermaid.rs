@@ -627,8 +627,8 @@ fn declarations(
 
 pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<String, Failure> {
     let graph = &snapshot.analysis.graph;
-    if view == "trace" {
-        return trace_view(graph, focus);
+    if matches!(view, "trace" | "calls" | "columns") {
+        return trace_view(graph, focus, view);
     }
     if view == "catalog" {
         return catalog(graph, focus);
@@ -1175,7 +1175,7 @@ fn summary(
     Ok(out)
 }
 
-fn trace_view(graph: &SystemGraph, focus: Option<&str>) -> Result<String, Failure> {
+fn trace_view(graph: &SystemGraph, focus: Option<&str>, view: &str) -> Result<String, Failure> {
     use codebasecanvas_analyzer::trace::{Kind, reach, short};
     use std::collections::BTreeSet;
     let query = focus.ok_or("Trace needs a qualified method, route, function or Model.field")?;
@@ -1187,7 +1187,11 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>) -> Result<String, Failur
         .ok_or("Trace was not collected. Refresh the snapshot.")?;
     let mut keys = BTreeSet::new();
     for f in facts {
-        for s in [&f.from, &f.to] {
+        // A written injection type is not a second declaration. Unknown
+        // attempts stay searchable so their reasons remain visible.
+        for s in
+            std::iter::once(&f.from).chain((f.link() || f.kind == Kind::Unknown).then_some(&f.to))
+        {
             if s != "?"
                 && (s == query
                     || short(s) == query
@@ -1245,6 +1249,9 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>) -> Result<String, Failur
         }
         return Ok(out);
     };
+    if view != "trace" {
+        return direct_sites(graph, facts, root, view);
+    }
     let (forward, more_a) = reach(facts, &keys, false, true);
     let (back, more_b) = reach(facts, &keys, true, true);
     let mut adjacent = BTreeSet::new();
@@ -1367,6 +1374,158 @@ fn trace_view(graph: &SystemGraph, focus: Option<&str>) -> Result<String, Failur
     out.push_str("  %% Static syntax only. Runtime, implicit columns and completeness unknown.\n");
     if out.len() > 16000 {
         return Err("Trace exceeds 16 KB. Narrow focus.".into());
+    }
+    Ok(out)
+}
+
+// Direct lookup puts each declaration on its node once. Citing a field
+// never requires following unrelated callers or reading the whole path.
+fn direct_sites(
+    graph: &SystemGraph,
+    facts: &[codebasecanvas_analyzer::trace::Fact],
+    root: &str,
+    view: &str,
+) -> Result<String, Failure> {
+    use codebasecanvas_analyzer::trace::{Kind, short};
+    let mut links = Vec::new();
+    let mut symbols = vec![root];
+    let mut gaps = Vec::new();
+    let mut omitted = false;
+    for f in facts.iter().filter(|f| f.from == root || f.to == root) {
+        if f.kind == Kind::Unknown {
+            gaps.push(f);
+            continue;
+        }
+        let relevant = match view {
+            "calls" => matches!(f.kind, Kind::Call | Kind::TypedCall),
+            "columns" => matches!(
+                f.kind,
+                Kind::Select
+                    | Kind::Order
+                    | Kind::Filter
+                    | Kind::Write
+                    | Kind::Update
+                    | Kind::Insert
+                    | Kind::Delete
+                    | Kind::Alter
+            ),
+            _ => false,
+        };
+        if !relevant {
+            continue;
+        }
+        let other = if f.from == root {
+            f.to.as_str()
+        } else {
+            f.from.as_str()
+        };
+        if links.len() >= MAX_EDGES || (!symbols.contains(&other) && symbols.len() == MAX_NODES) {
+            omitted = true;
+            continue;
+        }
+        if !symbols.contains(&other) {
+            symbols.push(other);
+        }
+        links.push(f);
+    }
+    let mut out = String::from("flowchart LR\n");
+    let mut declarations = HashMap::new();
+    let mut classes = HashMap::new();
+    for f in facts {
+        if f.kind == Kind::Declare || f.kind == Kind::Column {
+            if f.note == "class" {
+                classes.insert(f.from.as_str(), f.line);
+            }
+            declarations
+                .entry(f.from.as_str())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(f));
+        }
+    }
+    let mut ids = HashMap::new();
+    for (id, &symbol) in symbols.iter().enumerate() {
+        ids.insert(symbol, id);
+        let mut title = label(short(symbol));
+        if let Some(Some(f)) = declarations.get(symbol) {
+            write!(title, " {}:{}", label(&f.file), f.line).unwrap();
+            if let Some((owner, _)) = symbol.rsplit_once('.')
+                && let Some(line) = classes.get(owner)
+            {
+                write!(title, " class L{line}").unwrap();
+            }
+            if f.kind == Kind::Column {
+                write!(title, " {}", label(&f.note)).unwrap();
+                if f.candidate && f.to != short(symbol) {
+                    write!(title, " candidate {}", label(&f.to)).unwrap();
+                }
+            }
+        } else {
+            title.push_str(" UNKNOWN declaration");
+        }
+        if title.contains("...") {
+            omitted = true;
+        }
+        writeln!(out, "  n{id}[\"{title}\"]").unwrap();
+    }
+    if links.is_empty() && classes.contains_key(root) {
+        out.push_str("  %% Class scope. Use Class.method for sites.\n");
+    } else if links.is_empty() {
+        writeln!(
+            out,
+            "  %% UNKNOWN no verified direct {view} for this selector"
+        )
+        .unwrap();
+    }
+    for f in links {
+        let mut note = label(&f.note);
+        if f.candidate {
+            note.push_str(" candidate DB identity UNKNOWN");
+        }
+        let evidence = if view == "calls" {
+            format!("call L{} {note}", f.line)
+        } else {
+            format!("{note} key L{} {:?}", f.line, f.kind)
+        };
+        if note.contains("...") {
+            omitted = true;
+        }
+        let arrow = if f.candidate { "-.->" } else { "-->" };
+        writeln!(
+            out,
+            "  n{} {arrow}|{evidence}| n{}",
+            ids[f.from.as_str()],
+            ids[f.to.as_str()]
+        )
+        .unwrap();
+    }
+    for f in gaps.iter().take(MAX_NOTES) {
+        let site = if f.from == root
+            && declarations
+                .get(f.from.as_str())
+                .is_some_and(|d| d.is_some_and(|d| d.file == f.file))
+        {
+            format!("L{}", f.line)
+        } else {
+            format!("{}:{}", label(&f.file), f.line)
+        };
+        let target = if f.to == "?" {
+            String::new()
+        } else {
+            format!(" {}", label(short(&f.to)))
+        };
+        writeln!(out, "  %% UNKNOWN {site}{target} {}", label(&f.note)).unwrap();
+    }
+    if omitted
+        || gaps.len() > MAX_NOTES
+        || graph
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+    {
+        out.push_str("  %% UNKNOWN partial output or analysis. Verify gaps.\n");
+    }
+    if out.len() > 16000 {
+        return Err("Direct evidence exceeds 16 KB. Narrow focus.".into());
     }
     Ok(out)
 }

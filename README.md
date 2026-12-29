@@ -71,10 +71,12 @@ codebasecanvas analyze . --trace
 codebasecanvas mermaid . --view trace --focus AuthController.login
 codebasecanvas mermaid . --view trace --focus 'GET /users'
 codebasecanvas mermaid . --view trace --focus User.email
+codebasecanvas mermaid . --view calls --focus AuthService.login
+codebasecanvas mermaid . --view columns --focus User.email
 git diff --no-renames --name-only -z HEAD | codebasecanvas changes . --trace
 ```
 
-Webの **Calls and columns** で関数、列、ファイル、操作を検索します。シンボルを押して **Used by** から呼び出し元、**Uses** から利用先を辿れます。**Unknown only** にすると未解決の理由と位置が残ります。従来の **Call sites** は同じクラス内の解析件数です。MCPは `{"view":"trace","focus":"User.email"}` を指定します。複数の候補があれば `src/users.ts::UsersService.find` などファイルを指定してください。図のコメントは根拠のファイルと行、UNKNOWN、最大4段の追跡や件数による省略を示します。設定済みの質問フックでは「UserService.find が呼ぶ関数は？」「User.email はどこで検索条件に使われている？」のように対象を指定できます。
+Webの **Calls and columns** で関数、列、ファイル、操作を検索します。シンボルを押して **Used by** から呼び出し元、**Uses** から利用先を辿れます。**Unknown only** にすると未解決の理由と位置が残ります。従来の **Call sites** は同じクラス内の解析件数です。MCPは `{"view":"trace","focus":"User.email"}` を指定します。直接の呼び出しには `calls`、直接の論理列・クエリ調査には `columns` が使えます。この2つはノードに宣言位置、矢印に呼び出し元での操作・キーの行番号をまとめます。自動提示は質問に合わせてこれらを選び、APIからの経路や値の伝播には `trace` を使います。複数の候補があれば `src/users.ts::UsersService.find` などファイルを指定してください。図のコメントは根拠のファイルと行、UNKNOWN、最大4段の追跡や件数による省略を示します。設定済みの質問フックでは「UserService.find が呼ぶ関数は？」「User.email はどこで検索条件に使われている？」のように対象を指定できます。
 
 - TypeScriptは名前のあるトップレベル関数、関数式・アロー変数、クラスの直接呼び出しと、コンストラクタのプロパティに書かれた型のメソッド宣言を調べます。DIの宣言型への参照は `typed_call` です。プロバイダの差し替え、継承、動的な添字、コールバックの実行先を確定しません。引数は `#1`、プロパティは `#1.email`、戻り値は `#result` で区別し、直接の受け渡しを記録します。同じ引数の利用が単一の直接呼び出し・戻り値の範囲に収まる場合だけ値を追います。変換、複数箇所での使用、ループ、別名や変更の可能性がある場合は値の由来を不明とします。
 - 単一のPrismaスキーマと直接のPrismaClientまたは直接継承したクラス、TypeORMのRepository・Entity・Column等を調べます。対象は明示された where、select、data、orderBy等のキーです。ORM操作の行は注記の L、各キーの行はその観測の位置です。saveやupsertでは挿入と更新のどちらになるか不明です。Prismaのリテラルの @map と @@map、TypeORMの明記されたテーブル・列名を扱います。実DB、暗黙の列、命名規則による変換、複雑なネストや動的クエリは確認できません。
@@ -105,7 +107,7 @@ Webの **Declaration catalog** でファイル名・ルート・宣言名を絞�
 - NestJS のコンストラクタで `@Inject(Token)` の単一引数が一意なクラス値に解決できるときは、その要求先を記録します。文字列、式、型だけの参照、出自不明のデコレータは未解決のままにし、別の型注釈から補いません。実際に注入された実装は不明です。
 - `config/routes.rb` がある場合は Rails の解析範囲が不明であることを記録します。Rubyの静的な宣言は `--catalog` で別途確認できます。プロジェクトのRubyコードは実行しません。混在プロジェクトでは TypeScript の結果を引き続き確認できます。[対応計画](docs/FUTURE_ROADMAP.md)
 
-- コンストラクタで要求先が不明なときは引数番号と診断コードを示します。単純な `forwardRef` のコールバックや `provide` と `useClass` 等の識別子は観測情報です。実行時の結合は不明です。別名が適用されず、`baseUrl` 配下に対象scopeが存在しないと確認できる場合に限り、設定付きのscoped packageを外部指定子として扱います。プロジェクトの `references` は追跡せず、範囲外の参照を警告に残します。その設定がある場合はローカルの相対importを未解決とします。参照パスがすべて対象ルートの外側かつ祖先以外で、ルート設定の入力範囲と確認できるファイルのみ、親設定や別名が介在しないscoped packageの指定子を区別します。除外指定では `**/*.spec.ts` のような固定の接尾辞も扱えます。明示的な `files`、単純なディレクトリや `dir/**/*`、上記の除外指定以外の複雑なパターン、入れ子の設定など、対象範囲が不明な構成では判定を控えます。
+- コンストラクタで要求先が不明なときは引数番号と診断コードを示します。単純な `forwardRef` のコールバックや `provide` と `useClass` 等の識別子は観測情報です。実行時の結合は不明です。別名が適用されず、`baseUrl` 配下に対象scopeが存在しないと確認できる場合に限り、設定付きのscoped packageを外部指定子として扱います。`typeorm` は同じ所属・別名検査に加えて、`baseUrl` 直下に同名ディレクトリ、TS・JS・宣言ファイル、JSONなどが存在しないことを確認します。プロジェクトの `references` は追跡せず、範囲外の参照を警告に残します。その設定がある場合はローカルの相対importを未解決とします。参照パスがすべて対象ルートの外側かつ祖先以外で、ルート設定の入力範囲と確認できるファイルのみ、親設定や別名が介在しないscoped packageの指定子を区別します。除外指定では `**/*.spec.ts` のような固定の接尾辞も扱えます。明示的な `files`、単純なディレクトリや `dir/**/*`、上記の除外指定以外の複雑なパターン、入れ子の設定など、対象範囲が不明な構成では判定を控えます。
 
 ### Codex・Claude Code での自動先読み（Unix、プロジェクトごとに任意）
 

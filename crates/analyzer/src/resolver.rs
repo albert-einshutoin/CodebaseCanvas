@@ -887,7 +887,7 @@ fn resolve_target(
     // Validated explicit node: identities cannot be redirected by repository aliases.
     if config.bare
         && !raw.specifier.starts_with("node:")
-        && !config.unshadowed_scope(file, &raw.specifier)
+        && !config.unshadowed_package(file, &raw.specifier)
     {
         return unresolved(UnresolvedReason::UnsupportedConfig);
     }
@@ -1098,19 +1098,13 @@ impl ConfigImpact {
         (!facts.failed && !type_only && decl.kind == NodeKind::Class).then(|| decl.id.clone())
     }
 
-    // For @scope/pkg, local resolution via baseUrl needs an @scope
-    // directory. Only ENOENT is proof. Never follow a scope symlink or
-    // infer that a paths substitution failed just because it isn't indexed.
-    fn unshadowed_scope(&self, file: &str, specifier: &str) -> bool {
+    // Only ENOENT is proof. Never follow a symlink or infer that a paths
+    // substitution failed just because it isn't indexed.
+    fn unshadowed_package(&self, file: &str, specifier: &str) -> bool {
         let Some(config) = &self.scopes else {
             return false;
         };
-        let Some((scope, _)) = specifier.split_once('/') else {
-            return false;
-        };
         if !config.owners.contains(file)
-            || !scope.starts_with('@')
-            || scope.len() < 2
             || config.patterns.iter().any(|p| {
                 if let Some((prefix, suffix)) = p.split_once('*') {
                     specifier.starts_with(prefix) && specifier.ends_with(suffix)
@@ -1121,10 +1115,25 @@ impl ConfigImpact {
         {
             return false;
         }
-        config.base.as_ref().is_none_or(|base| {
-            fs::symlink_metadata(base.join(scope))
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        })
+        let absent = |name: &str| {
+            config.base.as_ref().is_none_or(|base| {
+                fs::symlink_metadata(base.join(name))
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            })
+        };
+        match specifier.split_once('/') {
+            // A local scoped package would require its scope directory.
+            Some((scope, _)) if scope.starts_with('@') && scope.len() >= 2 => absent(scope),
+            // TypeORM is the unscoped ORM recognizer. Unlike a scope, a bare
+            // package can also be shadowed by source and declaration files.
+            None if specifier == "typeorm" => [
+                "", ".ts", ".tsx", ".d.ts", ".js", ".jsx", ".json", ".mts", ".cts", ".d.mts",
+                ".d.cts", ".mjs", ".cjs",
+            ]
+            .iter()
+            .all(|ext| absent(&format!("{specifier}{ext}"))),
+            _ => false,
+        }
     }
 }
 

@@ -87,7 +87,7 @@ impl Index {
     pub fn for_view(view: &str) -> Self {
         match view {
             "catalog" => Self::Catalog,
-            "trace" => Self::Trace,
+            "trace" | "calls" | "columns" => Self::Trace,
             _ => Self::Basic,
         }
     }

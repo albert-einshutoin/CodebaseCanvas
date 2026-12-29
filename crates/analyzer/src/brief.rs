@@ -109,31 +109,43 @@ fn words(text: &str) -> Vec<(&str, bool)> {
     out
 }
 
-pub(crate) fn trace_view(question: &str, targets: &[String]) -> bool {
-    tracing(question)
-        && targets
-            .iter()
-            .any(|t| t.contains('.') || t.contains(" /") || !class_name(t))
+pub(crate) fn trace_view(question: &str, targets: &[String]) -> Option<&'static str> {
+    if !targets
+        .iter()
+        .any(|t| t.contains('.') || t.contains(" /") || !class_name(t))
+    {
+        return None;
+    }
+    let intent = trace_intent(question)?;
+    if targets.iter().any(|t| t.contains(" /")) {
+        Some("trace")
+    } else {
+        Some(intent)
+    }
 }
-fn tracing(question: &str) -> bool {
+fn trace_intent(question: &str) -> Option<&'static str> {
     let q = question.to_ascii_lowercase();
-    [
-        "関数",
-        "呼び",
-        "呼ん",
-        "呼ぶ",
-        "呼ば",
-        "呼出",
-        "利用箇所",
-        "使用箇所",
-        "使って",
-        "使われ",
+    let any = |terms: &[&str]| terms.iter().any(|t| q.contains(t));
+    if any(&[
         "引数の伝播",
         "戻り値",
-        "逆引",
-        "メソッドを使",
-        "参照元",
-        "参照先",
+        "マイグレーション",
+        "return value",
+        "data flow",
+        "transitive",
+        "経由",
+        "横断",
+        "影響範囲",
+        "経路",
+        "値の流れ",
+        "lineage",
+        "migration",
+        "call chain",
+        "間接",
+    ]) {
+        return Some("trace");
+    }
+    let columns = any(&[
         "カラム",
         "データベース",
         "クエリ",
@@ -154,7 +166,6 @@ fn tracing(question: &str) -> bool {
         "更新する",
         "テーブル",
         "フィルタ",
-        "マイグレーション",
         "prisma",
         "typeorm",
         "active record",
@@ -170,6 +181,61 @@ fn tracing(question: &str) -> bool {
         "reads from",
         "writes to",
         "accesses",
+        "絞りこ",
+        "検索キー",
+        "集計",
+        "db ",
+        "dbの",
+        "dbに",
+        "書き込",
+        "並び替",
+        "where条件",
+        "selects ",
+        "predicate",
+        "sort key",
+        "read or write",
+        "orm ",
+        "lookup key",
+        "querying",
+        "条件キー",
+        "key in ",
+        "data key",
+        "order option",
+        "並び順",
+        "更新対象",
+        "列を",
+    ]);
+    if columns {
+        return Some(
+            if any(&[
+                "呼び出しと",
+                "呼び出す関数と",
+                "calls and",
+                "callers and",
+                "through to",
+                "end to end",
+            ]) {
+                "trace"
+            } else {
+                "columns"
+            },
+        );
+    }
+    if any(&[
+        "関数",
+        "呼び",
+        "呼ん",
+        "呼ぶ",
+        "呼ば",
+        "呼出",
+        "利用箇所",
+        "使用箇所",
+        "使って",
+        "使われ",
+        "逆引",
+        "メソッドを使",
+        "参照元",
+        "参照先",
         "caller",
         "callee",
         "calls ",
@@ -177,8 +243,6 @@ fn tracing(question: &str) -> bool {
         "call ",
         "invok",
         "invocation",
-        "return value",
-        "data flow",
         "used by",
         "function ",
         "method use",
@@ -191,20 +255,27 @@ fn tracing(question: &str) -> bool {
         "referenced",
         "references ",
         "operation",
-        "predicate",
         "lookup",
-        "read or write",
         "reader",
         "writer",
         "method is used",
         "which methods",
         "what methods",
-    ]
-    .iter()
-    .any(|t| q.contains(t))
+        "どこから",
+        "呼び元",
+        "呼出元",
+        "dispatch",
+        "delegat",
+        "directly",
+        "受け手",
+        "実行先",
+    ]) {
+        return Some("calls");
+    }
+    None
 }
 pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
-    let trace = tracing(question);
+    let trace = trace_intent(question).is_some();
     let mut targets = Vec::new();
     let mut words = words(question).into_iter().peekable();
     let mut pending = None;
@@ -241,9 +312,15 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
             }
             format!("{token} {path}")
         } else if !prefix.is_empty()
-            && prefix
+            && (prefix
                 .rsplit_once(':')
                 .is_some_and(|(_, n)| n.parse::<u64>().is_ok())
+                || trace
+                    && (prefix == "rails"
+                        || prefix.ends_with(".ts")
+                        || prefix.ends_with(".tsx")
+                        || prefix.ends_with(".prisma")
+                        || prefix.ends_with(".rb")))
             || token.split_once(':').is_some_and(|(tag, tail)| {
                 matches!(
                     tag,
@@ -447,21 +524,12 @@ pub fn run(root: &Path, focus: Option<&str>) -> Result<(), String> {
     if targets.is_empty() {
         return Err("Unknown target. Name a class or route or specify --focus.".into());
     }
-    let diagram = match fetch(
-        root,
-        &targets,
-        if trace_view(&question, &targets) {
-            "trace"
-        } else {
-            "summary"
-        },
-    )
-    .map_err(|e| e.to_string())?
-    {
+    let view = trace_view(&question, &targets).unwrap_or("summary");
+    let diagram = match fetch(root, &targets, view).map_err(|e| e.to_string())? {
         Lookup::Diagram(parts) => parts.join("\n"),
         Lookup::Unknown { detail, .. } => return Err(detail),
     };
-    eprintln!("MCP dependency_diagram summary ok");
+    eprintln!("MCP dependency_diagram {view} ok");
     writeln!(
         io::stdout().lock(),
         "{}\n\n{GUIDANCE}\n{diagram}",

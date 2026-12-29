@@ -1889,16 +1889,56 @@ import {UserService} from './user.service';
     );
     wire["metadata"]["sourceIndex"]["trace"][0]["file"] = "absent.ts".into();
     assert!(SystemGraph::from_json(&wire.to_string()).is_err());
-    let mut hook = Command::new(env!("CARGO_BIN_EXE_codebasecanvas"))
-        .current_dir(&repo.0)
-        .args(["hook", ".", "--auto"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
+    for (question, tokens) in [
+        (
+            "User.emailはどの関数から参照されるカラム？",
+            &[
+                "findUnique L7 where key L8",
+                "schema.prisma:3",
+                "user.service.ts:5",
+            ][..],
+        ),
+        (
+            "Which method in UserService uses the column User.email?",
+            &["findUnique L7 where", "UserService.find", "User.email"][..],
+        ),
+        (
+            "Which method in ApiController calls UserService.find?",
+            &["call L5 this.users.find", "api.ts:5", "user.service.ts:5"][..],
+        ),
+        (
+            "UserService.find から呼び出す関数は？",
+            &["clean tools.ts:1", "call L6 import trim"][..],
+        ),
+        (
+            "GET /users からDBのカラムまでの経路は？",
+            &[
+                "ApiController.list",
+                "UserService.find",
+                "users.email_address",
+            ][..],
+        ),
+    ] {
+        let mut hook = Command::new(env!("CARGO_BIN_EXE_codebasecanvas"))
+            .current_dir(&repo.0)
+            .args(["hook", ".", "--auto"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            hook.stdin.take().unwrap(),
+            "{}",
+            serde_json::json!({"hook_event_name":"UserPromptSubmit","cwd":path,"prompt":question})
+        )
         .unwrap();
-    write!(hook.stdin.take().unwrap(),"{}",serde_json::json!({"hook_event_name":"UserPromptSubmit","cwd":path,"prompt":"User.emailはどの関数から参照されるカラム？"})).unwrap();
-    let result = hook.wait_with_output().unwrap();
-    assert!(String::from_utf8_lossy(&result.stdout).contains("findUnique L7 where"));
+        let result = hook.wait_with_output().unwrap();
+        assert!(result.status.success());
+        let text = String::from_utf8(result.stdout).unwrap();
+        for token in tokens {
+            assert!(text.contains(token), "{question} missing {token}: {text}");
+        }
+    }
 }
 #[test]
 fn trace_repository_rails_sql_and_unknowns() {
@@ -2226,4 +2266,79 @@ fn trace_rejects_ambiguous_rails_constants_across_files() {
             "{diagram}"
         );
     }
+}
+
+#[test]
+fn trace_typeorm_checks_base_url_shadowing_before_citing_a_column() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"compilerOptions":{"baseUrl":"."}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("entity.ts"),
+        r#"import {Entity, Column} from 'typeorm';
+@Entity() export class User {
+ @Column()
+ email:string;
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("service.ts"),
+        r#"import {Repository} from 'typeorm';
+import {InjectRepository} from '@nestjs/typeorm';
+import {User} from './entity';
+class UserService {
+ constructor(@InjectRepository(User) private db:Repository<User>){}
+ find(input:Input) {
+  return this.db.findOne({
+    where:{email:input.email}
+  })
+ }
+}"#,
+    )
+    .unwrap();
+    let direct = || {
+        let result = cli(&[
+            "mermaid",
+            path,
+            "--view",
+            "columns",
+            "--focus",
+            "UserService.find",
+        ]);
+        assert!(result.status.success());
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let evidence = direct();
+    for expected in [
+        "User.email entity.ts:4",
+        "UserService.find service.ts:6",
+        "findOne L7 where key L8",
+    ] {
+        assert!(evidence.contains(expected), "{evidence}");
+    }
+    fs::write(
+        repo.0.join("typeorm.d.ts"),
+        "export declare function Column(): any;",
+    )
+    .unwrap();
+    let shadowed = direct();
+    assert!(
+        shadowed.contains("UNKNOWN") && !shadowed.contains("-->"),
+        "{shadowed}"
+    );
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"compilerOptions":{"paths":{"type*":["./local/*"]}}}"#,
+    )
+    .unwrap();
+    let intercepted = direct();
+    assert!(
+        intercepted.contains("UNKNOWN") && !intercepted.contains("-->"),
+        "{intercepted}"
+    );
 }

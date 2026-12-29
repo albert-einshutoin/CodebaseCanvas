@@ -1021,8 +1021,8 @@ impl Collector<'_> {
                         b.line,
                         Kind::Inject,
                         &self.owner,
-                        &b.ty,
-                        &format!("receiver {name} type, runtime binding unknown"),
+                        b.target.as_deref().unwrap_or("?"),
+                        &format!("receiver {name} type {} runtime binding unknown", b.ty),
                     );
                     let Some(class) = &b.target else {
                         self.unknown(
