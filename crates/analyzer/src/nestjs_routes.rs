@@ -29,11 +29,26 @@ pub struct RouteFinding {
     pub evidence: Vec<Evidence>,
 }
 
-/// Unsupported findings are represented by diagnostics tied to existing declarations.
+/// Source observations remain separate from routes applied to the graph.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WrittenParameter {
+    pub annotation: Option<(String, String)>,
+    pub line: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WrittenController {
+    pub decorator_line: u64,
+    pub parameters: Vec<WrittenParameter>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RouteFindings {
     pub routes: Vec<RouteFinding>,
     pub diagnostics: Vec<Diagnostic>,
+    pub(crate) written_controllers: BTreeMap<String, WrittenController>,
+    pub(crate) written_routes: Vec<RouteFinding>,
 }
 impl RouteFindings {
     pub fn apply(&self, builder: &mut GraphBuilder) -> Result<(), String> {
@@ -246,6 +261,7 @@ impl Collector<'_> {
         decorators: &'a [Decorator<'a>],
         controller: bool,
         related: &str,
+        syntax_only: bool,
     ) -> (Vec<(&'a CallExpression<'a>, String)>, bool) {
         let mut calls = Vec::new();
         let mut unknown = false;
@@ -280,7 +296,10 @@ impl Collector<'_> {
             if binding.type_only && binding.specifier != "@nestjs/common" {
                 continue;
             }
-            if matches!(binding.resolution, Resolution::Unresolved { .. }) || binding.type_only {
+            let written = syntax_only && reference.written_nest;
+            if !written && matches!(binding.resolution, Resolution::Unresolved { .. })
+                || binding.type_only
+            {
                 self.diagnostic(decorator.span, related, "origin");
                 unknown = true;
                 continue;
@@ -288,7 +307,8 @@ impl Collector<'_> {
             if binding.specifier != "@nestjs/common" {
                 continue;
             }
-            if !matches!(&binding.resolution, Resolution::ExternalSymbol {specifier, exported_name, ..}
+            if !written
+                && !matches!(&binding.resolution, Resolution::ExternalSymbol {specifier, exported_name, ..}
                 if specifier == "@nestjs/common" && exported_name == &binding.exported_name)
             {
                 continue;
@@ -298,7 +318,7 @@ impl Collector<'_> {
             {
                 self.diagnostic(decorator.span, related, "configuration");
                 unknown = true;
-            } else if let Some(call) = call {
+            } else if let Some(call) = call.filter(|c| !c.optional) {
                 calls.push((call, binding.exported_name.clone()));
             } else {
                 self.diagnostic(decorator.span, related, "origin");
@@ -317,12 +337,64 @@ impl Collector<'_> {
             return;
         };
         let is_controller = node.kind == NodeKind::Controller;
-        let (calls, unknown) = self.decorators(&class.decorators, true, &controller_id);
+        let role = crate::nestjs_roles::written_role(class, self.file, self.resolver, "Controller")
+            .filter(|_| node.kind == NodeKind::Class && !ambiguous && declaration.class_value);
+        if let Some(start) = role {
+            // Preserve origin diagnostics on the original graph. Diagnostics
+            // that require assuming the written decorator stay in this view.
+            self.decorators(&class.decorators, true, &controller_id, false);
+            let mark = self.result.diagnostics.len();
+            self.collect_routes(class, &controller_id, true, false, true);
+            let constructors = crate::nestjs_di::constructors(class);
+            let mut parameters = Vec::new();
+            if let [constructor] = constructors.as_slice() {
+                let params = &constructor.value.params;
+                parameters.extend(params.items.iter().map(|p| {
+                    match crate::nestjs_di::binding(p, self.source) {
+                        Some((name, ty, line)) => WrittenParameter {
+                            annotation: Some((name, ty)),
+                            line,
+                        },
+                        None => WrittenParameter {
+                            annotation: None,
+                            line: line_at(self.source, p.pattern.span().start),
+                        },
+                    }
+                }));
+                if let Some(rest) = &params.rest {
+                    parameters.push(WrittenParameter {
+                        annotation: None,
+                        line: line_at(self.source, rest.span.start),
+                    });
+                }
+            }
+            self.result.written_controllers.insert(
+                controller_id.clone(),
+                WrittenController {
+                    decorator_line: line_at(self.source, start),
+                    parameters,
+                    diagnostics: self.result.diagnostics.split_off(mark),
+                },
+            );
+        } else {
+            self.collect_routes(class, &controller_id, is_controller, ambiguous, false);
+        }
+    }
+
+    fn collect_routes(
+        &mut self,
+        class: &Class<'_>,
+        controller_id: &str,
+        is_controller: bool,
+        ambiguous: bool,
+        written: bool,
+    ) {
+        let (calls, unknown) = self.decorators(&class.decorators, true, controller_id, written);
         if unknown {
             return;
         }
         if calls.len() > 1 {
-            self.diagnostic(class.span, &controller_id, "multiple");
+            self.diagnostic(class.span, controller_id, "multiple");
             return;
         }
         let Some((controller_call, _)) = calls.first() else {
@@ -332,15 +404,15 @@ impl Collector<'_> {
             return;
         }
         if ambiguous {
-            self.diagnostic(class.span, &controller_id, "ambiguous");
+            self.diagnostic(class.span, controller_id, "ambiguous");
             return;
         }
         let Some(prefix) = controller_path(controller_call) else {
-            self.diagnostic(controller_call.span, &controller_id, "path");
+            self.diagnostic(controller_call.span, controller_id, "path");
             return;
         };
         if normalize(&prefix, "").is_none() {
-            self.diagnostic(controller_call.span, &controller_id, "path");
+            self.diagnostic(controller_call.span, controller_id, "path");
             return;
         }
         let mut implementations = BTreeMap::new();
@@ -369,7 +441,7 @@ impl Collector<'_> {
             let handler_id = method.and_then(|m| {
                 m.key.static_name().map(|name| {
                     GraphBuilder::method_id(
-                        &controller_id,
+                        controller_id,
                         if m.r#static { "static" } else { "instance" },
                         &name,
                     )
@@ -379,10 +451,10 @@ impl Collector<'_> {
                 .as_deref()
                 .and_then(|id| self.builder.node(id))
                 .filter(|n| {
-                    n.kind == NodeKind::Method && n.parent_id.as_deref() == Some(&controller_id)
+                    n.kind == NodeKind::Method && n.parent_id.as_deref() == Some(controller_id)
                 });
-            let related = handler.map_or(controller_id.as_str(), |n| n.id.as_str());
-            let (routes, unknown) = self.decorators(decorators, false, related);
+            let related = handler.map_or(controller_id, |n| n.id.as_str());
+            let (routes, unknown) = self.decorators(decorators, false, related, written);
             if unknown || routes.is_empty() {
                 continue;
             }
@@ -412,8 +484,8 @@ impl Collector<'_> {
                 continue;
             };
             let site = self.site(call.span);
-            self.result.routes.push(RouteFinding {
-                controller_id: controller_id.clone(),
+            let route = RouteFinding {
+                controller_id: controller_id.to_owned(),
                 handler_id: handler.expect("validated handler").id.clone(),
                 http_method: http_method(export).expect("supported decorator").into(),
                 prefix: prefix.clone(),
@@ -425,15 +497,24 @@ impl Collector<'_> {
                     method.expect("validated method").key.span().start,
                     element.span().end,
                 )),
-                evidence: vec![Evidence {
-                    source: EvidenceSource::Nestjs,
-                    file: self.file.into(),
-                    line: Some(site.line),
-                    end_line: None,
-                    confidence: Confidence::Confirmed,
-                }],
+                evidence: if written {
+                    Vec::new()
+                } else {
+                    vec![Evidence {
+                        source: EvidenceSource::Nestjs,
+                        file: self.file.into(),
+                        line: Some(site.line),
+                        end_line: None,
+                        confidence: Confidence::Confirmed,
+                    }]
+                },
                 site,
-            });
+            };
+            if written {
+                self.result.written_routes.push(route);
+            } else {
+                self.result.routes.push(route);
+            }
         }
     }
 }

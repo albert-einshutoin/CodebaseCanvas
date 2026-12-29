@@ -116,6 +116,9 @@ pub struct ReferenceFinding {
     import: ImportFinding,
     /// Declaration-only evidence. Does not establish a module or a runtime binding.
     pub(crate) source_class: Option<String>,
+    // The import spelling and its lexical binding are known, but an inherited
+    // config can redirect the package. Never use this to classify a graph node.
+    pub(crate) written_nest: bool,
 }
 // Source declarations remain observable even when their symbol cannot be resolved uniquely.
 #[derive(Debug, Clone, PartialEq)]
@@ -313,6 +316,16 @@ impl ImportResolver {
                         consumer_id: reference.consumer.clone(),
                         import: finding.clone(),
                         source_class: source_class.clone(),
+                        written_nest: unsupported_config.inherited
+                            && !raw.unsupported
+                            && !finding.type_only
+                            && finding.specifier == "@nestjs/common"
+                            && matches!(
+                                finding.resolution,
+                                Resolution::Unresolved {
+                                    reason: UnresolvedReason::UnsupportedConfig
+                                }
+                            ),
                     });
                 }
                 if finding.type_only {
@@ -984,6 +997,7 @@ fn checked_request(
 
 #[derive(Default)]
 struct ConfigImpact {
+    inherited: bool,
     bare: bool,
     relative: bool,
     identity: Vec<String>,
@@ -993,12 +1007,13 @@ struct ConfigImpact {
 struct ScopedImports {
     base: Option<PathBuf>,
     patterns: Vec<String>,
+    source_alias: Option<(String, PathBuf)>,
     owners: std::collections::BTreeSet<String>,
 }
 
 impl ConfigImpact {
     // A written import and matching TS export can be cited even if full
-    // resolution is unsupported. No directory lookup, alias or index probing.
+    // resolution is unsupported. No directory lookup or index probing.
     fn source_class(
         &self,
         root: &RepositoryRoot,
@@ -1006,24 +1021,33 @@ impl ConfigImpact {
         file: &str,
         raw: &RawImport,
     ) -> Option<String> {
-        let config = self.scopes.as_ref()?;
-        let spec = raw.specifier.as_str();
+        let mut spec = raw.specifier.as_str();
         if raw.unsupported
             || raw.type_only
-            || !config.owners.contains(file)
-            || !spec
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"./_-".contains(&c))
+            || !self.inherited && !self.scopes.as_ref()?.owners.contains(file)
         {
             return None;
         }
         let base = if is_relative(spec) {
             root.path().join(file).parent()?.to_owned()
-        } else if config.patterns.is_empty() && is_external_specifier(spec) {
-            config.base.clone()?
+        } else if is_external_specifier(spec) {
+            let config = self.scopes.as_ref()?;
+            if config.patterns.is_empty() {
+                config.base.clone()?
+            } else {
+                let (prefix, dir) = config.source_alias.as_ref()?;
+                spec = spec.strip_prefix(prefix)?;
+                dir.clone()
+            }
         } else {
             return None;
         };
+        if !spec
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"./_-".contains(&c))
+        {
+            return None;
+        }
         // Only extend unqualified names and Nest's controller convention.
         // An explicit unsupported suffix never denotes a different .ts file.
         let path = match Path::new(spec).extension().and_then(|s| s.to_str()) {
@@ -1034,10 +1058,12 @@ impl ConfigImpact {
         };
         let target = normalized(&path);
         let key = target.strip_prefix(root.path()).ok()?.to_str()?;
-        if !config.owners.contains(key) || path.canonicalize().ok()? != target {
+        let facts = files.get(key)?;
+        if !self.inherited && !self.scopes.as_ref()?.owners.contains(key)
+            || path.canonicalize().ok()? != target
+        {
             return None;
         }
-        let facts = files.get(key)?;
         let (decl, type_only) = facts.exports.get(&raw.exported)?.as_ref()?;
         (!facts.failed && !type_only && decl.kind == NodeKind::Class).then(|| decl.id.clone())
     }
@@ -1080,25 +1106,36 @@ fn project_sources(
     raw: &serde_json::Value,
     sources: &[String],
 ) -> std::collections::BTreeSet<String> {
-    let trees = |key: &str| -> Option<Vec<PathBuf>> {
+    let mut excluded_suffixes = Vec::new();
+    let mut trees = |key: &str| -> Option<Vec<PathBuf>> {
         let Some(paths) = raw.get(key) else {
             return Some(Vec::new());
         };
-        paths
-            .as_array()?
-            .iter()
-            .map(|v| {
-                let path = v.as_str()?;
-                let path = path.strip_suffix("/**/*").unwrap_or(path);
-                if path.is_empty()
-                    || path.contains(['*', '?', '\\', '$'])
-                    || Path::new(path).is_absolute()
-                {
-                    return None;
-                }
-                Some(normalized(&root.path().join(path)))
-            })
-            .collect()
+        let mut dirs = Vec::new();
+        for v in paths.as_array()? {
+            let path = v.as_str()?;
+            // A basename suffix anywhere in the tree, e.g. **/*.spec.ts.
+            // Other wildcard shapes still leave project ownership unknown.
+            if key == "exclude"
+                && let Some(suffix) = path.strip_prefix("**/*")
+                && suffix.starts_with('.')
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                excluded_suffixes.push(suffix);
+                continue;
+            }
+            let path = path.strip_suffix("/**/*").unwrap_or(path);
+            if path.is_empty()
+                || path.contains(['*', '?', '\\', '$'])
+                || Path::new(path).is_absolute()
+            {
+                return None;
+            }
+            dirs.push(normalized(&root.path().join(path)));
+        }
+        Some(dirs)
     };
     let (Some(included), Some(mut excluded)) = (trees("include"), trees("exclude")) else {
         return Default::default();
@@ -1135,6 +1172,9 @@ fn project_sources(
                 part.starts_with('.')
                     || matches!(part.as_ref(), "bower_components" | "jspm_packages")
             }) || excluded.iter().any(|dir| path.starts_with(dir))
+                || excluded_suffixes
+                    .iter()
+                    .any(|suffix| file.ends_with(suffix))
                 || file.ends_with(".tsx")
                     && sources
                         .binary_search_by(|s| s.as_str().cmp(&file[..file.len() - 1]))
@@ -1195,6 +1235,10 @@ fn check_config(
         || module_suffixes;
     let relative = inherited_or_custom || !config.references.is_empty();
     let mut impact = ConfigImpact {
+        inherited: config.extends.is_some()
+            && path.parent() == Some(root.path())
+            && config.compiler_options.root_dirs.is_none()
+            && !module_suffixes,
         relative,
         identity: Vec::new(),
         scopes: None,
@@ -1269,9 +1313,38 @@ fn check_config(
             .is_none_or(|p| p.is_dir() && p.canonicalize().is_ok_and(|c| c == normalized(p)))
             && patterns.iter().all(|p| p.matches('*').count() <= 1)
         {
+            // Only a single prefix with one literal local directory. An alias
+            // observation does not resolve a graph import, even on a match.
+            let source_alias = raw["compilerOptions"]["paths"]
+                .as_object()
+                .and_then(|paths| {
+                    if paths.len() != 1 {
+                        return None;
+                    }
+                    let (pattern, targets) = paths.iter().next()?;
+                    let prefix = pattern.strip_suffix('*')?;
+                    let [target] = targets.as_array()?.as_slice() else {
+                        return None;
+                    };
+                    let dir = target.as_str()?.strip_suffix("/*")?;
+                    let dir = dir.strip_prefix("./").unwrap_or(dir);
+                    if !prefix.ends_with('/')
+                        || !is_external_specifier(dir)
+                        || !dir
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"./_-".contains(&b))
+                    {
+                        return None;
+                    }
+                    Some((
+                        prefix.to_owned(),
+                        base.as_deref().unwrap_or(root.path()).join(dir),
+                    ))
+                });
             impact.scopes = Some(ScopedImports {
                 base,
                 patterns,
+                source_alias,
                 owners: project_sources(root, &raw, sources),
             });
         }
