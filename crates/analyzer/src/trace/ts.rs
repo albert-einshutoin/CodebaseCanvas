@@ -144,7 +144,7 @@ struct Collector<'s> {
     nested: u32,
     returning: bool,
     instance: bool,
-    params: BTreeMap<u32, (usize, u32)>,
+    params: BTreeMap<u32, usize>,
 }
 
 fn key<'a>(p: &'a PropertyKey<'_>) -> Option<&'a str> {
@@ -514,12 +514,9 @@ impl Collector<'_> {
         );
         for (i, param) in p.items.iter().enumerate() {
             if let BindingPattern::BindingIdentifier(id) = &param.pattern {
-                let until = id
-                    .symbol_id
-                    .get()
-                    .map(|sym| self.first_escape(sym))
-                    .unwrap_or(0);
-                self.params.insert(id.span.start, (i + 1, until));
+                if id.symbol_id.get().is_some_and(|sym| self.direct_use(sym)) {
+                    self.params.insert(id.span.start, i + 1);
+                }
                 let ty = param
                     .type_annotation
                     .as_ref()
@@ -548,37 +545,46 @@ struct Query<'s> {
     prisma: bool,
 }
 impl Collector<'_> {
-    // Reject provenance after a write, alias or a possible mutation through a
-    // receiver. A property write does not set the root binding's write flag.
-    fn first_escape(&self, sym: oxc_semantic::SymbolId) -> u32 {
-        let mut until = u32::MAX;
+    // Only a single direct call or return can consume the parameter. Multiple
+    // field reads for one object literal are fine. Do not reason about execution
+    // order, aliases or mutations across statements, loops or closures.
+    fn direct_use(&self, sym: oxc_semantic::SymbolId) -> bool {
+        let mut site = None;
         for reference in self.scopes.get_resolved_references(sym) {
             if reference.is_write() {
-                return 0;
+                return false;
             }
             let id = reference.node_id();
             let at = self.nodes.get_node(id).span().start;
-            let mut member = false;
+            let mut use_site = None;
             for parent in self.nodes.ancestors(id) {
                 match parent.kind() {
-                    AstKind::StaticMemberExpression(_) => {
-                        member = true;
-                        continue;
+                    AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => {
+                        use_site.get_or_insert(parent.span());
+                        break;
                     }
-                    AstKind::ParenthesizedExpression(_)
-                    | AstKind::TSAsExpression(_)
-                    | AstKind::TSNonNullExpression(_)
-                    | AstKind::TSTypeAssertion(_)
-                    | AstKind::TSSatisfiesExpression(_) => continue,
+                    AstKind::ForStatement(_)
+                    | AstKind::ForInStatement(_)
+                    | AstKind::ForOfStatement(_)
+                    | AstKind::WhileStatement(_)
+                    | AstKind::DoWhileStatement(_) => return false,
+                    _ if use_site.is_some() => continue,
+                    AstKind::StaticMemberExpression(_)
+                    | AstKind::ObjectProperty(_)
+                    | AstKind::ObjectExpression(_)
+                    | AstKind::ArrayExpression(_) => continue,
+                    AstKind::CallExpression(call) if at >= call.callee.span().end => (),
                     AstKind::ReturnStatement(_) => (),
-                    AstKind::ObjectProperty(_) if member => (),
-                    AstKind::CallExpression(call) if member && at >= call.callee.span().end => (),
-                    _ => until = until.min(at),
+                    _ => return false,
                 }
-                break;
+                use_site = Some(parent.span());
             }
+            if use_site.is_none() || (site.is_some() && site != use_site) {
+                return false;
+            }
+            site = use_site;
         }
-        until
+        site.is_some()
     }
     fn flow_source(&mut self, value: &Expression<'_>) -> Option<String> {
         let mut base = value;
@@ -592,10 +598,7 @@ impl Collector<'_> {
             .scopes
             .get_reference(id.reference_id.get()?)
             .symbol_id()?;
-        let (i, until) = self.params.get(&self.scopes.symbol_span(sym).start)?;
-        if id.span.start > *until || *until == 0 {
-            return None;
-        }
+        let i = self.params.get(&self.scopes.symbol_span(sym).start)?;
         let written = access(value)?;
         let base = format!("{}#{i}", self.owner);
         let field = format!("{base}{}", written.strip_prefix(id.name.as_str())?);

@@ -1973,6 +1973,7 @@ class Store {
    object.query('UPDATE users SET email = $1');
    return local;
  }
+ direct(dto:Input){this.real.user.update({where:{id:dto.a},data:{id:dto.b}})}
 }
 function inner(a:number){return a}
 function outer(dto:Input){return inner(dto.a)}
@@ -2005,7 +2006,12 @@ class Wrap { own(a:Input){return this.read(a.b)} read(value:number){return value
             "{note} {facts:?}"
         );
     }
-    assert!(facts.iter().any(|f| f.from == "test.ts::Store.get#1.b"
+    assert!(
+        !facts
+            .iter()
+            .any(|f| f.from == "test.ts::Store.get#1.b" && f.link())
+    );
+    assert!(facts.iter().any(|f| f.from == "test.ts::Store.direct#1.b"
         && f.kind == Kind::Argument
         && f.to == "schema.prisma::User.id"));
     for (from, to, kind) in [
@@ -2148,6 +2154,9 @@ class Store {
  this.client.user.update({where: {email: dto.email+"x"}, data: {email: dto.email}});
  }
 }
+function pass(dto: Input){ mutate(dto.profile); return save(dto.profile.email) }
+function wrap(dto: Input){ const a={p:dto.profile}; a.p.email="x"; return dto.profile.email }
+function loop(dto: Input){ while (ok) { save(dto.email); dto.email="x"; } }
 "#,
     )
     .unwrap();
@@ -2157,7 +2166,7 @@ class Store {
             .success()
     );
     let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
-    for line in [5, 7, 8, 9, 13] {
+    for line in [5, 7, 8, 9, 13, 16, 17, 18] {
         assert!(
             facts
                 .iter()
@@ -2165,11 +2174,9 @@ class Store {
             "missing unknown at {line}: {facts:?}"
         );
     }
-    assert!(
-        !facts
-            .iter()
-            .any(|f| f.from.ends_with("#1.email") && f.link())
-    );
+    assert!(!facts.iter().any(|f| (f.from.ends_with("#1.email")
+        || f.from.ends_with("#1.profile.email"))
+        && f.link()));
     assert!(
         !facts
             .iter()
@@ -2182,5 +2189,39 @@ class Store {
         facts
             .iter()
             .any(|f| f.line == 13 && f.note.contains("derived field"))
+    );
+}
+
+#[test]
+fn trace_rejects_ambiguous_rails_constants_across_files() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.0.join("app/models")).unwrap();
+    fs::create_dir_all(repo.0.join("db")).unwrap();
+    fs::write(
+        repo.0.join("app/models/user.rb"),
+        "class User < ApplicationRecord\n self.table_name = 'users'\nend",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("db/schema.rb"),
+        "create_table 'users' do |t|\n t.string 'email'\nend",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("app/models/admin.rb"),
+        "class Admin\n def lookup\n User.where(email: key)\n end\nend",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("app/models/shadow.rb"),
+        "class Admin\n class User\n end\nend",
+    )
+    .unwrap();
+    let diagram = trace_diagram(&repo, "Admin.lookup");
+    assert!(
+        diagram.contains("UNKNOWN")
+            && diagram.contains("ambiguous Ruby constant")
+            && !diagram.contains("db/schema.rb"),
+        "{diagram}"
     );
 }

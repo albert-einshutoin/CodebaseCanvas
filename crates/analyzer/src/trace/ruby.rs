@@ -19,6 +19,7 @@ fn literal<'s>(n: Node<'_>, s: &'s str) -> Option<&'s str> {
 pub(super) struct Bindings {
     routes: Vec<crate::catalog::Fact>,
     columns: Vec<(String, String, String, u64)>,
+    nested_constants: std::collections::BTreeSet<String>,
     tables: std::collections::BTreeMap<String, Vec<String>>,
     controllers: std::collections::BTreeMap<String, Vec<String>>,
 }
@@ -46,6 +47,12 @@ impl Bindings {
             let attr = |key| n.child_by_field_name(key).map(|c| text(c, s));
             match n.kind() {
                 "module" | "class" => {
+                    if let Some(raw) = attr("name")
+                        && (!class.is_empty() || raw.contains("::"))
+                        && let Some(leaf) = raw.rsplit("::").next()
+                    {
+                        self.nested_constants.insert(leaf.to_owned());
+                    }
                     let Some(name) = attr("name").filter(|v| ident(v)) else {
                         out.unknown(file, line, &owner, "dynamic Ruby namespace");
                         continue;
@@ -77,6 +84,14 @@ impl Bindings {
                                     .push(table.into());
                             }
                         }
+                    }
+                }
+                "assignment" if !class.is_empty() => {
+                    if let Some(name) = attr("left")
+                        .filter(|name| name.starts_with(|c: char| c.is_ascii_uppercase()))
+                    {
+                        self.nested_constants
+                            .insert(name.rsplit("::").next().unwrap_or(name).to_string());
                     }
                 }
                 "method" | "singleton_method" => {
@@ -255,6 +270,19 @@ impl Bindings {
         Ok(())
     }
     pub(super) fn resolve(self, out: &mut Trace) {
+        // Ruby resolves a bare constant through its lexical nesting. Without
+        // loading Ruby we cannot choose between same-named declarations.
+        for fact in &mut out.facts {
+            if let Some((model, _)) = fact
+                .to
+                .strip_prefix("rails::")
+                .and_then(|s| s.split_once('.'))
+                && self.nested_constants.contains(model)
+            {
+                fact.kind = Kind::Unknown;
+                fact.note = "ambiguous Ruby constant in nested lexical scope".into();
+            }
+        }
         for route in self.routes {
             if route.kind == crate::catalog::Kind::RailsRoute
                 && let Some(target) = route.target
