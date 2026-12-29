@@ -114,6 +114,8 @@ pub struct ReferenceFinding {
     pub consumer_id: Option<String>,
     // Kept with the reference so file/offset lookups never re-resolve a spelling.
     import: ImportFinding,
+    /// Declaration-only evidence. Does not establish a module or a runtime binding.
+    pub(crate) source_class: Option<String>,
 }
 // Source declarations remain observable even when their symbol cannot be resolved uniquely.
 #[derive(Debug, Clone, PartialEq)]
@@ -294,6 +296,13 @@ impl ImportResolver {
                 if let Resolution::Unresolved { reason } = &finding.resolution {
                     result.diagnostics.push(diagnostic(&finding.site, reason));
                 }
+                let source_class = match &finding.resolution {
+                    Resolution::Unresolved {
+                        reason:
+                            UnresolvedReason::UnsupportedConfig | UnresolvedReason::MissingModule,
+                    } => unsupported_config.source_class(root, &files, file, raw),
+                    _ => None,
+                };
                 for reference in facts
                     .references
                     .iter()
@@ -303,6 +312,7 @@ impl ImportResolver {
                         site: reference.site.clone(),
                         consumer_id: reference.consumer.clone(),
                         import: finding.clone(),
+                        source_class: source_class.clone(),
                     });
                 }
                 if finding.type_only {
@@ -987,6 +997,51 @@ struct ScopedImports {
 }
 
 impl ConfigImpact {
+    // A written import and matching TS export can be cited even if full
+    // resolution is unsupported. No directory lookup, alias or index probing.
+    fn source_class(
+        &self,
+        root: &RepositoryRoot,
+        files: &BTreeMap<String, Arc<FileFacts>>,
+        file: &str,
+        raw: &RawImport,
+    ) -> Option<String> {
+        let config = self.scopes.as_ref()?;
+        let spec = raw.specifier.as_str();
+        if raw.unsupported
+            || raw.type_only
+            || !config.owners.contains(file)
+            || !spec
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"./_-".contains(&c))
+        {
+            return None;
+        }
+        let base = if is_relative(spec) {
+            root.path().join(file).parent()?.to_owned()
+        } else if config.patterns.is_empty() && is_external_specifier(spec) {
+            config.base.clone()?
+        } else {
+            return None;
+        };
+        // Only extend unqualified names and Nest's controller convention.
+        // An explicit unsupported suffix never denotes a different .ts file.
+        let path = match Path::new(spec).extension().and_then(|s| s.to_str()) {
+            Some("ts" | "tsx") => base.join(spec),
+            Some("js") => base.join(spec).with_extension("ts"),
+            Some("controller") | None => base.join(format!("{spec}.ts")),
+            _ => return None,
+        };
+        let target = normalized(&path);
+        let key = target.strip_prefix(root.path()).ok()?.to_str()?;
+        if !config.owners.contains(key) || path.canonicalize().ok()? != target {
+            return None;
+        }
+        let facts = files.get(key)?;
+        let (decl, type_only) = facts.exports.get(&raw.exported)?.as_ref()?;
+        (!facts.failed && !type_only && decl.kind == NodeKind::Class).then(|| decl.id.clone())
+    }
+
     // For @scope/pkg, local resolution via baseUrl needs an @scope
     // directory. Only ENOENT is proof. Never follow a scope symlink or
     // infer that a paths substitution failed just because it isn't indexed.

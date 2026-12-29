@@ -230,7 +230,7 @@ pub(crate) enum Lookup {
     },
 }
 
-pub(crate) fn fetch(root: &Path, targets: &[String]) -> io::Result<Lookup> {
+pub(crate) fn fetch(root: &Path, targets: &[String], view: &str) -> io::Result<Lookup> {
     let mut child = Command::new(std::env::current_exe()?)
         .arg("mcp")
         .arg(root)
@@ -268,7 +268,7 @@ pub(crate) fn fetch(root: &Path, targets: &[String]) -> io::Result<Lookup> {
                 output,
                 "{}",
                 json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
-                    "name":"dependency_diagram","arguments":{"focus":focus,"view":"summary","refresh":false}
+                    "name":"dependency_diagram","arguments":{"focus":focus,"view":view,"refresh":false}
                 }})
             )?;
 
@@ -338,7 +338,7 @@ pub fn run(root: &Path, focus: Option<&str>) -> Result<(), String> {
     if targets.is_empty() {
         return Err("Unknown target. Name a class or route or specify --focus.".into());
     }
-    let diagram = match fetch(root, &targets).map_err(|e| e.to_string())? {
+    let diagram = match fetch(root, &targets, "summary").map_err(|e| e.to_string())? {
         Lookup::Diagram(parts) => parts.join("\n"),
         Lookup::Unknown { detail, .. } => return Err(detail),
     };
