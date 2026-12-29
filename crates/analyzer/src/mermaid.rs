@@ -600,7 +600,11 @@ fn declarations(
         out.push_str("%% UNKNOWN more declarations omitted\n");
     }
     if let Some(syntax) = written {
-        writeln!(out, "%% @nestjs/common Controller syntax L{} / UNKNOWN NESTJS_ROLE_UNRESOLVED (tsconfig.json extends) / literal declarations only",syntax.decorator_line).unwrap();
+        writeln!(
+            out,
+            "%% @nestjs/common Controller syntax L{} / UNKNOWN NESTJS_ROLE_UNRESOLVED (tsconfig.json {}) / literal declarations only",
+            syntax.decorator_line, syntax.declaration_scope
+        ).unwrap();
         for d in syntax.diagnostics.iter().take(4) {
             writeln!(
                 out,

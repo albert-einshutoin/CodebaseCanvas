@@ -492,6 +492,81 @@ import {InvoiceController as Local} from './invoice.controller';
 }
 
 #[test]
+fn virtual_roots_expose_literal_routes_without_searching_other_roots_for_registrations() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"compilerOptions": {
+            // An unrelated external alias must not be read.
+            "paths":{"shared":["../shared"]}, "rootDirs":["src","overlay"]
+        }, "include": ["src","overlay"]}"#,
+    )
+    .unwrap();
+    for dir in ["src", "overlay"] {
+        fs::create_dir(repo.0.join(dir)).unwrap();
+    }
+    fs::write(
+        repo.0.join("src/item.controller.ts"),
+        "import {Controller, Get} from '@nestjs/common';
+@Controller('items') export class ItemController {
+  constructor(private store: Store) {}
+  @Get('all') list() {}
+}",
+    )
+    .unwrap();
+    let module = |name: &str| {
+        format!(
+            "import {{Module}} from '@nestjs/common';
+import {{ItemController}} from './item.controller';
+@Module({{controllers:[ItemController]}}) export class {name} {{}}"
+        )
+    };
+    fs::write(repo.0.join("src/local.ts"), module("LocalModule")).unwrap();
+    fs::write(repo.0.join("overlay/other.ts"), module("OverlayModule")).unwrap();
+    // Unowned copies must neither make the route ambiguous nor supply a
+    // registration for the local controller via a relative import.
+    for dir in ["excluded", "src/child"] {
+        let dir = repo.0.join(dir);
+        fs::create_dir(&dir).unwrap();
+        fs::copy(repo.0.join("src/item.controller.ts"), dir.join("copy.ts")).unwrap();
+    }
+    fs::write(repo.0.join("src/child/tsconfig.json"), "{}").unwrap();
+    fs::write(
+        repo.0.join("src/child/container.ts"),
+        module("ChildModule").replace("./item.controller", "../item.controller"),
+    )
+    .unwrap();
+    let show = |view| cli(&["mermaid", path, "--view", view, "--focus", "GET /items/all"]);
+    let out = show("summary");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    for fact in [
+        "tsconfig.json rootDirs",
+        "store:Store L3",
+        "handler list L4",
+        "LocalModule controllers entry src/local.ts:3",
+        "binding UNKNOWN",
+    ] {
+        assert!(text.contains(fact), "{text}");
+    }
+    assert!(
+        !text.contains("OverlayModule") && !text.contains("ChildModule") && !text.contains("-->"),
+        "{text}"
+    );
+    assert!(!show("graph").status.success());
+    assert!(cli(&["analyze", path]).status.success());
+    assert!(!repo.graph().nodes.iter().any(|n| matches!(
+        n.kind,
+        NodeKind::Module | NodeKind::Controller | NodeKind::Endpoint
+    )));
+}
+
+#[test]
 fn signature_observes_only_single_local_alias_substitutions() {
     let repo = Repo::new();
     fs::create_dir(repo.0.join("src")).unwrap();

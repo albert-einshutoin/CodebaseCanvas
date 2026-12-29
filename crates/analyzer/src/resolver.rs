@@ -116,9 +116,9 @@ pub struct ReferenceFinding {
     import: ImportFinding,
     /// Declaration-only evidence. Does not establish a module or a runtime binding.
     pub(crate) source_class: Option<String>,
-    // The import spelling and its lexical binding are known, but an inherited
-    // config can redirect the package. Never use this to classify a graph node.
-    pub(crate) written_nest: bool,
+    // Name the config that limits a direct Nest import to syntax evidence.
+    // Never use this to classify a graph node.
+    pub(crate) written_nest: Option<&'static str>,
 }
 // Source declarations remain observable even when their symbol cannot be resolved uniquely.
 #[derive(Debug, Clone, PartialEq)]
@@ -309,6 +309,17 @@ impl ImportResolver {
                     } => unsupported_config.source_class(root, &files, file, raw),
                     _ => None,
                 };
+                let written_nest = unsupported_config.declaration_scope(file).filter(|_| {
+                    !raw.unsupported
+                        && !finding.type_only
+                        && finding.specifier == "@nestjs/common"
+                        && matches!(
+                            finding.resolution,
+                            Resolution::Unresolved {
+                                reason: UnresolvedReason::UnsupportedConfig
+                            }
+                        )
+                });
                 for reference in facts
                     .references
                     .iter()
@@ -319,16 +330,7 @@ impl ImportResolver {
                         consumer_id: reference.consumer.clone(),
                         import: finding.clone(),
                         source_class: source_class.clone(),
-                        written_nest: unsupported_config.inherited
-                            && !raw.unsupported
-                            && !finding.type_only
-                            && finding.specifier == "@nestjs/common"
-                            && matches!(
-                                finding.resolution,
-                                Resolution::Unresolved {
-                                    reason: UnresolvedReason::UnsupportedConfig
-                                }
-                            ),
+                        written_nest,
                     });
                 }
                 if finding.type_only {
@@ -1004,6 +1006,7 @@ fn checked_request(
 #[derive(Default)]
 struct ConfigImpact {
     inherited: bool,
+    virtual_root_sources: std::collections::BTreeSet<String>,
     bare: bool,
     relative: bool,
     identity: Vec<String>,
@@ -1018,6 +1021,24 @@ struct ScopedImports {
 }
 
 impl ConfigImpact {
+    fn declaration_scope(&self, file: &str) -> Option<&'static str> {
+        if self.inherited {
+            Some("extends")
+        } else {
+            self.virtual_root_sources
+                .contains(file)
+                .then_some("rootDirs")
+        }
+    }
+
+    fn can_cite_source(&self, file: &str) -> bool {
+        self.declaration_scope(file).is_some()
+            || self
+                .scopes
+                .as_ref()
+                .is_some_and(|s| s.owners.contains(file))
+    }
+
     // A written import and matching TS export can be cited even if full
     // resolution is unsupported. No directory lookup or index probing.
     fn source_class(
@@ -1028,10 +1049,7 @@ impl ConfigImpact {
         raw: &RawImport,
     ) -> Option<String> {
         let mut spec = raw.specifier.as_str();
-        if raw.unsupported
-            || raw.type_only
-            || !self.inherited && !self.scopes.as_ref()?.owners.contains(file)
-        {
+        if raw.unsupported || raw.type_only || !self.can_cite_source(file) {
             return None;
         }
         let base = if is_relative(spec) {
@@ -1065,9 +1083,7 @@ impl ConfigImpact {
         let target = normalized(&path);
         let key = target.strip_prefix(root.path()).ok()?.to_str()?;
         let facts = files.get(key)?;
-        if !self.inherited && !self.scopes.as_ref()?.owners.contains(key)
-            || path.canonicalize().ok()? != target
-        {
+        if !self.can_cite_source(key) || path.canonicalize().ok()? != target {
             return None;
         }
         let (decl, type_only) = facts.exports.get(&raw.exported)?.as_ref()?;
@@ -1235,16 +1251,23 @@ fn check_config(
     // paths/baseUrl alone affect bare specifiers, not the supported relative lookup.
     // The supported config anchor is the project root. A symlink to a
     // nested config can move paths and baseUrl independently of the root.
-    let inherited_or_custom = path.parent() != Some(root.path())
-        || config.extends.is_some()
-        || config.compiler_options.root_dirs.is_some()
-        || module_suffixes;
+    let custom = path.parent() != Some(root.path()) || module_suffixes;
+    let virtual_roots = config.compiler_options.root_dirs.is_some();
+    let inherited_or_custom = custom || config.extends.is_some() || virtual_roots;
     let relative = inherited_or_custom || !config.references.is_empty();
     let mut impact = ConfigImpact {
-        inherited: config.extends.is_some()
-            && path.parent() == Some(root.path())
-            && config.compiler_options.root_dirs.is_none()
-            && !module_suffixes,
+        inherited: !custom && config.extends.is_some() && !virtual_roots,
+        // An overlay can redirect a relative request. Cite only physical
+        // matches with both files owned by this project. Never probe other roots.
+        virtual_root_sources: if virtual_roots
+            && !custom
+            && config.extends.is_none()
+            && config.references.is_empty()
+        {
+            project_sources(root, &raw, sources)
+        } else {
+            Default::default()
+        },
         relative,
         identity: Vec::new(),
         scopes: None,

@@ -35,7 +35,7 @@ pub struct Snapshot {
     pub exports: Vec<(String, String, u64)>,
     /// Literal controllers entries with a lexical or source-export match but no graph edge.
     pub controller_mentions: Vec<ControllerMention>,
-    /// Literal decorator syntax when tsconfig inheritance prevents role resolution.
+    /// Literal decorator syntax when tsconfig options prevent role resolution.
     pub written_controllers: std::collections::BTreeMap<String, nestjs_routes::WrittenController>,
     pub written_routes: Vec<nestjs_routes::RouteFinding>,
     // Multiple fields can produce the same diagnostic on one line. Keep
