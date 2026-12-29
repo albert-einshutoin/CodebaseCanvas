@@ -221,6 +221,9 @@ impl ImportResolver {
             filesystem.clone(),
             ResolveOptions {
                 extensions: vec![".ts".into(), ".tsx".into()],
+                // RootFileSystem checks every probe and relative_path canonicalizes
+                // the winner. Avoid a second link walk through ancestors above root.
+                symlinks: false,
                 modules: vec![],
                 main_fields: vec![],
                 exports_fields: vec![],
@@ -822,12 +825,15 @@ fn resolve_target(
         if config.relative {
             return unresolved(UnresolvedReason::UnsupportedConfig);
         }
-        // Keep denied filesystem probes observable even for repeated unresolved requests.
-        resolver.clear_cache();
         filesystem.denied.store(false, Ordering::Relaxed);
         let resolved = resolver.resolve_file(root.path().join(file), &raw.specifier);
-        if resolved.is_err() && filesystem.denied.load(Ordering::Relaxed) {
-            return unresolved(UnresolvedReason::BoundaryViolation);
+        // Oxc caches denied probes as misses. Never reuse those entries, even
+        // when a later extension matched. The resolver lives for one snapshot.
+        if filesystem.denied.load(Ordering::Relaxed) {
+            resolver.clear_cache();
+            if resolved.is_err() {
+                return unresolved(UnresolvedReason::BoundaryViolation);
+            }
         }
         let Ok(resolved) = resolved else {
             return unresolved(UnresolvedReason::MissingModule);
