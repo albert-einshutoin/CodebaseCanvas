@@ -18,6 +18,8 @@ use oxc_span::{SourceType, Span};
 pub struct DiFinding {
     /// Nominal syntax only, even if the requested token cannot be resolved.
     pub annotation: Option<(String, String)>,
+    /// The binding can follow a parameter decorator on another line.
+    pub binding_line: u64,
     pub consumer_id: String,
     pub parameter_index: usize,
     pub site: SourceSite,
@@ -299,14 +301,15 @@ impl Collector<'_> {
         index: usize,
         span: Span,
         target: Result<String, String>,
-        annotation: Option<(String, String)>,
+        annotation: Option<(String, String, u64)>,
     ) {
         if let Err(code) = &target {
             self.diagnostic(consumer, span, code);
         }
         let line = line_at(self.source, span.start);
         self.result.parameters.push(DiFinding {
-            annotation,
+            binding_line: annotation.as_ref().map_or(line, |v| v.2),
+            annotation: annotation.map(|(name, ty, _)| (name, ty)),
             consumer_id: consumer.into(),
             parameter_index: index,
             site: SourceSite {
@@ -367,7 +370,11 @@ impl<'a> Visit<'a> for Collector<'_> {
                         && let TSType::TSTypeReference(reference) = &annotation.type_annotation
                         && let TSTypeName::IdentifierReference(ty) = &reference.type_name
                     {
-                        Some((name.name.to_string(), ty.name.to_string()))
+                        Some((
+                            name.name.to_string(),
+                            ty.name.to_string(),
+                            line_at(self.source, name.span.start),
+                        ))
                     } else {
                         None
                     };

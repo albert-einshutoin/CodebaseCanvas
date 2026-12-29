@@ -6,6 +6,13 @@ use crate::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub struct ControllerMention {
+    pub module: String,
+    pub controller: String,
+    pub line: u64,
+    pub import: crate::resolver::ImportFinding,
+}
+
 pub struct Analysis {
     pub graph: SystemGraph,
     /// Read TypeScript/TSX source files, including files with parse diagnostics.
@@ -26,6 +33,8 @@ pub struct Snapshot {
     pub handler_lines: std::collections::BTreeMap<String, u64>,
     pub empty_exports: std::collections::BTreeMap<String, u64>,
     pub exports: Vec<(String, String, u64)>,
+    /// Literal controllers entries with a matching source export but no graph edge.
+    pub controller_mentions: Vec<ControllerMention>,
     // Multiple fields can produce the same diagnostic on one line. Keep
     // the field only when every matching entry agrees, without changing JSON.
     module_fields:
@@ -167,10 +176,25 @@ fn assemble(
     let prisma_schemas = usize::from(prisma.selected_schema.is_some());
     prisma.apply(&mut builder, resolver.diagnostics())?;
     let mut exports = Vec::new();
+    let mut controller_mentions = Vec::new();
     let mut module_fields = std::collections::BTreeMap::new();
     for module in &modules.modules {
         for entry in &module.entries {
             if let Err(code) = &entry.target {
+                if entry.field == nestjs_modules::ModuleField::Controllers
+                    && code == "unsupported_module_reference"
+                    && let Some(reference) =
+                        resolver.at_reference(&entry.site.file, entry.site.start)
+                    && reference.site.end == entry.site.end
+                    && let Some(id) = &reference.source_class
+                {
+                    controller_mentions.push(ControllerMention {
+                        module: module.module_id.clone(),
+                        controller: id.clone(),
+                        line: entry.site.line,
+                        import: resolver.import_for(reference).clone(),
+                    });
+                }
                 let key = (module.module_id.clone(), entry.site.line, code.clone());
                 module_fields
                     .entry(key)
@@ -211,6 +235,7 @@ fn assemble(
             .map(|r| (r.handler_id, r.handler_site.line))
             .collect(),
         parameters: di.parameters,
+        controller_mentions,
         module_fields,
         empty_exports,
         exports,

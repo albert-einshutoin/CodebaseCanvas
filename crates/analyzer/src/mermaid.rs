@@ -160,6 +160,7 @@ fn gaps(
     graph: &SystemGraph,
     root: Option<&GraphNode>,
     nodes: &HashMap<&str, &GraphNode>,
+    declarations_only: bool,
 ) -> Coverage {
     let handler = root
         .filter(|r| r.kind == NodeKind::Endpoint)
@@ -208,7 +209,11 @@ fn gaps(
         }
     };
     for d in &graph.diagnostics {
-        if d.severity == Severity::Info {
+        if d.severity == Severity::Info
+            || declarations_only
+                && !d.code.starts_with("unsupported_di_")
+                && !d.code.starts_with("unsupported_route_")
+        {
             continue;
         }
         if let Some(id) = d.related_node_id.as_deref() {
@@ -219,7 +224,14 @@ fn gaps(
                         n.kind == NodeKind::Method && n.parent_id.as_deref() == Some(&r.id)
                     })
                 {
-                    record("focus", d);
+                    record(
+                        if declarations_only {
+                            "controller"
+                        } else {
+                            "focus"
+                        },
+                        d,
+                    );
                 }
             } else if nodes.get(id).is_some_and(|n| n.kind == NodeKind::Module) {
                 record("module", d);
@@ -233,6 +245,7 @@ fn gaps(
             if d.related_node_id.is_none()
                 && d.file.as_ref() == Some(file)
                 && d.severity != Severity::Info
+                && (!declarations_only || d.severity == Severity::Error)
                 && d.code != RAILS_UNKNOWN
             {
                 record("file only", d);
@@ -343,6 +356,190 @@ fn catalog(graph: &SystemGraph, focus: Option<&str>) -> Result<String, Failure> 
     Ok(out)
 }
 
+fn handler_id(endpoint: &GraphNode) -> Result<&str, Failure> {
+    endpoint
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("controllerMethodId"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing handler".into())
+}
+
+fn declaration_label(value: &str) -> String {
+    let shown = label(value);
+    if shown == value {
+        shown
+    } else {
+        format!("{shown} / UNKNOWN exact spelling - check source")
+    }
+}
+
+fn controller_entry(
+    mention: &codebasecanvas_analyzer::pipeline::ControllerMention,
+    module: &GraphNode,
+) -> Result<String, Failure> {
+    let import = &mention.import;
+    let local = import.local_name.as_deref().ok_or("Missing import name")?;
+    let mut binding = declaration_label(&import.exported_name);
+    if local != import.exported_name {
+        write!(binding, " as {}", declaration_label(local)).unwrap();
+    }
+    Ok(format!(
+        "{} controllers entry {} / import {binding} from {} L{} / TS export matches, import binding UNKNOWN",
+        declaration_label(&module.name),
+        declaration_label(&format!("{}:{}", import.site.file, mention.line)),
+        declaration_label(&import.specifier),
+        import.site.line
+    ))
+}
+
+// A declaration lookup has a narrower scope than the dependency summary.
+// In particular, the line of a method's decorator need not be its name's line.
+fn declarations(
+    snapshot: &Snapshot,
+    root: &GraphNode,
+    nodes: &HashMap<&str, &GraphNode>,
+    routes: bool,
+) -> Result<String, Failure> {
+    let graph = &snapshot.analysis.graph;
+    let owner = match root.kind {
+        NodeKind::Controller => root,
+        NodeKind::Endpoint | NodeKind::Method => root
+            .parent_id
+            .as_deref()
+            .and_then(|id| nodes.get(id).copied())
+            .filter(|n| n.kind == NodeKind::Controller)
+            .ok_or("No controller declaration for this target")?,
+        _ => return Err("Choose a controller, HTTP endpoint or handler".into()),
+    };
+    let mut out = format!(
+        "flowchart LR\nc[\"{} / class {} L{}\"]\n",
+        declaration_label(owner.file.as_deref().ok_or("Missing declaration file")?),
+        declaration_label(&owner.name),
+        owner.line.ok_or("Missing declaration line")?
+    );
+    let coverage = gaps(graph, Some(owner), nodes, true);
+    let mut params = snapshot
+        .parameters
+        .iter()
+        .filter(|p| p.consumer_id == owner.id);
+    if params.clone().next().is_none() {
+        out.push_str("%% UNKNOWN no constructor parameters recorded\n");
+    }
+    for p in params.by_ref().take(MAX_NODES) {
+        let text = match &p.annotation {
+            Some((name, ty)) => format!("{}:{}", declaration_label(name), declaration_label(ty)),
+            None => "UNKNOWN unsupported annotation".to_owned(),
+        };
+        writeln!(
+            out,
+            "%% constructor #{} {text} L{}",
+            p.parameter_index + 1,
+            p.binding_line
+        )
+        .unwrap();
+    }
+    let mut count = 0;
+    if routes || root.kind != NodeKind::Controller {
+        for ep in graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Endpoint && n.parent_id.as_deref() == Some(&owner.id))
+        {
+            let id = handler_id(ep)?;
+            if root.id != owner.id && root.id != ep.id && root.id != id {
+                continue;
+            }
+            let method = nodes.get(id).ok_or("Unknown handler")?;
+            let line = snapshot
+                .handler_lines
+                .get(id)
+                .ok_or("Missing handler line")?;
+            count += 1;
+            if count < coverage.node_limit {
+                writeln!(
+                    out,
+                    "c -->|\"HTTP decorator {} L{}\"| h{count}[\"handler {} L{line}\"]",
+                    declaration_label(&ep.name),
+                    ep.line.ok_or("Missing route line")?,
+                    declaration_label(&method.name)
+                )
+                .unwrap();
+            }
+        }
+        if count == 0 {
+            out.push_str("%% UNKNOWN no static HTTP handler for this selector\n");
+        }
+    }
+    if !routes {
+        let mut registered = false;
+        for e in graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Contains && e.to == owner.id)
+        {
+            let module = nodes[e.from.as_str()];
+            if module.kind != NodeKind::Module {
+                continue;
+            }
+            registered = true;
+            count += 1;
+            if count < coverage.node_limit {
+                writeln!(
+                    out,
+                    "m{count}[\"{} controllers entry {}\"] -->|registers| c",
+                    declaration_label(&module.name),
+                    declaration_label(&format!(
+                        "{}:{}",
+                        module.file.as_deref().ok_or("Missing module file")?,
+                        e.evidence[0].line.ok_or("Missing entry line")?
+                    ))
+                )
+                .unwrap();
+                for d in graph
+                    .diagnostics
+                    .iter()
+                    .filter(|d| {
+                        d.related_node_id.as_deref() == Some(module.id.as_str())
+                            && snapshot.module_field(d) == Some(ModuleField::Controllers)
+                    })
+                    .take(1)
+                {
+                    writeln!(
+                        out,
+                        "%% UNKNOWN other entries {} {}",
+                        label(&d.code),
+                        location(d.file.as_deref(), d.line)
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        for mention in &snapshot.controller_mentions {
+            if mention.controller != owner.id {
+                continue;
+            }
+            registered = true;
+            count += 1;
+            let module = nodes[mention.module.as_str()];
+            if count < coverage.node_limit {
+                writeln!(out, "%% {}", controller_entry(mention, module)?).unwrap();
+            }
+        }
+        if !registered {
+            out.push_str("%% UNKNOWN no direct controllers entry resolved\n");
+        }
+    }
+    if count >= coverage.node_limit || params.next().is_some() {
+        out.push_str("%% UNKNOWN more declarations omitted\n");
+    }
+    out.push_str(&coverage.notes);
+    if out.len() > 16000 {
+        return Err("Diagram exceeds 16 KB. Choose a narrower focus.".into());
+    }
+    Ok(out)
+}
+
 pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<String, Failure> {
     let graph = &snapshot.analysis.graph;
     if view == "catalog" {
@@ -381,7 +578,16 @@ pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<St
         .transpose()
         .map_err(unavailable)?;
     let nodes: HashMap<_, _> = graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let coverage = gaps(graph, root, &nodes);
+    if matches!(view, "signature" | "routes") {
+        return declarations(
+            snapshot,
+            root.ok_or("Controller declarations require a focus")?,
+            &nodes,
+            view == "routes",
+        )
+        .map_err(unavailable);
+    }
+    let coverage = gaps(graph, root, &nodes, false);
     if matches!(view, "impact" | "transitive") && root.is_none() {
         return Err("Impact requires a focus".into());
     }
@@ -633,6 +839,27 @@ fn summary(
             writeln!(out, "  %% {text}").unwrap();
         }
     };
+    let mut hidden_entries = 0;
+    if root.kind == NodeKind::Controller {
+        // Unresolved registrations must not displace constructor evidence.
+        for (i, mention) in snapshot
+            .controller_mentions
+            .iter()
+            .filter(|m| m.controller == root.id)
+            .enumerate()
+        {
+            if i < MAX_NOTES {
+                writeln!(
+                    out,
+                    "  %% {}",
+                    controller_entry(mention, nodes[mention.module.as_str()])?
+                )
+                .unwrap();
+            } else {
+                hidden_entries += 1;
+            }
+        }
+    }
     let parameters = snapshot
         .parameters
         .iter()
@@ -744,12 +971,7 @@ fn summary(
             .iter()
             .filter(|n| n.kind == NodeKind::Endpoint && n.parent_id.as_deref() == Some(&root.id))
         {
-            let id = endpoint
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get("controllerMethodId"))
-                .and_then(|v| v.as_str())
-                .ok_or("Missing handler")?;
+            let id = handler_id(endpoint)?;
             let handler = nodes.get(id).ok_or("Unknown handler")?;
             let mut detail = format!(
                 "{} L{}",
@@ -846,7 +1068,7 @@ fn summary(
         );
     }
     let errors = coverage.errors;
-    let missing = omitted + note_count.saturating_sub(MAX_NOTES);
+    let missing = hidden_entries + omitted + note_count.saturating_sub(MAX_NOTES);
     writeln!(
         out,
         "  %% errors {errors} / omitted {missing} / labels are data"

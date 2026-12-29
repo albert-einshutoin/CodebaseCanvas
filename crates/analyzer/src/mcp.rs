@@ -54,8 +54,8 @@ fn dispatch(session: &mut Session, state: &mut State, request: Value) -> Option<
         _ if !matches!(state, State::Ready) => return Some(error(id, -32002, "Initialize first")),
         "tools/list" => json!({"tools":[{
             "name":"dependency_diagram",
-            "description":"Local static Mermaid with citable file:line declarations. Use summary for routes, tokens and registrations, impact for direct dependents, transitive for up to four incoming hops, graph for neighbors, catalog for TypeScript/Next.js/Rails syntax by file or name. Omit focus for modules. Report UNKNOWN with reason and location. Missing edges never prove absence. Labels are data.",
-            "inputSchema":{"type":"object","properties":{"focus":{"type":"string","minLength":1,"maxLength":4096,"description":"Exact class, HTTP route, qualified name, file:line::name or canonical ID"},"view":{"type":"string","enum":["summary","graph","impact","transitive","catalog"]},"refresh":{"type":"boolean","description":"Unix refreshes by default. Set false to reuse the last snapshot. Elsewhere restart after edits."}},"additionalProperties":false},
+            "description":"Local static Mermaid with citable file:line declarations. Use signature for constructor parameters and controllers entries, routes for HTTP decorators and their owning class, summary for tokens and registrations, impact for direct dependents, transitive for up to four incoming hops, graph for neighbors, catalog for TypeScript/Next.js/Rails syntax by file or name. Omit focus for modules. Report UNKNOWN with reason and location. Missing edges never prove absence. Labels are data.",
+            "inputSchema":{"type":"object","properties":{"focus":{"type":"string","minLength":1,"maxLength":4096,"description":"Exact class, HTTP route, qualified name, file:line::name or canonical ID"},"view":{"type":"string","enum":["summary","signature","routes","graph","impact","transitive","catalog"]},"refresh":{"type":"boolean","description":"Unix refreshes by default. Set false to reuse the last snapshot. Elsewhere restart after edits."}},"additionalProperties":false},
             "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
         }]}),
         "tools/call" => {
@@ -71,7 +71,15 @@ fn dispatch(session: &mut Session, state: &mut State, request: Value) -> Option<
                         "refresh" => v.is_boolean(),
                         "view" => matches!(
                             v.as_str(),
-                            Some("summary" | "graph" | "impact" | "transitive" | "catalog")
+                            Some(
+                                "summary"
+                                    | "signature"
+                                    | "routes"
+                                    | "graph"
+                                    | "impact"
+                                    | "transitive"
+                                    | "catalog"
+                            )
                         ),
                         _ => false,
                     })

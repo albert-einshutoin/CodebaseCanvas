@@ -17,7 +17,7 @@ pub fn command() -> Command {
             .arg(Arg::new("repository").default_value(".").value_parser(value_parser!(PathBuf))))
         .subcommand(Command::new("mermaid")
             .about("Print static module imports or a focused Mermaid diagram without writing files")
-            .arg(Arg::new("view").long("view").value_parser(["summary","graph","impact","transitive","catalog"]).help("Class summary, full graph neighborhood (default), direct or transitive incoming edges, or TypeScript/Next.js/Rails catalog"))
+            .arg(Arg::new("view").long("view").value_parser(["summary","signature","routes","graph","impact","transitive","catalog"]).help("Class summary, controller signature or routes, full graph neighborhood (default), direct or transitive incoming edges, or TypeScript/Next.js/Rails catalog"))
             .arg(Arg::new("repository").required(true).value_parser(value_parser!(PathBuf)))
             .arg(Arg::new("focus").long("focus").value_name("SYMBOL").help("Exact name, qualified name, file:line::name or canonical ID")))
         .subcommand(Command::new("init")

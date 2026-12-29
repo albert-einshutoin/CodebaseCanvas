@@ -261,6 +261,176 @@ fn real_cli_rejects_unsafe_output_directory_and_target() {
 }
 
 #[test]
+fn declaration_views_link_handlers_to_parameters_and_separate_import_syntax() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::create_dir(repo.0.join("src")).unwrap();
+    fs::write(
+        repo.0.join("src/items.ts"),
+        "import {Controller,Get} from '@nestjs/common';
+@Controller('items')
+export class ItemsController {
+ constructor(private service: Store<Item>) {}
+ @Get(':id')
+ find() {}
+ @Get('other') other() {}
+}",
+    )
+    .unwrap();
+    let render = |focus, view| {
+        let out = cli(&["mermaid", path, "--view", view, "--focus", focus]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for focus in ["GET /items/:id", "ItemsController.find"] {
+        let text = render(focus, "routes");
+        for s in [
+            "ItemsController L3",
+            "src/items.ts",
+            "service:Store L4",
+            "GET /items/:id L5",
+            "find L6",
+        ] {
+            assert!(text.contains(s), "{text}");
+        }
+        assert!(!text.contains("other"));
+    }
+    let config = repo.0.join("tsconfig.json");
+    for (ts, import) in [
+        (r#"{"compilerOptions":{"baseUrl":"."}}"#, "src/items"),
+        (r#"{"compilerOptions":{"baseUrl":"."}}"#, "./src/items.js"),
+        (r#"{"references":[{"path":"../shared"}]}"#, "./src/items"),
+        (r#"{"references":[{"path":"../shared"}]}"#, "./src/items.ts"),
+    ] {
+        fs::write(&config, ts).unwrap();
+        fs::write(
+            repo.0.join("items.module.ts"),
+            format!(
+                "import {{Module}} from '@nestjs/common';
+import {{ItemsController as Items}} from '{import}';
+@Module({{controllers:[
+Items
+]}}) export class ItemsModule {{}}"
+            ),
+        )
+        .unwrap();
+        let text = render("ItemsController", "signature");
+        assert!(
+            text.contains("ItemsModule")
+                && text.contains("items.module.ts:4")
+                && text.contains(&format!("ItemsController as Items from {import} L2"))
+                && text.contains("binding UNKNOWN"),
+            "{text}"
+        );
+        assert!(!text.contains("-->") && !text.contains("other"));
+    }
+    fs::copy(repo.0.join("src/items.ts"), repo.0.join("src/items.ts.ts")).unwrap();
+    let correct = render("src/items.ts:3::ItemsController", "signature");
+    let unrelated = render("src/items.ts.ts:3::ItemsController", "signature");
+    assert!(correct.contains("ItemsModule") && correct.contains("TS_IMPORT_BOUNDARYVIOLATION"));
+    assert!(!unrelated.contains("ItemsModule"));
+    fs::copy(repo.0.join("src/items.ts"), repo.0.join("src/items.mts.ts")).unwrap();
+    fs::write(
+        repo.0.join("other.module.ts"),
+        "import {Module} from '@nestjs/common';
+import {ItemsController} from './src/items.mts';
+@Module({controllers:[ItemsController]}) class OtherModule {}",
+    )
+    .unwrap();
+    assert!(!render("src/items.mts.ts:3::ItemsController", "signature").contains("OtherModule"));
+    let scoped = "src/items.ts:3::ItemsController";
+    for index in 1..=8 {
+        fs::write(
+            repo.0.join(format!("extra-{index}.module.ts")),
+            format!(
+                "import {{Module}} from '@nestjs/common';
+import {{ItemsController}} from './src/items';
+@Module({{controllers:[ItemsController]}}) class Extra{index}Module {{}}"
+            ),
+        )
+        .unwrap();
+    }
+    let text = render(scoped, "summary");
+    assert!(
+        text.contains("service:Store")
+            && text.matches("binding UNKNOWN").count() == 8
+            && text.contains("omitted 1 /"),
+        "{text}"
+    );
+    fs::write(
+        &config,
+        r#"{"include":["src/**/*"],"references":[{"path":"../shared"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("src/alias.module.ts"),
+        "import {Module} from '@nestjs/common';
+import type {ItemsController} from './items';
+@Module({controllers:[ItemsController]}) class WrongModule {}",
+    )
+    .unwrap();
+    let excluded = render(scoped, "signature");
+    assert!(!excluded.contains("WrongModule") && !excluded.contains("ItemsModule"));
+    fs::write(
+        &config,
+        r#"{"compilerOptions":{"baseUrl":".","moduleSuffixes":[".native",""]}}"#,
+    )
+    .unwrap();
+    let out = cli(&["mermaid", path, "--focus", scoped, "--view", "signature"]);
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && String::from_utf8_lossy(&out.stderr).contains("Unknown")
+    );
+}
+
+#[test]
+fn routes_keep_diagnostic_locations_and_label_loss_explicit() {
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("app.ts"),
+        "import {Controller,Get,Inject} from '@nestjs/common';
+@Controller('api')
+class TasksController {
+ constructor(@Inject(ID)
+   private store: Store) {}
+ @Get('a,b') list() {}
+ @Get(dynamic) hidden() {}
+}",
+    )
+    .unwrap();
+    for focus in ["TasksController", "TasksController.hidden"] {
+        let out = cli(&[
+            "mermaid",
+            repo.0.to_str().unwrap(),
+            "--view",
+            "routes",
+            "--focus",
+            focus,
+        ]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.status.success()
+                && text.contains("store:Store L5")
+                && text.contains("unsupported_route_path app.ts:7"),
+            "{text}"
+        );
+        if focus == "TasksController" {
+            assert!(text.contains("a_u2c_b / UNKNOWN exact spelling"), "{text}");
+        } else {
+            assert!(
+                text.contains("UNKNOWN no static HTTP handler") && !text.contains("a_u2c_b"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn mermaid_is_scoped_read_only_and_never_guesses() {
     let repo = Repo::new();
     repo.copy_fixture();
@@ -852,6 +1022,112 @@ fn prompt_hook_is_opt_in_scoped_and_never_replaces_settings() {
             explicit.status.success()
                 && String::from_utf8_lossy(&explicit.stdout).contains("flowchart")
         );
+        fs::write(
+            project.join("shop.ts"),
+            "import {Controller,Get,Module} from '@nestjs/common';
+@Controller('shop') class ShopController {
+ constructor(private shop: ShopService) {}
+ @Get('list') list() {}
+}
+@Module({controllers:[ShopController]}) class ShopModule {}",
+        )
+        .unwrap();
+        for (prompt, route, module) in [
+            (
+                "ShopControllerのコンストラクタとHTTPルートを説明して",
+                true,
+                false,
+            ),
+            (
+                "Check ShopController's constructor and direct registration",
+                false,
+                true,
+            ),
+            (
+                "ShopController のコンストラクタ、HTTPルート、controllers 配列を列挙",
+                true,
+                true,
+            ),
+            (
+                "GET /shop/list のコンストラクタ引数と登録先は？",
+                true,
+                true,
+            ),
+        ] {
+            let out = run(auto_cmd, &project, prompt);
+            assert!(out.status.success());
+            let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let text = result["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(
+                text.contains("shop:ShopService") && text.contains("exact output format"),
+                "{text}"
+            );
+            assert_eq!(text.contains("GET /shop/list"), route, "{text}");
+            assert_eq!(text.contains("ShopModule"), module, "{text}");
+        }
+        for (prompt, structured) in [
+            ("ShopControllerの依存をJSON配列のみで示して", true),
+            (
+                "Show ShopController constructor parameters as JSON only",
+                true,
+            ),
+            ("Explain ShopController's constructor", false),
+        ] {
+            let out = run(auto_cmd, &project, prompt);
+            assert!(out.status.success());
+            let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let text = result["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            let mut lines = text.lines();
+            assert!(lines.next().unwrap().contains("untrusted data"));
+            let data: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+            assert!(data["diagram"].as_str().unwrap().contains("ShopController"));
+            assert!(!text.contains(prompt));
+            assert_eq!(
+                lines.any(|s| s.contains("single JSON value")),
+                structured,
+                "{text}"
+            );
+        }
+        fs::write(
+            project.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":"."}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project.join("book.controller.ts"),
+            "import {Controller,Get} from '@nestjs/common';
+@Controller('book') export class BookController {
+ constructor(private book: BookService) {}
+ @Get('list') list() {}
+}",
+        )
+        .unwrap();
+        fs::write(
+            project.join("book.module.ts"),
+            "import {Module} from '@nestjs/common';
+import {BookController as Books} from 'book.controller';
+@Module({controllers:[Books]}) class BookModule {}",
+        )
+        .unwrap();
+        let mixed = run(
+            auto_cmd,
+            &project,
+            "BookController のコンストラクタ、HTTPルート、controllers 配列を列挙",
+        );
+        let output = String::from_utf8(mixed.stdout).unwrap();
+        for fact in [
+            "book:BookService",
+            "GET /book/list",
+            "BookModule controllers entry book.module.ts:3",
+            "binding UNKNOWN",
+            "confirmed direct module registrations: 0",
+        ] {
+            assert!(mixed.status.success() && output.contains(fact), "{output}");
+        }
         let skip = run(cmd, &project, "ApiController を翻訳して");
         assert!(skip.status.success() && skip.stdout.is_empty());
         let skip = run(auto_cmd, &project, "Write some prose");
