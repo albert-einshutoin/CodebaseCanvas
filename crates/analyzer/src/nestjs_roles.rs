@@ -6,6 +6,39 @@ use crate::{
 };
 use oxc_ast::ast::{Class, Expression};
 
+/// A direct named value import in source, not proof of the decorator's origin.
+/// Do not associate a class with conflicting or repeated role declarations.
+pub(crate) fn written_role(
+    class: &Class<'_>,
+    file: &str,
+    resolver: &ImportResolver,
+    expected: &str,
+) -> Option<u32> {
+    let mut found = None;
+    for decorator in &class.decorators {
+        let Expression::CallExpression(call) = &decorator.expression else {
+            continue;
+        };
+        let Expression::Identifier(id) = &call.callee else {
+            continue;
+        };
+        let Some(reference) = resolver.at_reference(file, id.span.start) else {
+            continue;
+        };
+        if !reference.written_nest {
+            continue;
+        }
+        let role = resolver.import_for(reference).exported_name.as_str();
+        if matches!(role, "Module" | "Controller" | "Injectable") {
+            if call.optional || role != expected || found.is_some() {
+                return None;
+            }
+            found = Some(id.span.start);
+        }
+    }
+    found
+}
+
 /// Extract declarations with roles before their first insertion into the builder.
 /// The resolver owns the source, so reference offsets cannot use a different snapshot.
 /// Apply `resolver.apply_imports(builder)` after extracting all snapshot files.

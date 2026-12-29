@@ -329,6 +329,40 @@ impl Collector<'_> {
         });
     }
 }
+pub(crate) fn constructors<'a, 's>(
+    class: &'s Class<'a>,
+) -> Vec<&'s oxc_ast::ast::MethodDefinition<'a>> {
+    class
+        .body
+        .body
+        .iter()
+        .filter_map(|element| match element {
+            ClassElement::MethodDefinition(m)
+                if m.kind == MethodDefinitionKind::Constructor && m.value.body.is_some() =>
+            {
+                Some(m.as_ref())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn binding(p: &FormalParameter<'_>, source: &str) -> Option<(String, String, u64)> {
+    if let BindingPattern::BindingIdentifier(name) = &p.pattern
+        && let Some(annotation) = &p.type_annotation
+        && let TSType::TSTypeReference(reference) = &annotation.type_annotation
+        && let TSTypeName::IdentifierReference(ty) = &reference.type_name
+    {
+        Some((
+            name.name.to_string(),
+            ty.name.to_string(),
+            line_at(source, name.span.start),
+        ))
+    } else {
+        None
+    }
+}
+
 impl<'a> Visit<'a> for Collector<'_> {
     fn visit_class(&mut self, class: &Class<'a>) {
         if let Some(declaration) = self.resolver.declaration_at(self.file, class.span.start)
@@ -338,20 +372,7 @@ impl<'a> Visit<'a> for Collector<'_> {
                 .is_some_and(|n| consumer(n.kind))
         {
             let id = declaration.id.clone();
-            let constructors: Vec<_> = class
-                .body
-                .body
-                .iter()
-                .filter_map(|element| match element {
-                    ClassElement::MethodDefinition(m)
-                        if m.kind == MethodDefinitionKind::Constructor
-                            && m.value.body.is_some() =>
-                    {
-                        Some(m)
-                    }
-                    _ => None,
-                })
-                .collect();
+            let constructors = constructors(class);
             let blocked = if declaration.ambiguous || constructors.len() > 1 {
                 Some("unsupported_di_ambiguous")
             } else if let Some(code) = self.dependencies(&class.decorators) {
@@ -365,19 +386,7 @@ impl<'a> Visit<'a> for Collector<'_> {
                 self.diagnostic(&id, class.span, code);
             } else if let Some(constructor) = constructors.first() {
                 for (index, p) in constructor.value.params.items.iter().enumerate() {
-                    let annotation = if let BindingPattern::BindingIdentifier(name) = &p.pattern
-                        && let Some(annotation) = &p.type_annotation
-                        && let TSType::TSTypeReference(reference) = &annotation.type_annotation
-                        && let TSTypeName::IdentifierReference(ty) = &reference.type_name
-                    {
-                        Some((
-                            name.name.to_string(),
-                            ty.name.to_string(),
-                            line_at(self.source, name.span.start),
-                        ))
-                    } else {
-                        None
-                    };
+                    let annotation = binding(p, self.source);
                     // Keep the unsupported token diagnostic: a decorator is not a resolved provider.
                     if let [d] = p.decorators.as_slice()
                         && let Expression::CallExpression(call) = &d.expression

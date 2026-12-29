@@ -389,6 +389,174 @@ import type {ItemsController} from './items';
 }
 
 #[test]
+fn inherited_config_preserves_literal_declarations_without_graph_claims() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    let controller = "import { Controller as C, Get as Read } from '@nestjs/common';
+@C('invoices')
+export class InvoiceController {
+  constructor(private store: Store<Invoice>, private key: string, ...rest: string[]) {}
+  @Read(':id')
+  byId() {}
+  @Read(path()) dynamic() {}
+}";
+    fs::write(repo.0.join("invoice.controller.ts"), controller).unwrap();
+    fs::write(
+        repo.0.join("invoice.module.ts"),
+        "import {Module as M} from '@nestjs/common';
+import {InvoiceController as Local} from './invoice.controller';
+@M({controllers: [Local]}) export class BillingModule {}",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"extends":"../../base.json","files":[],"references":[{"path":"./app.json"}]}"#,
+    )
+    .unwrap();
+    let show = |name, view| cli(&["mermaid", path, "--view", view, "--focus", name]);
+    for name in [
+        "InvoiceController",
+        "InvoiceController.byId",
+        "GET /invoices/:id",
+    ] {
+        let out = show(name, "routes");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        for item in [
+            "InvoiceController L3",
+            "store:Store L4",
+            "#2 UNKNOWN unsupported annotation L4",
+            "#3 UNKNOWN unsupported annotation L4",
+            "unsupported_route_path invoice.controller.ts:7",
+            "GET /invoices/:id L5",
+            "byId L6",
+            "UNKNOWN",
+            "tsconfig.json",
+        ] {
+            assert!(text.contains(item), "{text}");
+        }
+        assert!(!text.contains("-->") && !text.contains("handler dynamic"));
+    }
+    let text = String::from_utf8(show("InvoiceController", "signature").stdout).unwrap();
+    assert!(
+        text.contains("BillingModule controllers entry invoice.module.ts:3")
+            && text.contains("binding UNKNOWN")
+            && !text.contains("-->"),
+        "{text}"
+    );
+    assert!(!show("GET /invoices/:id", "graph").status.success());
+    assert!(cli(&["analyze", path]).status.success());
+    let graph = repo.graph();
+    assert!(
+        graph
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "unsupported_route_origin")
+    );
+    assert!(
+        !graph
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "unsupported_route_path")
+    );
+    assert!(!graph.nodes.iter().any(|n| matches!(
+        n.kind,
+        NodeKind::Module | NodeKind::Controller | NodeKind::Endpoint
+    )));
+    let text = String::from_utf8(show("InvoiceController", "summary").stdout).unwrap();
+    assert!(
+        text.contains("NESTJS_ROLE_UNRESOLVED") && !text.contains("registers"),
+        "{text}"
+    );
+    fs::write(
+        repo.0.join("other.ts"),
+        controller.replace("InvoiceController", "OtherController"),
+    )
+    .unwrap();
+    let ambiguous = show("GET /invoices/:id", "routes");
+    assert!(
+        !ambiguous.status.success()
+            && String::from_utf8_lossy(&ambiguous.stderr).contains("Ambiguous")
+    );
+    for code in [
+        controller.replacen("import", "import type", 1),
+        controller.replace("@nestjs/common", "local-lib"),
+    ] {
+        fs::write(repo.0.join("invoice.controller.ts"), code).unwrap();
+        assert!(!show("InvoiceController", "signature").status.success());
+    }
+}
+
+#[test]
+fn signature_observes_only_single_local_alias_substitutions() {
+    let repo = Repo::new();
+    fs::create_dir(repo.0.join("src")).unwrap();
+    fs::write(repo.0.join("src/catalog.controller.ts"),
+        "import {Controller} from '@nestjs/common'; @Controller() export class CatalogController {}").unwrap();
+    fs::write(repo.0.join("src/catalog.module.ts"),
+        "import {Module} from '@nestjs/common'; import {CatalogController} from '@/catalog.controller';
+        @Module({controllers:[CatalogController]}) export class CatalogModule {}").unwrap();
+    for (targets, observed) in [
+        (r#"["./src/*"]"#, true),
+        (r#"["./src/*","./other/*"]"#, false),
+        (r#"["./other/*"]"#, false),
+    ] {
+        fs::write(
+            repo.0.join("tsconfig.json"),
+            format!(r#"{{"compilerOptions":{{"paths":{{"@/*":{targets}}}}},"include":["src"]}}"#),
+        )
+        .unwrap();
+        let out = cli(&[
+            "mermaid",
+            repo.0.to_str().unwrap(),
+            "--focus",
+            "CatalogController",
+            "--view",
+            "signature",
+        ]);
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            text.contains("CatalogModule controllers entry src/catalog.module.ts:2"),
+            observed,
+            "{text}"
+        );
+        assert!(!text.contains("-->") && (!observed || text.contains("binding UNKNOWN")));
+        if observed {
+            assert!(
+                text.contains("from @/catalog.controller L1")
+                    && !text.contains("UNKNOWN exact spelling"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn simple_test_suffix_exclusion_does_not_hide_all_controller_declarations() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::create_dir(repo.0.join("src")).unwrap();
+    fs::write(repo.0.join("tsconfig.json"),r#"{"compilerOptions":{"baseUrl":"./","paths":{"@/*":["src/*"]}},"include":["src/**/*"],"exclude":["dist","**/*.spec.ts"]}"#).unwrap();
+    for (file, name, visible) in [
+        ("main.ts", "PublicController", true),
+        ("main.spec.ts", "TestController", false),
+    ] {
+        fs::write(
+            repo.0.join("src").join(file),
+            format!("import {{Controller}} from '@nestjs/common'; @Controller() class {name} {{}}"),
+        )
+        .unwrap();
+        let out = cli(&["mermaid", path, "--view", "signature", "--focus", name]);
+        assert_eq!(out.status.success(), visible, "{name}");
+    }
+}
+
+#[test]
 fn routes_keep_diagnostic_locations_and_label_loss_explicit() {
     let repo = Repo::new();
     fs::write(
@@ -1089,6 +1257,28 @@ fn prompt_hook_is_opt_in_scoped_and_never_replaces_settings() {
             assert_eq!(
                 lines.any(|s| s.contains("single JSON value")),
                 structured,
+                "{text}"
+            );
+        }
+        fs::write(
+            project.join("tsconfig.json"),
+            r#"{"extends":"../base.json"}"#,
+        )
+        .unwrap();
+        for prompt in [
+            "GET /shop/list のハンドラは？",
+            "ShopControllerのコンストラクタ、HTTPルート、controllers 配列を確認",
+        ] {
+            let out = run(auto_cmd, &project, prompt);
+            let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let text = data["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(
+                text.contains("handler list")
+                    && text.contains("ShopModule controllers entry shop.ts:6")
+                    && text.contains("NESTJS_ROLE_UNRESOLVED")
+                    && !text.contains("-->"),
                 "{text}"
             );
         }

@@ -67,6 +67,7 @@ pub struct ModuleFinding {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModuleFindings {
     pub modules: Vec<ModuleFinding>,
+    pub(crate) written: Vec<ModuleFinding>,
 }
 impl ModuleFindings {
     pub fn apply(&self, builder: &mut GraphBuilder) -> Result<(), String> {
@@ -145,6 +146,7 @@ pub fn analyze(
 ) -> Result<ModuleFindings, String> {
     let mut result = ModuleFindings {
         modules: Vec::new(),
+        written: Vec::new(),
     };
     for (file, source) in resolver.sources() {
         let allocator = Allocator::default();
@@ -168,6 +170,7 @@ pub fn analyze(
             resolver,
             builder,
             modules: &mut result.modules,
+            written: &mut result.written,
         };
         visitor.visit_program(&parsed.program);
     }
@@ -179,6 +182,7 @@ struct Collector<'a> {
     resolver: &'a ImportResolver,
     builder: &'a GraphBuilder,
     modules: &'a mut Vec<ModuleFinding>,
+    written: &'a mut Vec<ModuleFinding>,
 }
 impl Collector<'_> {
     fn site(&self, span: Span) -> SourceSite {
@@ -394,16 +398,21 @@ impl Collector<'_> {
 impl<'a> Visit<'a> for Collector<'_> {
     fn visit_class(&mut self, class: &Class<'a>) {
         if let Some(declaration) = self.resolver.declaration_at(self.file, class.span.start)
-            && self
-                .builder
-                .node(&declaration.id)
-                .is_some_and(|n| n.kind == NodeKind::Module)
+            && let Some(node) = self.builder.node(&declaration.id)
+            && matches!(node.kind, NodeKind::Module | NodeKind::Class)
         {
+            let syntax_only = node.kind == NodeKind::Class;
+            let written =
+                crate::nestjs_roles::written_role(class, self.file, self.resolver, "Module")
+                    .filter(|_| syntax_only && !declaration.ambiguous && declaration.class_value);
             let calls: Vec<_> = class
                 .decorators
                 .iter()
                 .filter_map(|d| match &d.expression {
-                    Expression::CallExpression(call) if self.origin(&call.callee, "Module") => {
+                    Expression::CallExpression(call)
+                        if !syntax_only && self.origin(&call.callee, "Module")
+                            || written == Some(call.callee.span().start) =>
+                    {
                         Some(call)
                     }
                     _ => None,
@@ -496,7 +505,11 @@ impl<'a> Visit<'a> for Collector<'_> {
                         self.diagnostic(&mut finding, call.span, "unsupported_module_metadata");
                     }
                 }
-                self.modules.push(finding);
+                if syntax_only {
+                    self.written.push(finding);
+                } else {
+                    self.modules.push(finding);
+                }
             }
         }
         walk::walk_class(self, class);

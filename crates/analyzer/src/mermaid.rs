@@ -89,15 +89,31 @@ impl From<&'static str> for Failure {
     }
 }
 
-fn find<'a>(graph: &'a SystemGraph, query: &str) -> Result<&'a GraphNode, Failure> {
+fn find<'a>(
+    snapshot: &'a Snapshot,
+    query: &str,
+    declarations: bool,
+) -> Result<&'a GraphNode, Failure> {
+    let graph = &snapshot.analysis.graph;
     if query.trim().is_empty() {
         return Err("Provide an exact symbol name, qualified name or ID".into());
     }
     if let Some(n) = graph.nodes.iter().find(|n| n.id == query) {
         return Ok(n);
     }
+    // Only declaration views can select a literal decorator by its written
+    // path. Resolve to its method, never invent an Endpoint or hide collisions.
+    let mut handlers = HashSet::new();
+    if declarations && let Some((verb, path)) = query.split_once(' ') {
+        for r in &snapshot.written_routes {
+            if r.http_method == verb && r.normalized_path == path {
+                handlers.insert(r.handler_id.as_str());
+            }
+        }
+    }
     let mut matches = graph.nodes.iter().filter(|n| {
         n.name == query
+            || handlers.contains(n.id.as_str())
             || n.qualified_name.as_deref() == Some(query)
             || (query.ends_with(&n.name)
                 && format!(
@@ -262,11 +278,16 @@ fn gaps(
     if graph.diagnostics.iter().any(|d| d.code == RAILS_UNKNOWN) {
         snapshot.push_str(" / Rails routes not analyzed");
     }
-    if graph.diagnostics.iter().any(|d| {
+    let config_error = |d: &Diagnostic| {
         d.code == "TS_IMPORT_BOUNDARYVIOLATION" && d.file.as_deref() == Some("tsconfig.json")
-    }) {
-        snapshot
-            .push_str(" / TS_IMPORT_BOUNDARYVIOLATION tsconfig.json / root config only / referenced projects unverified");
+    };
+    if let Some(d) = graph.diagnostics.iter().find(|d| config_error(d)) {
+        write!(
+            snapshot,
+            " / TS_IMPORT_BOUNDARYVIOLATION {} / root config only / referenced projects unverified",
+            location(d.file.as_deref(), d.line)
+        )
+        .unwrap();
     }
     let failures = graph
         .diagnostics
@@ -274,10 +295,16 @@ fn gaps(
         .filter(|d| d.severity == Severity::Error);
     let errors = failures.clone().count();
     // Prefer the parse failure itself over secondary import fallout.
-    if let Some(d) = failures.min_by_key(|d| d.code != "TS_PARSE_ERROR") {
+    if errors > 0 {
+        write!(snapshot, " / errors {errors}").unwrap();
+    }
+    if let Some(d) = failures
+        .filter(|d| !config_error(d))
+        .min_by_key(|d| d.code != "TS_PARSE_ERROR")
+    {
         write!(
             snapshot,
-            " / errors {errors} / {} {}",
+            " / {} {}",
             label(&d.code),
             location(d.file.as_deref(), d.line)
         )
@@ -378,17 +405,33 @@ fn controller_entry(
     mention: &codebasecanvas_analyzer::pipeline::ControllerMention,
     module: &GraphNode,
 ) -> Result<String, Failure> {
-    let import = &mention.import;
+    let Some(import) = &mention.import else {
+        return Ok(format!(
+            "{} controllers entry {} / same-file identifier, decorator binding UNKNOWN",
+            declaration_label(&module.name),
+            declaration_label(&format!(
+                "{}:{}",
+                module.file.as_deref().ok_or("Missing module file")?,
+                mention.line
+            ))
+        ));
+    };
     let local = import.local_name.as_deref().ok_or("Missing import name")?;
     let mut binding = declaration_label(&import.exported_name);
     if local != import.exported_name {
         write!(binding, " as {}", declaration_label(local)).unwrap();
     }
+    // A leading @ in a specifier is literal inside this Mermaid comment.
+    // Keep escaping the remaining path, including any directive characters.
+    let specifier = match import.specifier.strip_prefix('@') {
+        Some(path) => format!("@{}", declaration_label(path)),
+        None => declaration_label(&import.specifier),
+    };
     Ok(format!(
         "{} controllers entry {} / import {binding} from {} L{} / TS export matches, import binding UNKNOWN",
         declaration_label(&module.name),
         declaration_label(&format!("{}:{}", import.site.file, mention.line)),
-        declaration_label(&import.specifier),
+        specifier,
         import.site.line
     ))
 }
@@ -399,16 +442,19 @@ fn declarations(
     snapshot: &Snapshot,
     root: &GraphNode,
     nodes: &HashMap<&str, &GraphNode>,
-    routes: bool,
+    view: &str,
 ) -> Result<String, Failure> {
     let graph = &snapshot.analysis.graph;
+    let is_controller = |node: &GraphNode| {
+        node.kind == NodeKind::Controller || snapshot.written_controllers.contains_key(&node.id)
+    };
     let owner = match root.kind {
-        NodeKind::Controller => root,
+        _ if is_controller(root) => root,
         NodeKind::Endpoint | NodeKind::Method => root
             .parent_id
             .as_deref()
             .and_then(|id| nodes.get(id).copied())
-            .filter(|n| n.kind == NodeKind::Controller)
+            .filter(|n| is_controller(n))
             .ok_or("No controller declaration for this target")?,
         _ => return Err("Choose a controller, HTTP endpoint or handler".into()),
     };
@@ -419,28 +465,48 @@ fn declarations(
         owner.line.ok_or("Missing declaration line")?
     );
     let coverage = gaps(graph, Some(owner), nodes, true);
+    let written = snapshot.written_controllers.get(&owner.id);
     let mut params = snapshot
         .parameters
         .iter()
-        .filter(|p| p.consumer_id == owner.id);
+        .filter(|p| p.consumer_id == owner.id)
+        .map(|p| (&p.annotation, p.binding_line))
+        .chain(
+            written
+                .into_iter()
+                .flat_map(|w| &w.parameters)
+                .map(|p| (&p.annotation, p.line)),
+        );
     if params.clone().next().is_none() {
         out.push_str("%% UNKNOWN no constructor parameters recorded\n");
     }
-    for p in params.by_ref().take(MAX_NODES) {
-        let text = match &p.annotation {
+    for (i, (annotation, line)) in params.by_ref().take(MAX_NODES).enumerate() {
+        let text = match annotation {
             Some((name, ty)) => format!("{}:{}", declaration_label(name), declaration_label(ty)),
             None => "UNKNOWN unsupported annotation".to_owned(),
         };
-        writeln!(
-            out,
-            "%% constructor #{} {text} L{}",
-            p.parameter_index + 1,
-            p.binding_line
-        )
-        .unwrap();
+        writeln!(out, "%% constructor #{} {text} L{line}", i + 1).unwrap();
     }
     let mut count = 0;
-    if routes || root.kind != NodeKind::Controller {
+    if view != "signature" || root.id != owner.id {
+        for r in snapshot.written_routes.iter().filter(|r| {
+            r.controller_id == owner.id && (root.id == owner.id || root.id == r.handler_id)
+        }) {
+            count += 1;
+            if count < coverage.node_limit {
+                let method = nodes.get(r.handler_id.as_str()).ok_or("Unknown handler")?;
+                writeln!(
+                    out,
+                    "%% HTTP decorator {} {} L{} / handler {} L{}",
+                    r.http_method,
+                    declaration_label(&r.normalized_path),
+                    r.site.line,
+                    declaration_label(&method.name),
+                    r.handler_site.line
+                )
+                .unwrap();
+            }
+        }
         for ep in graph
             .nodes
             .iter()
@@ -471,7 +537,7 @@ fn declarations(
             out.push_str("%% UNKNOWN no static HTTP handler for this selector\n");
         }
     }
-    if !routes {
+    if view != "routes" {
         let mut registered = false;
         for e in graph
             .edges
@@ -533,6 +599,21 @@ fn declarations(
     if count >= coverage.node_limit || params.next().is_some() {
         out.push_str("%% UNKNOWN more declarations omitted\n");
     }
+    if let Some(syntax) = written {
+        writeln!(out, "%% @nestjs/common Controller syntax L{} / UNKNOWN NESTJS_ROLE_UNRESOLVED (tsconfig.json extends) / literal declarations only",syntax.decorator_line).unwrap();
+        for d in syntax.diagnostics.iter().take(4) {
+            writeln!(
+                out,
+                "%% UNKNOWN {} {}",
+                label(&d.code),
+                location(d.file.as_deref(), d.line)
+            )
+            .unwrap();
+        }
+        if syntax.diagnostics.len() > 4 {
+            out.push_str("%% UNKNOWN further syntax diagnostics omitted\n");
+        }
+    }
     out.push_str(&coverage.notes);
     if out.len() > 16000 {
         return Err("Diagram exceeds 16 KB. Choose a narrower focus.".into());
@@ -573,17 +654,24 @@ pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<St
         failure.message = message;
         failure
     };
+    let declaration_view = matches!(view, "signature" | "routes");
     let root = focus
-        .map(|s| find(graph, s))
+        .map(|s| find(snapshot, s, declaration_view || view == "summary"))
         .transpose()
         .map_err(unavailable)?;
     let nodes: HashMap<_, _> = graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    if matches!(view, "signature" | "routes") {
+    let written_focus = root.is_some_and(|r| {
+        snapshot.written_controllers.contains_key(&r.id)
+            || r.parent_id
+                .as_ref()
+                .is_some_and(|id| snapshot.written_controllers.contains_key(id))
+    });
+    if declaration_view || view == "summary" && written_focus {
         return declarations(
             snapshot,
             root.ok_or("Controller declarations require a focus")?,
             &nodes,
-            view == "routes",
+            view,
         )
         .map_err(unavailable);
     }

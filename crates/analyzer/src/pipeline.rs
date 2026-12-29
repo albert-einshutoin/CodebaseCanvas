@@ -1,6 +1,6 @@
 //! Assemble the existing v0.1 recognizers without owning CLI output or filesystem writes.
 use crate::{
-    CallAnalysis, CallMode, CallScope, GraphBuilder, GraphMetadata, SystemGraph, calls,
+    CallAnalysis, CallMode, CallScope, GraphBuilder, GraphMetadata, NodeKind, SystemGraph, calls,
     discovery::RepositoryRoot, nestjs_di, nestjs_modules, nestjs_roles, nestjs_routes, prisma,
     resolver::ImportResolver,
 };
@@ -10,7 +10,7 @@ pub struct ControllerMention {
     pub module: String,
     pub controller: String,
     pub line: u64,
-    pub import: crate::resolver::ImportFinding,
+    pub import: Option<crate::resolver::ImportFinding>,
 }
 
 pub struct Analysis {
@@ -33,8 +33,11 @@ pub struct Snapshot {
     pub handler_lines: std::collections::BTreeMap<String, u64>,
     pub empty_exports: std::collections::BTreeMap<String, u64>,
     pub exports: Vec<(String, String, u64)>,
-    /// Literal controllers entries with a matching source export but no graph edge.
+    /// Literal controllers entries with a lexical or source-export match but no graph edge.
     pub controller_mentions: Vec<ControllerMention>,
+    /// Literal decorator syntax when tsconfig inheritance prevents role resolution.
+    pub written_controllers: std::collections::BTreeMap<String, nestjs_routes::WrittenController>,
+    pub written_routes: Vec<nestjs_routes::RouteFinding>,
     // Multiple fields can produce the same diagnostic on one line. Keep
     // the field only when every matching entry agrees, without changing JSON.
     module_fields:
@@ -178,7 +181,7 @@ fn assemble(
     let mut exports = Vec::new();
     let mut controller_mentions = Vec::new();
     let mut module_fields = std::collections::BTreeMap::new();
-    for module in &modules.modules {
+    for module in modules.modules.iter().chain(&modules.written) {
         for entry in &module.entries {
             if let Err(code) = &entry.target {
                 if entry.field == nestjs_modules::ModuleField::Controllers
@@ -192,7 +195,22 @@ fn assemble(
                         module: module.module_id.clone(),
                         controller: id.clone(),
                         line: entry.site.line,
-                        import: resolver.import_for(reference).clone(),
+                        import: Some(resolver.import_for(reference).clone()),
+                    });
+                }
+                // This diagnostic is emitted only for an identifier token
+                // resolved to a declaration of the wrong (here: plain Class) kind.
+                if entry.field == nestjs_modules::ModuleField::Controllers
+                    && code == "unsupported_module_kind"
+                    && let Some((id, NodeKind::Class)) =
+                        resolver.local_reference(&entry.site.file, entry.site.start)
+                    && routes.written_controllers.contains_key(id)
+                {
+                    controller_mentions.push(ControllerMention {
+                        module: module.module_id.clone(),
+                        controller: id.clone(),
+                        line: entry.site.line,
+                        import: None,
                     });
                 }
                 let key = (module.module_id.clone(), entry.site.line, code.clone());
@@ -229,6 +247,8 @@ fn assemble(
     }
     let graph = builder.finish_indexed(index)?;
     Ok(Snapshot {
+        written_controllers: routes.written_controllers,
+        written_routes: routes.written_routes,
         handler_lines: routes
             .routes
             .into_iter()
