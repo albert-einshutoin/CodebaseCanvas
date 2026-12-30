@@ -651,11 +651,11 @@ mod tests {
             };
             let all = closure(None, false);
             let weak = closure(None, true);
-            for i in 0..4 {
-                for j in 0..4 {
+            for (i, row) in all.iter().enumerate() {
+                for (j, &reachable) in row.iter().enumerate() {
                     assert_eq!(
                         groups.iter().any(|g| g.contains(&i) && g.contains(&j)),
-                        all[i][j] && all[j][i]
+                        reachable && all[j][i]
                     );
                 }
                 let minus = closure(Some(i), true);
