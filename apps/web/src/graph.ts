@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { validLayers } from './cycleValidation';
+import { validLayers } from './cycleValidation.ts';
 
 export const integer = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const scalarString = z.string().refine(s => Array.from(s).every(c => c.length !== 1 || c.charCodeAt(0) < 0xd800 || c.charCodeAt(0) > 0xdfff), 'Invalid Unicode scalar string');
