@@ -1748,3 +1748,1484 @@ fn local_route_evidence_keeps_excluded_reference_visible() {
         "{diagram}"
     );
 }
+
+fn trace_diagram(repo: &Repo, focus: &str) -> String {
+    let result = cli(&[
+        "mermaid",
+        repo.0.to_str().unwrap(),
+        "--view",
+        "trace",
+        "--focus",
+        focus,
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout).unwrap()
+}
+#[test]
+fn trace_from_api_to_mapped_column_and_back() {
+    use std::{io::Write, process::Stdio};
+    let repo = Repo::new();
+    for (name, body) in [
+        (
+            "schema.prisma",
+            r#"model User {
+ id Int @id
+ email String @map("email_address")
+ @@map("users")
+}"#,
+        ),
+        ("tools.ts", "export const clean = (value:string) => value;"),
+        (
+            "user.service.ts",
+            r#"import {Injectable} from '@nestjs/common';
+import {clean as trim} from './tools'; import {PrismaClient} from '@prisma/client'; class PrismaService extends PrismaClient {}
+@Injectable() export class UserService {
+ constructor(private readonly prisma:PrismaService){}
+ find(dto:LookupDto) {
+  trim(dto.email);
+  return this.prisma.user.findUnique({
+   where: { email: dto.email },
+   select: { id: true, email: false }
+  });
+ }
+}"#,
+        ),
+        (
+            "api.ts",
+            r#"import {Controller,Get} from '@nestjs/common';
+import {UserService} from './user.service';
+@Controller('users') class ApiController {
+ constructor(private readonly users:UserService){}
+ @Get() list(dto:LookupDto) {return this.users.find(dto)}
+}"#,
+        ),
+        (
+            "rename.sql",
+            "ALTER TABLE users RENAME COLUMN email_address TO email;",
+        ),
+    ] {
+        fs::write(repo.0.join(name), body).unwrap();
+    }
+    let diagram = trace_diagram(&repo, "GET /users");
+    for token in [
+        "ApiController.list",
+        "UserService.find",
+        "User.email",
+        "users.email_address",
+        "user.service.ts:8",
+        "findUnique L7 where",
+        "clean",
+        "this.users.find",
+    ] {
+        assert!(diagram.contains(token), "{token} missing in {diagram}");
+    }
+    let reverse = trace_diagram(&repo, "users.email_address");
+    assert!(reverse.contains("GET /users"), "{reverse}");
+    let path = repo.0.to_str().unwrap();
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_codebasecanvas"))
+        .args(["changes", path, "--trace"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    proc.stdin
+        .take()
+        .unwrap()
+        .write_all(b"rename.sql\0")
+        .unwrap();
+    let change = proc.wait_with_output().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&change.stdout).unwrap();
+    assert!(
+        value["traceCandidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["from"] == "api.ts:5::GET /users"),
+        "{value}"
+    );
+    assert!(
+        !value["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["file"] == "api.ts")
+    );
+    assert!(reverse.contains("Candidate Column DB identity UNKNOWN"));
+    let result = cli(&["analyze", path, "--trace"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut wire = serde_json::to_value(repo.graph()).unwrap();
+    let facts = &wire["metadata"]["sourceIndex"]["trace"];
+    assert!(
+        facts
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "call" && f["to"] == "tools.ts::clean"),
+        "{facts}"
+    );
+    assert!(
+        !facts
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "select" && f["to"] == "schema.prisma::User.email")
+    );
+    assert!(
+        facts
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "return"
+                && f["from"] == "tools.ts::clean#1"
+                && f["to"] == "tools.ts::clean#result")
+    );
+    wire["metadata"]["sourceIndex"]["trace"][0]["file"] = "absent.ts".into();
+    assert!(SystemGraph::from_json(&wire.to_string()).is_err());
+    for (question, tokens) in [
+        (
+            "Review src and prisma/schema.prisma. Which other function does ApiController.list call?",
+            &[
+                "call L5 this.users.find constructor type UserService L4",
+                "user.service.ts:5",
+            ][..],
+        ),
+        (
+            "対象は .ts と schema.prisma。UserService.find から別ファイルに処理を渡す箇所とDBカラムは？",
+            &[
+                "clean tools.ts:1",
+                "call L6 import trim",
+                "findUnique L7 where key L8",
+            ][..],
+        ),
+        (
+            "User.emailはどの関数から参照されるカラム？",
+            &[
+                "this.prisma.user.findUnique L7 where key L8",
+                "schema.prisma:3",
+                "user.service.ts:5",
+            ][..],
+        ),
+        (
+            "Which method in UserService uses the column User.email?",
+            &["findUnique L7 where", "UserService.find", "User.email"][..],
+        ),
+        (
+            "Which method in ApiController calls UserService.find?",
+            &["call L5 this.users.find", "api.ts:5", "user.service.ts:5"][..],
+        ),
+        (
+            "UserService.find から呼び出す関数は？",
+            &["clean tools.ts:1 arg1 value L1", "call L6 import trim"][..],
+        ),
+        (
+            "UserService.find のクエリのカラムを教えて。間接参照や変数経由は除いて。",
+            &["findUnique L7 where key L8", "User.email"][..],
+        ),
+        (
+            "Which function does UserService.find call? Exclude transitive calls.",
+            &["clean tools.ts:1 arg1 value L1", "call L6 import trim"][..],
+        ),
+        (
+            "Which function does UserService.find call, but exclude all transitive calls?",
+            &["clean tools.ts:1 arg1 value L1", "call L6 import trim"][..],
+        ),
+        (
+            "ApiController.list からDBまでの経路を教えて、マイグレーションは除いて。",
+            &["UserService.find", "users.email_address"][..],
+        ),
+        (
+            "ApiController.list がサービス経由で読むカラムは？",
+            &["UserService.find", "users.email_address"][..],
+        ),
+        (
+            "Trace ApiController.list through to the database columns end to end",
+            &["UserService.find", "users.email_address"][..],
+        ),
+        (
+            "Trace ApiController.list through to the database columns end to end without changing files",
+            &["UserService.find", "users.email_address"][..],
+        ),
+        (
+            "GET /users からDBのカラムまでの経路は？",
+            &[
+                "ApiController.list",
+                "UserService.find",
+                "users.email_address",
+            ][..],
+        ),
+    ] {
+        let mut hook = Command::new(env!("CARGO_BIN_EXE_codebasecanvas"))
+            .current_dir(&repo.0)
+            .args(["hook", ".", "--auto"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            hook.stdin.take().unwrap(),
+            "{}",
+            serde_json::json!({"hook_event_name":"UserPromptSubmit","cwd":path,"prompt":question})
+        )
+        .unwrap();
+        let result = hook.wait_with_output().unwrap();
+        assert!(result.status.success());
+        let text = String::from_utf8(result.stdout).unwrap();
+        for token in tokens {
+            assert!(text.contains(token), "{question} missing {token}: {text}");
+        }
+    }
+}
+#[test]
+fn trace_repository_rails_sql_and_unknowns() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.0.join("app/models")).unwrap();
+    fs::write(
+        repo.0.join("app/models/user.rb"),
+        "class User < ApplicationRecord\n def self.lookup\n User.where(email: key)\n end\nend",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("app.ts"),
+        r#"import {Repository,Entity,Column} from 'typeorm';
+import {InjectRepository} from '@nestjs/typeorm';
+@Entity('users') class User {
+ @Column({name:'email_address'}) email:string;
+}
+class UserService {
+ constructor(@InjectRepository(User) private readonly repo:Repository<User>){}
+ edit(input:Dto) {
+  this.repo.update({id:1}, {email:input.email, ...input});
+  this.repo.findOne({where:{[input.key]: 1}});
+  this.repo.query("SELECT email_address FROM users WHERE id = ?");
+  this.repo.query(dynamic);
+  this.repo[key]();
+ }
+}"#,
+    )
+    .unwrap();
+    let diagram = trace_diagram(&repo, "app.ts::User.email");
+    for token in ["UserService.edit", "update L9 data", "users.email_address"] {
+        assert!(diagram.contains(token), "{token} missing in {diagram}");
+    }
+    assert!(!diagram.contains("app/models/user.rb"));
+    let rails = trace_diagram(&repo, "rails::User.email");
+    assert!(
+        rails.contains("app/models/user.rb:3")
+            && rails.contains("UNKNOWN")
+            && !rails.contains("email_address"),
+        "{rails}"
+    );
+    let calls = trace_diagram(&repo, "UserService.edit");
+    for word in [
+        "UNKNOWN",
+        "spread",
+        "computed",
+        "dynamic SQL",
+        "SQL",
+        "User.id",
+    ] {
+        assert!(calls.contains(word), "{calls}")
+    }
+    assert!(!calls.contains("User.key"));
+}
+
+#[test]
+fn trace_rejects_impostors_missing_fields_and_unsafe_links() {
+    use codebasecanvas_analyzer::trace::Kind;
+    let repo = Repo::new();
+    fs::write(repo.0.join("schema.prisma"), "model User {\n id Int\n}\n").unwrap();
+    fs::write(
+        repo.0.join("test.ts"),
+        r#"
+import {PrismaClient} from '@prisma/client';
+class FakePrisma {}
+class Store {
+ constructor(private pretend:FakePrisma, private real:PrismaClient){}
+ get(dto:Input){
+   this.pretend.user.update({data:{id:1}});
+   this.real.user.update({where:{missing:dto.a},data:{id:dto.b}});
+   this.real.user.update({where:{id:dto.a},data:{id:out}});
+   object.query('UPDATE users SET email = $1');
+   return local;
+ }
+ direct(dto:Input){this.real.user.update({where:{id:dto.a},data:{id:dto.b}})}
+}
+function inner(a:number){return a}
+function outer(dto:Input){return inner(dto.a)}
+class Wrap { own(a:Input){return this.read(a.b)} read(value:number){return value} }
+"#,
+    )
+    .unwrap();
+    fs::write(repo.0.join("migration.sql"),"-- test\nSELECT NULL, CURRENT_DATE FROM users;\nSELECT 'not; a column' FROM users;\nALTER TABLE users DROP COLUMN name;").unwrap();
+    let path = repo.0.to_str().unwrap();
+    assert!(cli(&["analyze", path, "--trace"]).status.success());
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    assert!(!facts.iter().any(|f| f.to == "users.email"
+        || (f.file == "migration.sql" && f.kind == Kind::Select)
+        || (f.line == 7 && f.kind == Kind::Update)));
+    assert!(
+        facts
+            .iter()
+            .any(|f| f.to == "users.name" && f.line == 4 && f.kind == Kind::Alter)
+    );
+    assert!(
+        facts
+            .iter()
+            .any(|f| f.to == "schema.prisma::User.missing" && f.kind == Kind::Unknown)
+    );
+    for note in ["unverified Prisma", "local flow", "returned local"] {
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.kind == Kind::Unknown && f.note.contains(note)),
+            "{note} {facts:?}"
+        );
+    }
+    assert!(
+        !facts
+            .iter()
+            .any(|f| f.from == "test.ts::Store.get#1.b" && f.link())
+    );
+    assert!(facts.iter().any(|f| f.from == "test.ts::Store.direct#1.b"
+        && f.kind == Kind::Argument
+        && f.to == "schema.prisma::User.id"));
+    for (from, to, kind) in [
+        ("Wrap.own", "Wrap.read", Kind::Call),
+        ("Wrap.own#1", "Wrap.own#1.b", Kind::Argument),
+        ("Wrap.own#1.b", "Wrap.read#1", Kind::Argument),
+        ("Wrap.read#result", "Wrap.own#result", Kind::Return),
+    ] {
+        assert!(
+            facts.iter().any(|f| f.from == format!("test.ts::{from}")
+                && f.to == format!("test.ts::{to}")
+                && f.kind == kind),
+            "{from} -> {to}"
+        );
+    }
+    assert!(facts.iter().any(|f| f.from == "test.ts::inner#result"
+        && f.to == "test.ts::outer#result"
+        && f.kind == Kind::Return));
+}
+
+#[test]
+fn trace_confines_binding_resolution_and_reports_same_name_collisions() {
+    use codebasecanvas_analyzer::trace::Kind;
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"compilerOptions":{"rootDirs":["src","generated"]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("a.ts"),
+        "export function thing(x:string){return x}",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("b.ts"),
+        "import {thing} from './a'; export function run(x:string){return thing(x)}",
+    )
+    .unwrap();
+    assert!(cli(&["analyze", path, "--trace"]).status.success());
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    assert!(
+        !facts
+            .iter()
+            .any(|f| f.file == "b.ts" && (f.from.contains("a.ts::") || f.to.contains("a.ts::")))
+    );
+    assert!(facts.iter().any(|f| f.from == "b.ts::run"
+        && f.kind == Kind::Unknown
+        && f.note.contains("UnsupportedConfig")));
+}
+
+#[test]
+fn trace_rails_table_requires_explicit_mapping() {
+    let repo = Repo::new();
+    for path in ["config", "app/controllers", "app/models", "db/migrate"] {
+        fs::create_dir_all(repo.0.join(path)).unwrap();
+    }
+    for (file, text) in [
+        (
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n get '/users', to: 'users#index'\nend",
+        ),
+        (
+            "app/models/user.rb",
+            "class User < ApplicationRecord\n self.table_name = 'accounts'\nend",
+        ),
+        (
+            "app/controllers/users_controller.rb",
+            "class UsersController < ApplicationController\n def index\n User.where(email: key)\n end\nend",
+        ),
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema.define do\n create_table 'accounts' do |t|\n  t.string 'email'\n end\nend",
+        ),
+        (
+            "db/migrate/rename.rb",
+            "class Rename\n def change\n rename_column :accounts, :email, :address\n end\nend",
+        ),
+    ] {
+        fs::write(repo.0.join(file), text).unwrap();
+    }
+    fs::write(repo.0.join("app/controllers/admin.rb"), "module Admin\n class UsersController\n def index\n User.where(email: key)\n end\n end\nend").unwrap();
+    fs::write(repo.0.join("api.ts"), "import {Controller, Get} from '@nestjs/common';\n@Controller('users') class ApiController { @Get() list() {} }").unwrap();
+    let collision = cli(&[
+        "mermaid",
+        repo.0.to_str().unwrap(),
+        "--view",
+        "trace",
+        "--focus",
+        "GET /users",
+    ]);
+    assert!(!collision.status.success());
+    assert!(String::from_utf8_lossy(&collision.stderr).contains("ambiguous"));
+    let text = trace_diagram(&repo, "accounts.email");
+    assert!(
+        !text.contains("ApiController") && !text.contains("Admin.UsersController"),
+        "{text}"
+    );
+    assert!(trace_diagram(&repo, "Admin.UsersController.index").contains("namespaced scope"));
+    for item in [
+        "UsersController.index",
+        "GET /users",
+        "rename_column",
+        "db/schema.rb:3",
+        "User.email",
+    ] {
+        assert!(text.contains(item), "{item} missing {text}");
+    }
+}
+
+#[test]
+fn trace_rejects_hidden_sql_and_argument_mutation() {
+    use codebasecanvas_analyzer::trace::Kind;
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("statement.sql"),
+        "SELECT [x; UPDATE users SET email = 1; y] FROM t;",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("schema.prisma"),
+        "model User {\n email String\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("app.ts"),
+        r#"import {PrismaClient} from '@prisma/client';
+function save(x: string){return x}
+function edit(dto: Input) {
+ dto.email = "override";
+ return save(dto.email);
+}
+function erase(dto: Input){delete dto.email; return dto.email}
+function alias(dto: Input){ const copy=dto; copy.email = "x"; return dto.email}
+function transform(a: string, b: string){return save(a + b)}
+class Store {
+ constructor(private client: PrismaClient){}
+ find(dto: Input){dto.email = "a";
+ this.client.user.update({where: {email: dto.email+"x"}, data: {email: dto.email}});
+ }
+}
+function pass(dto: Input){ mutate(dto.profile); return save(dto.profile.email) }
+function wrap(dto: Input){ const a={p:dto.profile}; a.p.email="x"; return dto.profile.email }
+function loop(dto: Input){ while (ok) { save(dto.email); dto.email="x"; } }
+"#,
+    )
+    .unwrap();
+    assert!(
+        cli(&["analyze", repo.0.to_str().unwrap(), "--trace"])
+            .status
+            .success()
+    );
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    for line in [5, 7, 8, 9, 13, 16, 17, 18] {
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.file == "app.ts" && f.kind == Kind::Unknown && f.line == line),
+            "missing unknown at {line}: {facts:?}"
+        );
+    }
+    assert!(!facts.iter().any(|f| (f.from.ends_with("#1.email")
+        || f.from.ends_with("#1.profile.email"))
+        && f.link()));
+    assert!(
+        !facts
+            .iter()
+            .any(|f| f.file == "statement.sql" && f.kind != Kind::Unknown)
+    );
+    assert!(facts.iter().any(|f| f.file == "statement.sql"
+        && f.kind == Kind::Unknown
+        && f.note.contains("dialect")));
+    assert!(
+        facts
+            .iter()
+            .any(|f| f.line == 13 && f.note.contains("derived field"))
+    );
+}
+
+#[test]
+fn trace_rejects_ambiguous_rails_constants_across_files() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.0.join("app/models")).unwrap();
+    fs::create_dir_all(repo.0.join("db")).unwrap();
+    fs::write(
+        repo.0.join("app/models/user.rb"),
+        "class User < ApplicationRecord\n self.table_name = 'users'\nend",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("db/schema.rb"),
+        "create_table 'users' do |t|\n t.string 'email'\nend",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("app/models/admin.rb"),
+        "class Admin\n def lookup\n User.where(email: key)\n end\nend",
+    )
+    .unwrap();
+    for source in [
+        "class Admin\n class User\n end\nend",
+        "Admin::User = Class.new(ApplicationRecord)",
+        "class ::Admin\n class User\n end\nend",
+    ] {
+        fs::write(repo.0.join("app/models/shadow.rb"), source).unwrap();
+        let diagram = trace_diagram(&repo, "Admin.lookup");
+        assert!(
+            diagram.contains("UNKNOWN")
+                && diagram.contains("ambiguous Ruby constant")
+                && !diagram.contains("db/schema.rb"),
+            "{diagram}"
+        );
+    }
+}
+
+#[test]
+fn trace_typeorm_checks_base_url_shadowing_before_citing_a_column() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"compilerOptions":{"baseUrl":"."}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("entity.ts"),
+        r#"import {Entity, Column} from 'typeorm';
+@Entity() export class User {
+ @Column()
+ email:string;
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("service.ts"),
+        r#"import {Repository} from 'typeorm';
+import {InjectRepository} from '@nestjs/typeorm';
+import {User} from './entity';
+class UserService {
+ constructor(@InjectRepository(User) private db:Repository<User>){}
+ find(input:Input) {
+  return this.db.findOne({
+    where:{email:input.email},
+    select:["email"]
+  });
+  this.db.findOne({select:"email"});
+  this.db.findOne({select:[["email"]]});
+ }
+}"#,
+    )
+    .unwrap();
+    let direct = || {
+        let result = cli(&[
+            "mermaid",
+            path,
+            "--view",
+            "columns",
+            "--focus",
+            "UserService.find",
+        ]);
+        assert!(result.status.success());
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let evidence = direct();
+    for expected in [
+        "User.email entity.ts:4",
+        "UserService.find service.ts:6",
+        "findOne L7 where key L8",
+        "findOne L7 select string projection item L9",
+        "UNKNOWN L11 unsupported TypeORM string projection shape or name",
+        "UNKNOWN L12 unsupported TypeORM string projection shape or name",
+    ] {
+        assert!(evidence.contains(expected), "{evidence}");
+    }
+    assert_eq!(evidence.matches("projection item").count(), 1);
+    fs::write(
+        repo.0.join("typeorm.d.ts"),
+        "export declare function Column(): any;",
+    )
+    .unwrap();
+    let shadowed = direct();
+    assert!(
+        shadowed.contains("UNKNOWN") && !shadowed.contains("-->"),
+        "{shadowed}"
+    );
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"compilerOptions":{"paths":{"type*":["./local/*"]}}}"#,
+    )
+    .unwrap();
+    let intercepted = direct();
+    assert!(
+        intercepted.contains("UNKNOWN") && !intercepted.contains("-->"),
+        "{intercepted}"
+    );
+}
+
+#[test]
+fn trace_rejects_nested_orm_aliases_even_without_root_options() {
+    for parent in [
+        None,
+        Some("{}"),
+        Some(r#"{"compilerOptions":{"baseUrl":"."}}"#),
+    ] {
+        let repo = Repo::new();
+        if let Some(config) = parent {
+            fs::write(repo.0.join("tsconfig.json"), config).unwrap();
+        }
+        let dir = repo.0.join("packages/api");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"typeorm":["./fake"]}}}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("fake.ts"), "export function Column(){}").unwrap();
+        fs::write(
+            dir.join("entity.ts"),
+            r#"import { Column,Repository,Entity } from 'typeorm';
+@Entity('users') class User { @Column() email:string; }
+class Store { constructor(private db:Repository<User>){}
+ find(){return this.db.findOneBy({email:"test"})} }"#,
+        )
+        .unwrap();
+        let diagram = trace_diagram(&repo, "Store.find");
+        assert!(
+            diagram.contains("UNKNOWN") && !diagram.contains("User.email"),
+            "{parent:?}: {diagram}"
+        );
+    }
+}
+
+#[test]
+fn trace_direct_keeps_source_order_for_multiple_keys_on_the_same_line() {
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("schema.prisma"),
+        "model User {\n zone String\n account String\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("user.ts"),
+        r#"import {PrismaClient} from '@prisma/client';
+class Users {
+ constructor(private client:PrismaClient){}
+ read(){return this.client.user.findMany({where:{zone:"x", account:"y"}})}
+}
+function f(){}
+function g(){}
+function run(){ f(); g(); f(); }
+"#,
+    )
+    .unwrap();
+    let result = cli(&[
+        "mermaid",
+        repo.0.to_str().unwrap(),
+        "--view",
+        "direct",
+        "--focus",
+        "Users.read",
+    ]);
+    let diagram = String::from_utf8(result.stdout).unwrap();
+    assert!(result.status.success());
+    assert!(
+        diagram.find("User.zone").unwrap() < diagram.find("User.account").unwrap(),
+        "{diagram}"
+    );
+    assert_eq!(diagram.matches("findMany L4 where key L4").count(), 2);
+    let calls = trace_diagram(&repo, "run");
+    assert_eq!(calls.matches("Call run to f").count(), 1, "{calls}");
+}
+
+#[test]
+fn trace_distinguishes_enum_builtin_and_unresolved_field_types() {
+    let repo = Repo::new();
+    fs::write(repo.0.join("schema.prisma"), "model Task {\n state State\n due DateTime?\n assignee Missing\n}\nenum State {\n OPEN\n DONE\n}\n").unwrap();
+    fs::write(
+        repo.0.join("task.ts"),
+        r#"import {PrismaClient} from '@prisma/client';
+class Tasks { constructor(private db:PrismaClient){}
+ list(){return this.db.task.findMany({where:{state:State.OPEN,due:{lt:now},assignee:target}})}
+}"#,
+    )
+    .unwrap();
+    let out = cli(&[
+        "mermaid",
+        repo.0.to_str().unwrap(),
+        "--view",
+        "direct",
+        "--focus",
+        "Tasks.list",
+    ]);
+    let s = String::from_utf8(out.stdout).unwrap();
+    for item in [
+        "method list",
+        "Task.state schema.prisma:2 Prisma enum State",
+        "Task.due schema.prisma:3 Prisma scalar DateTime",
+        "UNKNOWN",
+        "Task.assignee",
+    ] {
+        assert!(s.contains(item), "{item} missing: {s}");
+    }
+    assert_eq!(s.matches("findMany L3 where key L3").count(), 2);
+    for invalid in [
+        "enum State { OPEN }\nenum State\n{ CLOSED }",
+        "enum State { ??? }",
+        "enum State {}",
+    ] {
+        fs::write(
+            repo.0.join("schema.prisma"),
+            format!("model Task {{\n state State\n}}\n{invalid}\n"),
+        )
+        .unwrap();
+        let diagram = trace_diagram(&repo, "Task.state");
+        assert!(
+            diagram.contains("UNKNOWN") && !diagram.contains("Prisma enum"),
+            "{diagram}"
+        );
+    }
+}
+
+#[test]
+fn trace_inherited_config_cites_written_sites_without_linking_them() {
+    use codebasecanvas_analyzer::trace::{Kind, reach};
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(repo.0.join("tsconfig.json"), r#"{"extends":"@org/base"}"#).unwrap();
+    fs::write(
+        repo.0.join("models.entity.ts"),
+        r#"import {Column} from 'typeorm';
+import {PrismaClient} from '@prisma/client';
+export class User {
+ @Column() email: string
+}
+export class Data extends PrismaClient {}
+export class Reader {
+ execute() {}
+}
+export function read(){}
+class Hidden { fetch(){} }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("schema.prisma"),
+        "model Account {\n name String\n}\n",
+    )
+    .unwrap();
+    fs::write(repo.0.join("api.ts"), r#"import { Repository } from 'typeorm';
+import { User, Reader as Renamed, Data, read, Hidden } from './models.entity';
+class Api {
+ constructor(private repo: Repository<User>, private store: Data, private r: Renamed, private hidden: Hidden){}
+ run(){
+   this.r.execute();
+   this.repo.findOne({where:{email:"x"},select:["email"]});
+   this.store.account.findMany({orderBy:{name:'asc'}});
+   this.hidden.fetch();
+   read();
+ }
+}"#).unwrap();
+    assert!(cli(&["analyze", path, "--trace"]).status.success());
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    let owner = "api.ts::Api.run";
+    for key in [
+        "models.entity.ts::Reader.execute",
+        "models.entity.ts::User.email",
+        "schema.prisma::Account.name",
+        "models.entity.ts::read",
+    ] {
+        assert!(
+            facts.iter().any(|f| f.from == owner
+                && f.to == key
+                && f.kind == Kind::Unknown
+                && f.note.contains("UnsupportedConfig")
+                && !f.link()),
+            "{key} {facts:?}"
+        );
+        assert!(!reach(&facts, &[key].into(), true, true).0.contains(owner));
+        let result = cli(&["mermaid", path, "--view", "direct", "--focus", key]);
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            result.status.success()
+                && text.contains("Api.run api.ts:5")
+                && text.contains("WRITTEN n1 L")
+                && (!key.ends_with("User.email")
+                    || text.contains("item this.repo.findOne L7 select string projection"))
+                && text.contains("UNKNOWN import binding UnsupportedConfig")
+                && !text.contains("-->")
+                && !text.contains("-.->"),
+            "{text}"
+        );
+    }
+    assert!(
+        !facts
+            .iter()
+            .any(|f| f.from == owner && f.to.ends_with("Hidden.fetch"))
+    );
+    let reached = reach(&facts, &[owner].into(), false, true).0;
+    assert!(
+        !reached
+            .iter()
+            .any(|s| s.starts_with("models.entity.ts::") || s.starts_with("schema.prisma::"))
+    );
+}
+
+#[test]
+fn trace_ordinary_execute_is_a_method_and_suffix_exclusions_are_scoped() {
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"compilerOptions":{"baseUrl":"."},"exclude":["**/*spec.ts"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("store.ts"),
+        "export class Store { execute(){} }",
+    )
+    .unwrap();
+    let source = r#"import {Column} from 'typeorm';
+import {Store} from './store';
+class User { @Column() email:string; }
+class Service { constructor(private store:Store){} run(){ this.store.execute() } }"#;
+    for file in ["main.ts", "fooSpec.ts"] {
+        fs::write(repo.0.join(file), source).unwrap();
+    }
+    assert!(
+        cli(&["analyze", repo.0.to_str().unwrap(), "--trace"])
+            .status
+            .success()
+    );
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    use codebasecanvas_analyzer::trace::Kind;
+    assert!(
+        facts
+            .iter()
+            .any(|f| f.kind == Kind::TypedCall && f.to == "store.ts::Store.execute")
+    );
+    assert!(
+        facts
+            .iter()
+            .any(|f| f.kind == Kind::Column && f.from == "main.ts::User.email")
+    );
+    assert!(
+        !facts
+            .iter()
+            .any(|f| f.kind == Kind::Column && f.file == "fooSpec.ts")
+    );
+}
+
+#[test]
+fn trace_direct_keeps_interface_and_schema_matches_separate() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(repo.0.join("tsconfig.json"), r#"{"extends":"@org/shared"}"#).unwrap();
+    fs::write(
+        repo.0.join("schema.prisma"),
+        "model User {\n roles Role[]\n}\nenum Role {\n ADMIN\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("api.ts"),
+        r#"import { PrismaClient } from '@prisma/client';
+interface User { roles: string[] }
+class Api {
+ constructor(private client: PrismaClient){}
+ list(){ return this.client.user.findMany({where:{roles:[]}}); }
+}"#,
+    )
+    .unwrap();
+    let result = cli(&["mermaid", path, "--view", "direct", "--focus", "User.roles"]);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(result.status.success() && !text.contains("-->"), "{text}");
+    for detail in [
+        "UNKNOWN ambiguous selector",
+        "api.ts:2 interface field",
+        "schema.prisma:2 Prisma enum Role list",
+        "key this.client.user.findMany L5 where",
+        "UNKNOWN import binding",
+    ] {
+        assert!(text.contains(detail), "{text}");
+    }
+    let path_lookup = cli(&["mermaid", path, "--view", "trace", "--focus", "User.roles"]);
+    assert!(!path_lookup.status.success());
+}
+
+#[test]
+fn trace_type_only_annotation_does_not_downgrade_a_resolved_repository_token() {
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("user.ts"),
+        "import {Column} from 'typeorm'; export class User { @Column() email:string; }",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("api.ts"),
+        r#"import { Repository } from 'typeorm';
+import { InjectRepository } from '@nestjs/typeorm';
+import type { User as Row } from './user';
+import { User } from './user';
+class Api {
+ constructor(@InjectRepository(User) private repo: Repository<Row>){}
+ run(){ this.repo.findOneBy({email:'x'}); }
+}"#,
+    )
+    .unwrap();
+    let result = cli(&[
+        "mermaid",
+        repo.0.to_str().unwrap(),
+        "--view",
+        "direct",
+        "--focus",
+        "Api.run",
+    ]);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        result.status.success()
+            && text.contains("-->|this.repo.findOneBy L7 where")
+            && !text.contains("UnsupportedConfig"),
+        "{text}"
+    );
+}
+
+#[test]
+fn trace_inherited_syntax_stays_within_the_visible_source_scope() {
+    let repo = Repo::new();
+    fs::create_dir(repo.0.join("pkg")).unwrap();
+    fs::write(
+        repo.0.join("pkg/store.ts"),
+        "export class Store { load(){} }",
+    )
+    .unwrap();
+    fs::write(repo.0.join("api.ts"),"import {Store} from './pkg/store'; class Api {constructor(private s:Store){} run(){ this.s.load(); this.s.child.queryById(); }}").unwrap();
+    for config in [
+        r#"{"extends":"@org/shared","exclude":["pkg"]}"#,
+        r#"{"extends":"@org/shared","files":[],"references":[{"path":"./pkg/tsconfig.app.json"}]}"#,
+        r#"{"extends":"@org/shared","references":[{"path":"../external"}]}"#,
+    ] {
+        fs::write(repo.0.join("tsconfig.json"), config).unwrap();
+        let result = cli(&[
+            "mermaid",
+            repo.0.to_str().unwrap(),
+            "--view",
+            "direct",
+            "--focus",
+            "Api.run",
+        ]);
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            result.status.success()
+                && text.contains("UNKNOWN")
+                && text.contains(
+                    "nested receiver through Store L1 import unresolved UnsupportedConfig"
+                )
+                && !text.contains("pkg/store.ts")
+                && !text.contains("-->"),
+            "{config} {text}"
+        );
+    }
+}
+
+#[test]
+fn trace_missing_solution_files_allow_only_unbound_spelling_and_local_gaps() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(repo.0.join("tsconfig.json"),r#"{"extends":"../shared.json","files":[],"include":[],"references":[{"path":"./tsconfig.app.json"}]}"#).unwrap();
+    fs::write(
+        repo.0.join("lib.ts"),
+        "export function run(){} export const notCallable=1;",
+    )
+    .unwrap();
+    let name = "x".repeat(980);
+    fs::write(repo.0.join("main.ts"),format!("import {{run, notCallable as {name}}} from './lib'; export function main(){{ run(); {name}(); }}")).unwrap();
+    let direct = || {
+        let result = cli(&["mermaid", path, "--view", "direct", "--focus", "main"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let snapshot = direct();
+    assert!(
+        snapshot.contains("run lib.ts:1")
+            && snapshot.contains("UNKNOWN import binding UnsupportedConfig and project ownership")
+            && snapshot.contains("missing or ambiguous declaration")
+            && !snapshot.contains("-->"),
+        "{snapshot}"
+    );
+    fs::write(repo.0.join("tsconfig.app.json"), "{}").unwrap();
+    let delegated = direct();
+    assert!(
+        delegated.contains("UNKNOWN")
+            && !delegated.contains("lib.ts:1")
+            && !delegated.contains("WRITTEN"),
+        "{delegated}"
+    );
+}
+
+#[test]
+fn trace_reports_lexical_arrow_sites_without_promoting_callbacks() {
+    use codebasecanvas_analyzer::trace::{Kind, reach};
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"include":["src/**/*.ts","src/**/*.d.ts"]}"#,
+    )
+    .unwrap();
+    fs::create_dir(repo.0.join("src")).unwrap();
+    let path = repo.0.to_str().unwrap();
+    fs::write(
+        repo.0.join("src/api.ts"),
+        r#"import { Column, Repository } from 'typeorm';
+class User { @Column() email: string }
+class Store { check() {} }
+class Api {
+ constructor(private users: Repository<User>, private store: Store) {}
+ run(){
+   register(() => {
+     this.users.update({email:'old'}, {email:'new'});
+     this.store.check();
+     this.users.query("SELECT price FROM items");
+   });
+   register(function(){ this.store.check(); register(() => this.store.check()); });
+ }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("other.ts"),
+        "import {Column} from 'typeorm'; class Other { @Column() name:string }",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("src/button.tsx"),
+        "import {Column} from 'typeorm'; class Button { @Column() label:string }",
+    )
+    .unwrap();
+    assert!(cli(&["analyze", path, "--trace"]).status.success());
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    assert!(
+        !facts
+            .iter()
+            .any(|f| f.kind == Kind::Column && f.file != "src/api.ts" || f.to == "items.price")
+    );
+    let owner = "src/api.ts::Api.run";
+    assert_eq!(reach(&facts, &[owner].into(), false, true).0.len(), 1);
+    for (key, sites) in [
+        ("src/api.ts::User.email", 2),
+        ("src/api.ts::Store.check", 1),
+    ] {
+        let subset: Vec<_> = facts
+            .iter()
+            .filter(|f| f.from == owner && f.to == key)
+            .collect();
+        assert_eq!(subset.len(), sites, "{facts:?}");
+        assert!(subset.iter().all(|f| f.kind == Kind::Unknown && !f.link()));
+        let result = cli(&["mermaid", path, "--view", "direct", "--focus", key]);
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            result.status.success()
+                && text.contains("Api.run src/api.ts:6")
+                && text.contains("UNKNOWN nested arrow callback execution")
+                && !text.contains("-->")
+                && !text.contains("UnsupportedConfig"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn trace_call_evidence_exposes_import_and_parameter_syntax() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(
+        repo.0.join("dep.ts"),
+        "export class Store { get(){} } export function load(x:number){}",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("entry.ts"),
+        r#"import {
+ Store as S,
+ load as read
+} from './dep';
+class A {
+ constructor(private s:S,@Optional() private other:S){}
+ view(){ this.s
+    .get(); this.other.get(); read(1); read(...xs); }
+}"#,
+    )
+    .unwrap();
+    let result = cli(&["mermaid", path, "--view", "direct", "--focus", "A.view"]);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(result.status.success());
+    for evidence in [
+        "this.s.get constructor type S L6 undecorated parameter relative named import L2",
+        "this.other.get constructor type S L6 decorated parameter relative named import L2",
+        "import read relative named import L3 written argument count 1",
+        "including spread - arity unknown",
+        "written argument count 0 callee L8",
+    ] {
+        assert!(text.contains(evidence), "{text}");
+    }
+}
+
+#[test]
+fn trace_excluded_root_filename_globs_do_not_disable_unrelated_orm_imports() {
+    use codebasecanvas_analyzer::trace::Kind;
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"exclude":["scratch-*.ts","api.ts*.ts"]}"#,
+    )
+    .unwrap();
+    fs::create_dir(repo.0.join("src")).unwrap();
+    fs::create_dir(repo.0.join("scratch-nested.ts")).unwrap();
+    for file in [
+        "api.ts",
+        "api.ts.ts",
+        "src/user.ts",
+        "Scratch-Case.ts",
+        "scratch-nested.ts/user.ts",
+    ] {
+        fs::write(
+            repo.0.join(file),
+            "import {Column} from 'typeorm'; class User { @Column() email:string; }",
+        )
+        .unwrap();
+    }
+    assert!(
+        cli(&["analyze", repo.0.to_str().unwrap(), "--trace"])
+            .status
+            .success()
+    );
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    let files: Vec<_> = facts
+        .iter()
+        .filter(|f| f.kind == Kind::Column)
+        .map(|f| f.file.as_str())
+        .collect();
+    assert_eq!(files, ["api.ts", "src/user.ts"]);
+}
+
+#[test]
+fn trace_direct_bounds_escaped_output_at_complete_evidence_lines() {
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("extra.ts"),
+        "import {Unsupported} from '../outside';",
+    )
+    .unwrap();
+    let name = "$".repeat(160);
+    let calls = format!("this.{name}.get();\n").repeat(22);
+    fs::write(repo.0.join("dep.ts"), "export class Dep {get(){}}").unwrap();
+    fs::write(repo.0.join("app.ts"),format!("import {{ Dep }} from './dep'; class Api {{ constructor(private {name}: Dep){{}} list(){{\n{calls}}} }}")).unwrap();
+    let result = cli(&[
+        "mermaid",
+        repo.0.to_str().unwrap(),
+        "--view",
+        "direct",
+        "--focus",
+        "Api.list",
+    ]);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(result.status.success() && text.len() <= 16000);
+    assert!(
+        text.contains("-->|call L2")
+            && text.contains("UNKNOWN partial output")
+            && text.contains("UNKNOWN repository coverage")
+            && text.contains("extra.ts:1"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .filter(|line| line.contains("-->"))
+            .all(|line| line.ends_with("| n1"))
+    );
+}
+
+#[test]
+fn trace_direct_distinguishes_constructor_field_and_type_from_repository_coverage() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"extends":"../base.json"}"#,
+    )
+    .unwrap();
+    fs::write(repo.0.join("dep.ts"), "export class Reader { load(){} }").unwrap();
+    fs::write(
+        repo.0.join("entry.ts"),
+        r#"import {Reader} from './dep';
+class A {
+ constructor(private reader:
+   Reader) {}
+ call(){this.reader.load()}
+}"#,
+    )
+    .unwrap();
+    let direct = |symbol: &str| {
+        let result = cli(&["mermaid", path, "--view", "direct", "--focus", symbol]);
+        assert!(result.status.success());
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let text = direct("A.call");
+    for detail in [
+        "constructor type Reader L4",
+        "field reader L3",
+        "UNKNOWN import binding UnsupportedConfig",
+        "UNKNOWN repository coverage",
+        "tsconfig.json",
+    ] {
+        assert!(text.contains(detail), "{text}");
+    }
+    assert!(!text.contains("-->") && !text.contains("UNKNOWN partial output"));
+    let missing = direct("Missing.name");
+    assert!(
+        missing.contains("UNKNOWN no matching static trace for Missing.name")
+            && missing.contains("UNKNOWN repository coverage")
+            && missing.contains("tsconfig.json"),
+        "{missing}"
+    );
+}
+
+#[test]
+fn trace_preserves_argument_count_and_hyphenated_physical_candidates() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    let name = "receiver".repeat(10);
+    fs::write(
+        repo.0.join("schema.prisma"),
+        r#"model Cart {
+ id Int @map("item-id")
+ bad Int @map("ambiguous.name")
+ @@map("cart-items")
+}"#,
+    )
+    .unwrap();
+    fs::write(repo.0.join("app.ts"),format!("class Store {{ load(id:number){{}} }} class Service {{constructor(private {name}:Store){{}} run(){{this.{name}.load(3)}} }}")).unwrap();
+    let result = cli(&[
+        "mermaid",
+        path,
+        "--view",
+        "direct",
+        "--focus",
+        "Service.run",
+    ]);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        result.status.success() && text.contains("written argument count 1"),
+        "{text}"
+    );
+    let diagram = trace_diagram(&repo, "Cart.id");
+    assert!(
+        diagram.contains("cart-items.item-id")
+            && diagram.contains("Candidate Column DB identity UNKNOWN"),
+        "{diagram}"
+    );
+    let bad = trace_diagram(&repo, "Cart.bad");
+    assert!(
+        bad.contains("unsupported Prisma mapping") && !bad.contains("ambiguous.name"),
+        "{bad}"
+    );
+}
+
+#[test]
+fn trace_declaration_only_glob_does_not_grant_ownership_of_ts_files() {
+    use codebasecanvas_analyzer::trace::Kind;
+    let repo = Repo::new();
+    fs::create_dir(repo.0.join("src")).unwrap();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"include":["src/**/*.d.ts"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("src/entry.ts"),
+        "import {Column} from 'typeorm'; class User { @Column() email:string }",
+    )
+    .unwrap();
+    assert!(
+        cli(&["analyze", repo.0.to_str().unwrap(), "--trace"])
+            .status
+            .success()
+    );
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    assert!(!facts.iter().any(|f| f.kind == Kind::Column));
+}
+
+#[test]
+fn trace_keeps_column_and_method_identity_when_receiver_details_exceed_wire_limit() {
+    use codebasecanvas_analyzer::trace::Kind;
+    let repo = Repo::new();
+    let db = "a".repeat(1000);
+    let store = "b".repeat(700);
+    fs::write(repo.0.join("schema.prisma"), "model User {\n id Int\n}\n").unwrap();
+    fs::write(
+        repo.0.join("api.ts"),
+        format!(
+            r#"import {{PrismaClient}} from '@prisma/client';
+class Store {{ load(){{}} }}
+class Api {{
+ constructor(private {db}:PrismaClient,private {store}:Store){{}}
+ run(){{
+ this.{db}.user.findUnique({{where:{{id:1}}}});
+ this.{store}.load();
+ }}
+}}"#
+        ),
+    )
+    .unwrap();
+    assert!(
+        cli(&["analyze", repo.0.to_str().unwrap(), "--trace"])
+            .status
+            .success()
+    );
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    for (kind, to, line) in [
+        (Kind::Filter, "schema.prisma::User.id", 6),
+        (Kind::TypedCall, "api.ts::Store.load", 7),
+    ] {
+        assert!(facts.iter().any(|f| f.kind == kind
+            && f.from == "api.ts::Api.run"
+            && f.to == to
+            && f.line == line
+            && f.note.contains("receiver omitted at display limit")));
+    }
+}
+
+#[test]
+fn trace_out_of_scope_paths_keep_only_written_orm_evidence() {
+    use codebasecanvas_analyzer::trace::{Kind, reach};
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(repo.0.join("schema.prisma"), "model Row {\n id Int\n}\n").unwrap();
+    fs::write(
+        repo.0.join("db.ts"),
+        "import {PrismaClient} from '@prisma/client'; export class Store extends PrismaClient {}",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("api.ts"),
+        r#"import {Store} from './db';
+class Api {
+ constructor(private db:Store){}
+ load(){ return this.db.row.findUnique({where:{id:1}}) }
+}"#,
+    )
+    .unwrap();
+    for paths in [
+        r#"{"lib/*":["../lib/*"]}"#,
+        r#"{"@prisma/client":["./node_modules/.prisma/client"]}"#,
+    ] {
+        fs::write(
+            repo.0.join("tsconfig.json"),
+            format!(r#"{{"compilerOptions":{{"baseUrl":".","paths":{paths}}}}}"#),
+        )
+        .unwrap();
+        let result = cli(&["mermaid", path, "--view", "direct", "--focus", "Row.id"]);
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            result.status.success()
+                && text.contains("TS_IMPORT_BOUNDARYVIOLATION")
+                && text.contains("Api.load api.ts:4")
+                && text.contains("WRITTEN n1 L4 key this.db.row.findUnique L4 where")
+                && text.contains("UNKNOWN import binding")
+                && !text.contains("-->")
+                && !text.contains("-.->"),
+            "{text}"
+        );
+    }
+    assert!(cli(&["analyze", path, "--trace"]).status.success());
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    assert!(!facts.iter().any(|f| f.kind == Kind::Filter));
+    assert!(
+        !reach(&facts, &["schema.prisma::Row.id"].into(), true, true)
+            .0
+            .contains("api.ts::Api.load")
+    );
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"exclude":["db.ts"],"compilerOptions":{"paths":{"other":["../lib"]}}}"#,
+    )
+    .unwrap();
+    let result = cli(&["mermaid", path, "--view", "direct", "--focus", "Row.id"]);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        result.status.success()
+            && text.contains("unverified Prisma client origin")
+            && !text.contains("WRITTEN"),
+        "{text}"
+    );
+}
+
+#[test]
+fn trace_relative_import_keeps_significant_spaces_in_directory_names() {
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"extends":"../missing.json"}"#,
+    )
+    .unwrap();
+    for dir in ["db", "db "] {
+        fs::create_dir(repo.0.join(dir)).unwrap();
+        fs::write(
+            repo.0.join(dir).join("row.entity.ts"),
+            "import {Column} from 'typeorm'; export class Row { @Column() id:number }",
+        )
+        .unwrap();
+    }
+    fs::write(repo.0.join("api.ts"),r#"import {Repository} from 'typeorm';
+import {Row} from './db /row.entity';
+class Api { constructor(private repo:Repository<Row>){} get(){return this.repo.findOneBy({id:1})} }"#).unwrap();
+    let result = cli(&[
+        "mermaid",
+        repo.0.to_str().unwrap(),
+        "--view",
+        "direct",
+        "--focus",
+        "Api.get",
+    ]);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        result.status.success()
+            && text.contains("Row.id db /row.entity.ts:1")
+            && !text.contains("db/row.entity.ts")
+            && text.contains("WRITTEN")
+            && text.contains("UNKNOWN import binding")
+            && !text.contains("-->"),
+        "{text}"
+    );
+}

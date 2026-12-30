@@ -16,9 +16,12 @@ const MAX_NOTES: usize = 8;
 
 // No graph data becomes a Mermaid identifier, directive, HTML, link or control character.
 fn label(s: &str) -> String {
+    bounded_label(s, 100)
+}
+fn bounded_label(s: &str, limit: usize) -> String {
     let mut chars = s.chars();
     let mut out = String::new();
-    for c in chars.by_ref().take(100) {
+    for c in chars.by_ref().take(limit) {
         if c.is_alphanumeric() || " _./:-".contains(c) {
             out.push(c);
         } else {
@@ -627,6 +630,9 @@ fn declarations(
 
 pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<String, Failure> {
     let graph = &snapshot.analysis.graph;
+    if matches!(view, "trace" | "direct" | "calls" | "columns") {
+        return trace_view(graph, focus, view);
+    }
     if view == "catalog" {
         return catalog(graph, focus);
     }
@@ -1168,6 +1174,468 @@ fn summary(
     .unwrap();
     if out.len() > 16000 {
         return Err("Diagram exceeds 16 KB. Choose a narrower focus.".into());
+    }
+    Ok(out)
+}
+
+fn write_coverage(out: &mut String, graph: &SystemGraph) {
+    // A separate error can limit repository coverage without invalidating
+    // the spelling of the declarations above. Keep its code and location.
+    let mut errors = graph
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error);
+    if let Some(first) = errors.next() {
+        writeln!(
+            out,
+            "  %% UNKNOWN repository coverage - diagnostic count {}. First {} {}",
+            1 + errors.count(),
+            label(&first.code),
+            location(first.file.as_deref(), first.line)
+        )
+        .unwrap();
+    }
+}
+
+fn trace_view(graph: &SystemGraph, focus: Option<&str>, view: &str) -> Result<String, Failure> {
+    use codebasecanvas_analyzer::trace::{Kind, reach, short};
+    use std::collections::BTreeSet;
+    let query = focus.ok_or("Trace needs a qualified method, route, function or Model.field")?;
+    let facts = graph
+        .metadata
+        .source_index
+        .as_ref()
+        .and_then(|i| i.trace.as_ref())
+        .ok_or("Trace was not collected. Refresh the snapshot.")?;
+    let mut keys = BTreeSet::new();
+    for f in facts {
+        // A written injection type is not a second declaration. Unknown
+        // attempts stay searchable so their reasons remain visible.
+        for s in
+            std::iter::once(&f.from).chain((f.link() || f.kind == Kind::Unknown).then_some(&f.to))
+        {
+            if s != "?"
+                && (s == query
+                    || short(s) == query
+                    || (s == &f.from
+                        && query
+                            .strip_suffix(short(s))
+                            .is_some_and(|prefix| prefix == format!("{}:{}::", f.file, f.line))))
+            {
+                keys.insert(s.as_str());
+            }
+        }
+    }
+    // A default Prisma mapping may spell the logical and physical key identically.
+    if keys.len() == 2
+        && keys.contains(query)
+        && facts.iter().any(|f| {
+            f.kind == Kind::Column
+                && f.from != query
+                && keys.contains(f.from.as_str())
+                && f.to == query
+        })
+    {
+        keys.remove(query);
+    }
+    // A field and a DTO can have the same name. Show the separate
+    // declarations for direct lookups without choosing a traversal root.
+    if view == "direct" && !query.contains(" /") && (2..=4).contains(&keys.len()) {
+        return direct_sites(graph, facts, &keys, view);
+    }
+    if keys.len() > 1 {
+        return Err(Failure {
+            reason: "ambiguous",
+            message: format!(
+                "UNKNOWN ambiguous trace; use a qualified selector: {}",
+                keys.iter()
+                    .take(4)
+                    .map(|k| label(k))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        });
+    }
+    let Some(&root) = keys.first() else {
+        let mut out = format!(
+            "flowchart LR\n  n0[\"UNKNOWN no matching static trace for {} in this snapshot\"]\n",
+            label(query)
+        );
+        write_coverage(&mut out, graph);
+        for gap in facts
+            .iter()
+            .filter(|f| f.kind == Kind::Unknown && f.from == f.file)
+            .take(3)
+        {
+            writeln!(
+                out,
+                "  %% UNKNOWN {}:{} {}",
+                label(&gap.file),
+                gap.line,
+                label(&gap.note)
+            )
+            .unwrap();
+        }
+        return Ok(out);
+    };
+    if view != "trace" {
+        return direct_sites(graph, facts, &keys, view);
+    }
+    let (forward, more_a) = reach(facts, &keys, false, true);
+    let (back, more_b) = reach(facts, &keys, true, true);
+    let mut adjacent = BTreeSet::new();
+    for f in facts.iter().filter(|f| f.link()) {
+        if f.from == root {
+            adjacent.insert(f.to.as_str());
+        }
+        if f.to == root {
+            adjacent.insert(f.from.as_str());
+        }
+    }
+    let owners: BTreeSet<_> = adjacent
+        .iter()
+        .copied()
+        .chain([root])
+        .filter_map(|s| {
+            s.rsplit_once('.')
+                .filter(|(file, _)| file.contains("::"))
+                .map(|(s, _)| s)
+        })
+        .collect();
+    let mut chosen = Vec::new();
+    for f in facts {
+        let direct = f.from == root || f.to == root;
+        let upstream = back.contains(f.from.as_str()) && back.contains(f.to.as_str());
+        let downstream = forward.contains(f.from.as_str());
+        if !(direct
+            || upstream
+            || downstream
+            || (f.kind == Kind::Declare && owners.contains(f.from.as_str()))
+            || (f.kind == Kind::Unknown && back.contains(f.from.as_str())))
+        {
+            continue;
+        }
+        let rank = if direct {
+            match f.kind {
+                Kind::Declare | Kind::Column => 0,
+                Kind::Call | Kind::TypedCall | Kind::Route => 1,
+                Kind::Argument | Kind::Return | Kind::Unknown => 4,
+                _ => 2,
+            }
+        } else if (adjacent.contains(f.from.as_str()) || owners.contains(f.from.as_str()))
+            && matches!(f.kind, Kind::Declare | Kind::Column)
+        {
+            3
+        } else {
+            5
+        };
+        chosen.push((rank, f));
+    }
+    chosen.sort_by_key(|(r, _)| *r);
+    let mut out = String::from("flowchart LR\n");
+    let mut ids = HashMap::from([(root, 0)]);
+    writeln!(out, "  n0[\"{}\"]", label(short(root))).unwrap();
+    let mut omitted = more_a || more_b;
+    let mut edges = HashSet::new();
+    for (lines, (_, f)) in chosen.into_iter().enumerate() {
+        if lines >= 40 || out.len() > 13000 {
+            omitted = true;
+            break;
+        }
+        let kind = if f.kind == Kind::Unknown {
+            "UNKNOWN".into()
+        } else if f.candidate {
+            format!("Candidate {:?} DB identity UNKNOWN", f.kind)
+        } else {
+            format!("{:?}", f.kind)
+        };
+        let a = label(short(&f.from));
+        let b = label(short(&f.to));
+        let note = label(&f.note);
+        let file = label(&f.file);
+        if a.ends_with("...")
+            || b.ends_with("...")
+            || file.ends_with("...")
+            || note.ends_with("...")
+        {
+            omitted = true;
+        }
+        let target = if f.to == f.from || f.to == "?" {
+            String::new()
+        } else {
+            format!(" to {b}")
+        };
+        writeln!(out, "  %% {file}:{} {kind} {a}{target} {note}", f.line).unwrap();
+        if !f.link() || !edges.insert((&f.from, &f.to, f.kind)) {
+            continue;
+        }
+        if ids.len() + 2 > MAX_NODES || edges.len() > MAX_EDGES {
+            omitted = true;
+            continue;
+        }
+        for s in [&f.from, &f.to] {
+            if !ids.contains_key(s.as_str()) {
+                let id = ids.len();
+                ids.insert(s.as_str(), id);
+                writeln!(out, "  n{id}[\"{}\"]", label(short(s))).unwrap();
+            }
+        }
+        writeln!(
+            out,
+            "  n{} {}|{kind} L{}| n{}",
+            ids[f.from.as_str()],
+            if f.candidate { "-.->" } else { "-->" },
+            f.line,
+            ids[f.to.as_str()]
+        )
+        .unwrap();
+    }
+    if omitted {
+        out.push_str("  %% UNKNOWN output or depth limit. Narrow focus.\n");
+    }
+    write_coverage(&mut out, graph);
+    out.push_str("  %% Static syntax only. Runtime, implicit columns and completeness unknown.\n");
+    if out.len() > 16000 {
+        return Err("Trace exceeds 16 KB. Narrow focus.".into());
+    }
+    Ok(out)
+}
+
+// Direct lookup puts each declaration on its node once. Citing a field
+// never requires following unrelated callers or reading the whole path.
+fn direct_sites(
+    graph: &SystemGraph,
+    facts: &[codebasecanvas_analyzer::trace::Fact],
+    roots: &std::collections::BTreeSet<&str>,
+    view: &str,
+) -> Result<String, Failure> {
+    use codebasecanvas_analyzer::trace::{Kind, short};
+    let mut links = Vec::new();
+    let mut symbols: Vec<_> = roots.iter().copied().collect();
+    let mut written = Vec::new();
+    let mut gaps = Vec::new();
+    let mut omitted = false;
+    for f in facts
+        .iter()
+        .filter(|f| roots.contains(f.from.as_str()) || roots.contains(f.to.as_str()))
+    {
+        if f.kind == Kind::Unknown && !f.note.starts_with("written ") {
+            gaps.push(f);
+            continue;
+        }
+        let relevant = match f.kind {
+            Kind::Unknown => {
+                (f.note.starts_with("written call ") && view != "columns")
+                    || ((f.note.starts_with("written key ") || f.note.starts_with("written item "))
+                        && view != "calls")
+            }
+            Kind::Call | Kind::TypedCall => view != "columns",
+            Kind::Select
+            | Kind::Order
+            | Kind::Filter
+            | Kind::Write
+            | Kind::Update
+            | Kind::Insert
+            | Kind::Delete
+            | Kind::Alter => view != "calls",
+            _ => false,
+        };
+        if !relevant {
+            continue;
+        }
+        let other = if roots.contains(f.from.as_str()) {
+            f.to.as_str()
+        } else {
+            f.from.as_str()
+        };
+        if links.len() + written.len() >= MAX_EDGES
+            || (!symbols.contains(&other) && symbols.len() == MAX_NODES)
+        {
+            omitted = true;
+            continue;
+        }
+        if !symbols.contains(&other) {
+            symbols.push(other);
+        }
+        if f.kind == Kind::Unknown {
+            written.push(f);
+        } else {
+            links.push(f);
+        }
+    }
+    let mut out = String::from("flowchart LR\n");
+    write_coverage(&mut out, graph);
+    if roots.len() > 1 {
+        out.push_str("  %% UNKNOWN ambiguous selector. Separate matches. Qualify by path before traversal.\n");
+    }
+    let mut declarations = HashMap::new();
+    let mut classes = HashMap::new();
+    let mut parameters: HashMap<&str, Vec<_>> = HashMap::new();
+    for f in facts {
+        if f.kind == Kind::Argument
+            && !short(&f.from).contains('.')
+            && symbols.contains(&f.from.as_str())
+            && let Some(name) = f
+                .note
+                .strip_prefix("parameter ")
+                .and_then(|p| p.split_ascii_whitespace().next())
+            && let Some(position) =
+                f.to.strip_prefix(&f.from)
+                    .and_then(|p| p.strip_prefix('#'))
+                    .and_then(|n| n.parse::<usize>().ok())
+        {
+            if position <= 3 {
+                parameters
+                    .entry(f.from.as_str())
+                    .or_default()
+                    .push((position, name, f.line));
+            } else {
+                omitted = true;
+            }
+        }
+        if f.kind == Kind::Declare || f.kind == Kind::Column {
+            if f.note == "class" {
+                classes.insert(f.from.as_str(), f.line);
+            }
+            declarations
+                .entry(f.from.as_str())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(f));
+        }
+    }
+    let mut ids = HashMap::new();
+    for (id, &symbol) in symbols.iter().enumerate() {
+        ids.insert(symbol, id);
+        let mut title = label(short(symbol));
+        if let Some(Some(f)) = declarations.get(symbol) {
+            write!(title, " {}:{}", label(&f.file), f.line).unwrap();
+            if let Some((owner, _)) = symbol.rsplit_once('.')
+                && let Some(line) = classes.get(owner)
+            {
+                if f.note == "function"
+                    && let Some((_, method)) = short(symbol).rsplit_once('.')
+                {
+                    write!(title, " method {}", label(method)).unwrap();
+                }
+                write!(title, " class L{line}").unwrap();
+            }
+            if f.note == "function"
+                && let Some(params) = parameters.get(symbol)
+            {
+                for &(pos, name, line) in params {
+                    write!(title, " arg{pos} {} L{line}", label(name)).unwrap();
+                }
+            }
+            if f.note == "interface field" || f.note == "property" {
+                write!(title, " {}", f.note).unwrap();
+            }
+            if f.note.starts_with("property with ") {
+                write!(title, " {} UNKNOWN decorator binding", label(&f.note)).unwrap();
+            }
+            if f.kind == Kind::Column {
+                write!(title, " {}", label(&f.note)).unwrap();
+                if f.candidate && f.to != short(symbol) {
+                    write!(title, " candidate {}", label(&f.to)).unwrap();
+                }
+            }
+        } else {
+            title.push_str(" UNKNOWN declaration");
+        }
+        if title.contains("...") {
+            omitted = true;
+        }
+        writeln!(out, "  n{id}[\"{title}\"]").unwrap();
+    }
+    if !written.is_empty() {
+        // Comments cite two observations. Do not draw even a dotted edge.
+        for f in written {
+            let written = f.note.trim_start_matches("written ");
+            let arrow = written.strip_suffix(" nested arrow callback execution unknown");
+            let statement = arrow.unwrap_or(written);
+            let inherited = statement.strip_suffix(" UnsupportedConfig");
+            let reason = match (inherited.is_some(), arrow.is_some()) {
+                (true, true) => {
+                    "nested arrow execution and import binding UnsupportedConfig and project ownership"
+                }
+                (false, true) => "nested arrow callback execution",
+                (true, false) => "import binding UnsupportedConfig and project ownership",
+                (false, false) => "unverified syntax",
+            };
+            let note = bounded_label(inherited.unwrap_or(statement), 384);
+            omitted |= note.contains("...");
+            writeln!(
+                out,
+                "  %% WRITTEN n{} L{} {note} matching declaration n{} UNKNOWN {reason}",
+                ids[f.from.as_str()],
+                f.line,
+                ids[f.to.as_str()]
+            )
+            .unwrap();
+        }
+    } else if links.is_empty() && roots.iter().all(|s| classes.contains_key(s)) {
+        out.push_str("  %% Class declaration only. Member sites are indexed by qualified name.\n");
+    } else if links.is_empty() {
+        writeln!(
+            out,
+            "  %% UNKNOWN no verified sites for this selector in {view}"
+        )
+        .unwrap();
+    }
+    for f in links {
+        let mut note = bounded_label(&f.note, 384);
+        if f.candidate {
+            note.push_str(" candidate DB identity UNKNOWN");
+        }
+        let evidence = if matches!(f.kind, Kind::Call | Kind::TypedCall) {
+            format!("call L{} {note}", f.line)
+        } else {
+            format!("{note} {} L{} {:?}", f.field_site(), f.line, f.kind)
+        };
+        if note.contains("...") {
+            omitted = true;
+        }
+        let arrow = if f.candidate { "-.->" } else { "-->" };
+        writeln!(
+            out,
+            "  n{} {arrow}|{evidence}| n{}",
+            ids[f.from.as_str()],
+            ids[f.to.as_str()]
+        )
+        .unwrap();
+    }
+    for f in gaps.iter().take(MAX_NOTES) {
+        let site = if roots.len() == 1
+            && roots.contains(f.from.as_str())
+            && declarations
+                .get(f.from.as_str())
+                .is_some_and(|d| d.is_some_and(|d| d.file == f.file))
+        {
+            format!("L{}", f.line)
+        } else {
+            format!("{}:{}", label(&f.file), f.line)
+        };
+        let target = if f.to == "?" {
+            String::new()
+        } else {
+            format!(" {}", label(short(&f.to)))
+        };
+        let reason = bounded_label(&f.note, 220);
+        omitted |= reason.contains("...");
+        writeln!(out, "  %% UNKNOWN {site}{target} {reason}").unwrap();
+    }
+    if omitted || gaps.len() > MAX_NOTES {
+        out.push_str("  %% UNKNOWN partial output at display limit. Narrow focus.\n");
+    }
+    if out.len() > 16000 {
+        // Escaping changes byte lengths. Nodes precede all references, so
+        // a prefix ending at a complete line cannot create a dangling edge.
+        const LIMIT: &str = "  %% UNKNOWN partial output at 16 KB. Narrow focus.\n";
+        let bytes = out.as_bytes()[..16000 - LIMIT.len()]
+            .iter()
+            .rposition(|&c| c == b'\n')
+            .expect("flowchart header");
+        out.truncate(bytes + 1);
+        out.push_str(LIMIT);
     }
     Ok(out)
 }

@@ -138,3 +138,18 @@ it('renders every diagnostic field with distinct method identities and does not 
   expect(html).toContain('src/diagnostic.ts:42</p>');
   expect(graphDiagnostics(g).rows.map(r => r.diagnostic)).toEqual(expect.arrayContaining(g.diagnostics));
 });
+
+it('requires versioned, file-backed trace facts with bounded text and a reason', () => {
+  const file = 'src/user.ts';
+  const fact = { file, line: 7, from: 'src/user.ts::UserService.read', to: 'User.id', kind: 'filter', candidate: false, note: 'findUnique L6 where' };
+  const sourceIndex = { files: [{ file, sha256: '0'.repeat(64) }], sites: [], trace: [fact] };
+  const data = { ...graph, schemaVersion: '0.1.3', metadata: { ...graph.metadata, sourceIndex } };
+  const html = render(SystemGraphSchema.parse(data));
+  expect(html).toContain('User.id');
+  expect(html).toContain('findUnique L6 where');
+  expect(SystemGraphSchema.safeParse({ ...data, schemaVersion: '0.1.1' }).success).toBe(false);
+  for (const bad of [{ file: 'other.ts' }, { candidate: null }, { line: 0 }, { from: '🙈'.repeat(257) }, { kind: 'runtime' }, { kind: 'unknown', note: '' }]) {
+    const index = { ...sourceIndex, trace: [{ ...fact, ...bad }] };
+    expect(SystemGraphSchema.safeParse({ ...data, metadata: { ...data.metadata, sourceIndex: index } }).success).toBe(false);
+  }
+});

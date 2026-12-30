@@ -28,6 +28,12 @@ pub struct SourceIndex {
         deserialize_with = "crate::present"
     )]
     pub catalog: Option<Vec<crate::catalog::Fact>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::present"
+    )]
+    pub trace: Option<Vec<crate::trace::Fact>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,6 +76,7 @@ impl SourceIndex {
             files,
             sites,
             catalog: None,
+            trace: None,
         }
     }
 
@@ -95,6 +102,13 @@ impl SourceIndex {
                     || !fact.valid_text()
                 {
                     return Err("Invalid catalog fact or file".into());
+                }
+            }
+        }
+        if let Some(facts) = &self.trace {
+            for fact in facts {
+                if !files.contains(fact.file.as_str()) || !fact.valid() {
+                    return Err("Invalid trace evidence".into());
                 }
             }
         }

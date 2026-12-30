@@ -109,7 +109,214 @@ fn words(text: &str) -> Vec<(&str, bool)> {
     out
 }
 
+pub(crate) fn trace_view(question: &str, targets: &[String]) -> Option<&'static str> {
+    if !targets
+        .iter()
+        .any(|t| t.contains('.') || t.contains(" /") || !class_name(t))
+    {
+        return None;
+    }
+    let intent = trace_intent(question)?;
+    if targets.iter().any(|t| t.contains(" /")) {
+        Some("trace")
+    } else {
+        Some(intent)
+    }
+}
+fn trace_intent(question: &str) -> Option<&'static str> {
+    let q = question.to_ascii_lowercase();
+    let any = |terms: &[&str]| terms.iter().any(|t| q.contains(t));
+    // A question about direct uses can also describe excluded paths.
+    // Test path intent only in sentences that ask for those paths.
+    let paths = [
+        "引数の伝播",
+        "戻り値",
+        "マイグレーション",
+        "return value",
+        "data flow",
+        "transitive",
+        "経由",
+        "横断",
+        "影響範囲",
+        "経路",
+        "値の流れ",
+        "lineage",
+        "migration",
+        "call chain",
+        "end to end",
+        "end-to-end",
+        "through to",
+        "間接",
+    ];
+    if q.split(['。', '？', '?', '!', '！', '\n', ';', '；'])
+        .any(|sentence| {
+            paths.iter().any(|term| {
+                sentence.match_indices(term).any(|(i, _)| {
+                    let (before, after) = sentence.split_at(i);
+                    // A Japanese list can span several commas. Stop at a
+                    // request verb so exclusions on the next clause stay local.
+                    let end = [
+                        "教えて",
+                        "見せて",
+                        "示して",
+                        "ください",
+                        "知りたい",
+                        "調べて",
+                        "調べたい",
+                        "追って",
+                        "出して",
+                        "確認して",
+                        "見たい",
+                    ]
+                    .iter()
+                    .filter_map(|verb| after.find(verb))
+                    .min()
+                    .unwrap_or(after.len());
+                    let prefix = before.rsplit([',', '.', '、']).next().unwrap_or_default();
+                    !["除いて", "除く", "対象外", "含めない", "不要"]
+                        .iter()
+                        .any(|t| after[..end].contains(t))
+                        && ![
+                            "excluding ",
+                            "exclude ",
+                            "ignore ",
+                            "do not include ",
+                            "without ",
+                        ]
+                        .iter()
+                        .any(|t| prefix.contains(t))
+                })
+            })
+        })
+    {
+        return Some("trace");
+    }
+    // File restrictions and background text can name the ORM even in a
+    // question about callers. Match a direct lookup by the actual symbol,
+    // not by trying to classify these two intents from the whole prompt.
+    if any(&[
+        "カラム",
+        "データベース",
+        "クエリ",
+        "フィールド",
+        "列名",
+        "列が",
+        "どの列",
+        "絞って",
+        "フィルター",
+        "検索条件",
+        "データ取得",
+        "格納",
+        "保存先",
+        "並べ替え",
+        "条件に",
+        "読み書き",
+        "絞り込",
+        "更新する",
+        "テーブル",
+        "フィルタ",
+        "prisma",
+        "typeorm",
+        "active record",
+        "database",
+        "column",
+        "filter",
+        "where clause",
+        "query",
+        "sql ",
+        "order by",
+        "orderby",
+        "field",
+        "reads from",
+        "writes to",
+        "accesses",
+        "絞りこ",
+        "検索キー",
+        "集計",
+        "db ",
+        "dbの",
+        "dbに",
+        "書き込",
+        "並び替",
+        "where条件",
+        "selects ",
+        "predicate",
+        "sort key",
+        "read or write",
+        "orm ",
+        "lookup key",
+        "querying",
+        "条件キー",
+        "key in ",
+        "data key",
+        "order option",
+        "並び順",
+        "更新対象",
+        "列を",
+        "別ファイル",
+        "処理を渡",
+        "処理を委譲",
+        "呼出し先",
+        "どの処理",
+        "クラスの型",
+        "メソッド",
+        "direct call",
+        "across files",
+        "another file",
+        "関数",
+        "呼び",
+        "呼ん",
+        "呼ぶ",
+        "呼ば",
+        "呼出",
+        "利用箇所",
+        "使用箇所",
+        "使って",
+        "使われ",
+        "逆引",
+        "メソッドを使",
+        "参照元",
+        "参照先",
+        "caller",
+        "callee",
+        "calls ",
+        "called ",
+        "call ",
+        "invok",
+        "invocation",
+        "used by",
+        "function ",
+        "method use",
+        "method does",
+        "call?",
+        "calling",
+        "which class",
+        "uses ",
+        " use ",
+        "referenced",
+        "references ",
+        "operation",
+        "lookup",
+        "reader",
+        "writer",
+        "method is used",
+        "which methods",
+        "what methods",
+        "どこから",
+        "呼び元",
+        "呼出元",
+        "dispatch",
+        "delegat",
+        "directly",
+        "受け手",
+        "実行先",
+    ]) {
+        return Some("direct");
+    }
+    None
+}
 pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
+    let trace = trace_intent(question).is_some();
     let mut targets = Vec::new();
     let mut words = words(question).into_iter().peekable();
     let mut pending = None;
@@ -146,9 +353,15 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
             }
             format!("{token} {path}")
         } else if !prefix.is_empty()
-            && prefix
+            && (prefix
                 .rsplit_once(':')
                 .is_some_and(|(_, n)| n.parse::<u64>().is_ok())
+                || trace
+                    && (prefix == "rails"
+                        || prefix.ends_with(".ts")
+                        || prefix.ends_with(".tsx")
+                        || prefix.ends_with(".prisma")
+                        || prefix.ends_with(".rb")))
             || token.split_once(':').is_some_and(|(tag, tail)| {
                 matches!(
                     tag,
@@ -172,9 +385,23 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
             if quoted && !symbol.is_ascii() && class_name(boundary(symbol).0) {
                 return Err("Quoted identifier requires an exact --focus selector.");
             }
-            if !symbol
-                .split(|c| !oxc_syntax::identifier::is_identifier_part(c))
-                .any(class_name)
+            let trace_target = trace
+                && (symbol.split_once('.').is_some_and(|(a, b)| {
+                    !a.is_empty()
+                        && !matches!(b, "ts" | "tsx" | "sql" | "rb" | "json" | "js" | "prisma")
+                        && !b.contains('.')
+                        && [a, b].iter().all(|part| {
+                            part.is_ascii() && oxc_syntax::identifier::is_identifier_name(part)
+                        })
+                }) || (token.ends_with("()")
+                    || quoted
+                        && symbol.chars().any(|c| c.is_ascii_uppercase())
+                        && symbol.starts_with(|c: char| c.is_ascii_lowercase()))
+                    && oxc_syntax::identifier::is_identifier_name(symbol));
+            if !trace_target
+                && !symbol
+                    .split(|c| !oxc_syntax::identifier::is_identifier_part(c))
+                    .any(class_name)
             {
                 if word.split('.').any(class_name) {
                     return Err("Unknown class boundary. Specify the exact class with --focus.");
@@ -338,11 +565,12 @@ pub fn run(root: &Path, focus: Option<&str>) -> Result<(), String> {
     if targets.is_empty() {
         return Err("Unknown target. Name a class or route or specify --focus.".into());
     }
-    let diagram = match fetch(root, &targets, "summary").map_err(|e| e.to_string())? {
+    let view = trace_view(&question, &targets).unwrap_or("summary");
+    let diagram = match fetch(root, &targets, view).map_err(|e| e.to_string())? {
         Lookup::Diagram(parts) => parts.join("\n"),
         Lookup::Unknown { detail, .. } => return Err(detail),
     };
-    eprintln!("MCP dependency_diagram summary ok");
+    eprintln!("MCP dependency_diagram {view} ok");
     writeln!(
         io::stdout().lock(),
         "{}\n\n{GUIDANCE}\n{diagram}",

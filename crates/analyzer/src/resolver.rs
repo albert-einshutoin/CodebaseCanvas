@@ -116,6 +116,13 @@ pub struct ReferenceFinding {
     import: ImportFinding,
     /// Declaration-only evidence. Does not establish a module or a runtime binding.
     pub(crate) source_class: Option<String>,
+    // Exact in-tree spelling under an unsupported config. Only for
+    // UNKNOWN trace notes, never evidence of resolved module identity.
+    pub(crate) written_module: Option<String>,
+    pub(crate) written_syntax: bool,
+    // Resolved module with a real, directly exported value outside graph node kinds.
+    // The trace recognizer still checks that this export is a function declaration.
+    pub(crate) value_module: Option<String>,
     // Name the config that limits a direct Nest import to syntax evidence.
     // Never use this to classify a graph node.
     pub(crate) written_nest: Option<&'static str>,
@@ -274,14 +281,15 @@ impl ImportResolver {
                 result.diagnostics.push(diagnostic(site, &reason));
             }
             for raw in &facts.imports {
+                let mut value_module = None;
                 let resolution = resolve_target(
                     root,
                     &filesystem,
                     &module_resolver,
                     &files,
-                    file,
-                    raw,
+                    (file, raw),
                     &unsupported_config,
+                    &mut value_module,
                 );
                 let type_only = raw.type_only
                     || matches!(
@@ -309,6 +317,22 @@ impl ImportResolver {
                     } => unsupported_config.source_class(root, &files, file, raw),
                     _ => None,
                 };
+                let written_syntax = unsupported_config.written_sources.contains(file)
+                    && !raw.unsupported
+                    && !finding.type_only
+                    && matches!(
+                        finding.resolution,
+                        Resolution::Unresolved {
+                            reason: UnresolvedReason::UnsupportedConfig
+                        }
+                    );
+                let written_module = if written_syntax && is_relative(&raw.specifier) {
+                    unsupported_config
+                        .source_file(root, &files, file, raw, true)
+                        .filter(|key| unsupported_config.written_sources.contains(key))
+                } else {
+                    None
+                };
                 let written_nest = unsupported_config.declaration_scope(file).filter(|_| {
                     !raw.unsupported
                         && !finding.type_only
@@ -330,6 +354,9 @@ impl ImportResolver {
                         consumer_id: reference.consumer.clone(),
                         import: finding.clone(),
                         source_class: source_class.clone(),
+                        written_module: written_module.clone(),
+                        written_syntax,
+                        value_module: value_module.clone(),
                         written_nest,
                     });
                 }
@@ -763,7 +790,7 @@ fn parse_file(file: &str, source: &str) -> FileFacts {
     facts
 }
 
-fn is_relative(specifier: &str) -> bool {
+pub(crate) fn is_relative(specifier: &str) -> bool {
     specifier.starts_with("./") || specifier.starts_with("../")
 }
 // External identities are not repository paths and never trigger filesystem reads.
@@ -791,9 +818,9 @@ fn resolve_target(
     filesystem: &RootFileSystem,
     resolver: &ResolverGeneric<RootFileSystem>,
     files: &BTreeMap<String, Arc<FileFacts>>,
-    file: &str,
-    raw: &RawImport,
+    (file, raw): (&str, &RawImport),
     config: &ConfigImpact,
+    value_module: &mut Option<String>,
 ) -> Resolution {
     let unresolved = |reason| Resolution::Unresolved { reason };
     if files[file].failed || (raw.local.is_some() && raw.symbol.is_none()) {
@@ -865,7 +892,10 @@ fn resolve_target(
                 kind: declaration.kind,
                 export_type_only: *type_only,
             },
-            Some(None) => unresolved(UnresolvedReason::UnsupportedExport),
+            Some(None) => {
+                *value_module = Some(target);
+                unresolved(UnresolvedReason::UnsupportedExport)
+            }
             None => unresolved(if target_facts.reexports.is_empty() {
                 UnresolvedReason::MissingExport
             } else {
@@ -877,9 +907,15 @@ fn resolve_target(
         return unresolved(UnresolvedReason::BoundaryViolation);
     }
     // Validated explicit node: identities cannot be redirected by repository aliases.
-    if config.bare
+    // ORM edges rely on package identity even when the root has no options.
+    // A nested project may redirect any of the three package specifiers.
+    let orm = matches!(
+        raw.specifier.as_str(),
+        "typeorm" | "@nestjs/typeorm" | "@prisma/client"
+    );
+    if (config.bare || orm)
         && !raw.specifier.starts_with("node:")
-        && !config.unshadowed_scope(file, &raw.specifier)
+        && !config.unshadowed_package(file, &raw.specifier)
     {
         return unresolved(UnresolvedReason::UnsupportedConfig);
     }
@@ -1006,6 +1042,7 @@ fn checked_request(
 #[derive(Default)]
 struct ConfigImpact {
     inherited: bool,
+    written_sources: std::collections::BTreeSet<String>,
     virtual_root_sources: std::collections::BTreeSet<String>,
     bare: bool,
     relative: bool,
@@ -1021,6 +1058,17 @@ struct ScopedImports {
 }
 
 impl ConfigImpact {
+    fn plain(root: &RepositoryRoot, raw: &serde_json::Value, sources: &[String]) -> Self {
+        Self {
+            scopes: Some(ScopedImports {
+                base: None,
+                patterns: Vec::new(),
+                source_alias: None,
+                owners: project_sources(root, raw, sources),
+            }),
+            ..Self::default()
+        }
+    }
     fn declaration_scope(&self, file: &str) -> Option<&'static str> {
         if self.inherited {
             Some("extends")
@@ -1033,10 +1081,11 @@ impl ConfigImpact {
 
     fn can_cite_source(&self, file: &str) -> bool {
         self.declaration_scope(file).is_some()
-            || self
-                .scopes
-                .as_ref()
-                .is_some_and(|s| s.owners.contains(file))
+            || (self.bare || !self.identity.is_empty())
+                && self
+                    .scopes
+                    .as_ref()
+                    .is_some_and(|s| s.owners.contains(file))
     }
 
     // A written import and matching TS export can be cited even if full
@@ -1047,6 +1096,18 @@ impl ConfigImpact {
         files: &BTreeMap<String, Arc<FileFacts>>,
         file: &str,
         raw: &RawImport,
+    ) -> Option<String> {
+        let key = self.source_file(root, files, file, raw, false)?;
+        let (decl, type_only) = files.get(&key)?.exports.get(&raw.exported)?.as_ref()?;
+        (!type_only && decl.kind == NodeKind::Class).then(|| decl.id.clone())
+    }
+    fn source_file(
+        &self,
+        root: &RepositoryRoot,
+        files: &BTreeMap<String, Arc<FileFacts>>,
+        file: &str,
+        raw: &RawImport,
+        trace: bool,
     ) -> Option<String> {
         let mut spec = raw.specifier.as_str();
         if raw.unsupported || raw.type_only || !self.can_cite_source(file) {
@@ -1066,18 +1127,24 @@ impl ConfigImpact {
         } else {
             return None;
         };
-        if !spec
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"./_-".contains(&c))
-        {
+        // Spaces in relative trace paths are significant. The unmodified
+        // spelling still has to match a canonical, indexed file below.
+        let allow_space = trace && is_relative(spec);
+        if !spec.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || b"./_-".contains(&c) || (allow_space && c == b' ')
+        }) {
             return None;
         }
-        // Only extend unqualified names and Nest's controller convention.
-        // An explicit unsupported suffix never denotes a different .ts file.
+        // The trace may also cite literal Nest stems under extends. Keep
+        // unsupported file extensions and directory lookups out of scope.
         let path = match Path::new(spec).extension().and_then(|s| s.to_str()) {
             Some("ts" | "tsx") => base.join(spec),
             Some("js") => base.join(spec).with_extension("ts"),
             Some("controller") | None => base.join(format!("{spec}.ts")),
+            Some(
+                "service" | "repository" | "entity" | "model" | "mapper" | "usecase" | "adapter"
+                | "provider" | "resolver" | "handler" | "util" | "utils" | "helper",
+            ) if trace => base.join(format!("{spec}.ts")),
             _ => return None,
         };
         let target = normalized(&path);
@@ -1086,23 +1153,16 @@ impl ConfigImpact {
         if !self.can_cite_source(key) || path.canonicalize().ok()? != target {
             return None;
         }
-        let (decl, type_only) = facts.exports.get(&raw.exported)?.as_ref()?;
-        (!facts.failed && !type_only && decl.kind == NodeKind::Class).then(|| decl.id.clone())
+        (!facts.failed && facts.exports.contains_key(&raw.exported)).then(|| key.to_owned())
     }
 
-    // For @scope/pkg, local resolution via baseUrl needs an @scope
-    // directory. Only ENOENT is proof. Never follow a scope symlink or
-    // infer that a paths substitution failed just because it isn't indexed.
-    fn unshadowed_scope(&self, file: &str, specifier: &str) -> bool {
+    // Only ENOENT is proof. Never follow a symlink or infer that a paths
+    // substitution failed just because it isn't indexed.
+    fn unshadowed_package(&self, file: &str, specifier: &str) -> bool {
         let Some(config) = &self.scopes else {
             return false;
         };
-        let Some((scope, _)) = specifier.split_once('/') else {
-            return false;
-        };
         if !config.owners.contains(file)
-            || !scope.starts_with('@')
-            || scope.len() < 2
             || config.patterns.iter().any(|p| {
                 if let Some((prefix, suffix)) = p.split_once('*') {
                     specifier.starts_with(prefix) && specifier.ends_with(suffix)
@@ -1113,11 +1173,37 @@ impl ConfigImpact {
         {
             return false;
         }
-        config.base.as_ref().is_none_or(|base| {
-            fs::symlink_metadata(base.join(scope))
+        let absent = |name: &str| {
+            config.base.as_ref().is_none_or(|base| {
+                fs::symlink_metadata(base.join(name))
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            })
+        };
+        match specifier.split_once('/') {
+            // A local scoped package would require its scope directory.
+            Some((scope, _)) if scope.starts_with('@') && scope.len() >= 2 => absent(scope),
+            // TypeORM is the unscoped ORM recognizer. Unlike a scope, a bare
+            // package can also be shadowed by source and declaration files.
+            None if specifier == "typeorm" => [
+                "", ".ts", ".tsx", ".d.ts", ".js", ".jsx", ".json", ".mts", ".cts", ".d.mts",
+                ".d.cts", ".mjs", ".cjs",
+            ]
+            .iter()
+            .all(|ext| absent(&format!("{specifier}{ext}"))),
+            _ => false,
+        }
+    }
+}
+
+fn no_nested_config(root: &RepositoryRoot, source: &Path) -> bool {
+    source
+        .ancestors()
+        .skip(1)
+        .take_while(|p| !p.as_os_str().is_empty())
+        .all(|dir| {
+            fs::symlink_metadata(root.path().join(dir).join("tsconfig.json"))
                 .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
         })
-    }
 }
 
 // A reference path alone says nothing about ownership. Support the root's
@@ -1128,7 +1214,9 @@ fn project_sources(
     raw: &serde_json::Value,
     sources: &[String],
 ) -> std::collections::BTreeSet<String> {
+    let mut extension_trees = Vec::new();
     let mut excluded_suffixes = Vec::new();
+    let mut excluded_basenames = Vec::new();
     let mut excluded_children = Vec::new();
     // TypeScript may run on a case-insensitive host. Withhold ownership
     // for case-only matches too, without probing excluded directories.
@@ -1143,12 +1231,41 @@ fn project_sources(
             // A basename suffix anywhere in the tree, e.g. **/*.spec.ts.
             if key == "exclude"
                 && let Some(suffix) = path.strip_prefix("**/*")
-                && suffix.starts_with('.')
+                && (suffix.starts_with('.') || suffix.ends_with(".ts") || suffix.ends_with(".tsx"))
                 && suffix
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             {
-                excluded_suffixes.push(suffix);
+                excluded_suffixes.push(suffix.to_uppercase());
+                continue;
+            }
+            // A single wildcard in a root basename can also match a
+            // directory. Exclude that entire first component without
+            // traversing it, including case variants on insensitive hosts.
+            if key == "exclude"
+                && let Some((prefix, suffix)) = path.split_once('*')
+                && !prefix.is_empty()
+                && (suffix.ends_with(".ts") || suffix.ends_with(".tsx"))
+                && prefix
+                    .bytes()
+                    .chain(suffix.bytes())
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                excluded_basenames.push((prefix.to_uppercase(), suffix.to_uppercase()));
+                continue;
+            }
+            // Keep extension globs distinct from plain directory trees:
+            // src/**/*.ts does not claim sibling TSX sources.
+            if key == "include"
+                && let Some((parent, ext)) = path.rsplit_once("/**/*.")
+                && matches!(ext, "ts" | "tsx" | "d.ts")
+                && !parent.is_empty()
+                && !parent.contains(['*', '?', '\\', '$'])
+                && Path::new(parent)
+                    .components()
+                    .all(|part| matches!(part, Component::CurDir | Component::Normal(_)))
+            {
+                extension_trees.push((normalized(&root.path().join(parent)), format!(".{ext}")));
                 continue;
             }
             // TypeScript excludes matching child directories as well as files.
@@ -1198,11 +1315,26 @@ fn project_sources(
             let source = Path::new(file);
             let path = root.path().join(source);
             if !implicit
+                && !extension_trees
+                    .iter()
+                    .any(|(dir, suffix)| path.starts_with(dir) && file.ends_with(suffix))
                 && !included
                     .iter()
                     .any(|dir| path.starts_with(dir) && (dir.extension().is_none() || dir == &path))
             {
                 return false;
+            }
+            if !excluded_basenames.is_empty()
+                && let Some(first) = source.components().next()
+            {
+                let first = first.as_os_str().to_string_lossy().to_uppercase();
+                if excluded_basenames.iter().any(|(prefix, suffix)| {
+                    first
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.ends_with(suffix))
+                }) {
+                    return false;
+                }
             }
             if !excluded_children.is_empty()
                 && let Some(parent) = path.parent()
@@ -1217,9 +1349,14 @@ fn project_sources(
                 part.starts_with('.')
                     || matches!(part.as_ref(), "bower_components" | "jspm_packages")
             }) || excluded.iter().any(|dir| path.starts_with(dir))
-                || excluded_suffixes
-                    .iter()
-                    .any(|suffix| file.ends_with(suffix))
+                || excluded_suffixes.iter().any(|suffix| {
+                    source.components().any(|part| {
+                        part.as_os_str()
+                            .to_string_lossy()
+                            .to_uppercase()
+                            .ends_with(suffix)
+                    })
+                })
                 || file.ends_with(".tsx")
                     && sources
                         .binary_search_by(|s| s.as_str().cmp(&file[..file.len() - 1]))
@@ -1227,14 +1364,7 @@ fn project_sources(
             {
                 return false;
             }
-            source
-                .ancestors()
-                .skip(1)
-                .take_while(|p| !p.as_os_str().is_empty())
-                .all(|dir| {
-                    fs::symlink_metadata(root.path().join(dir).join("tsconfig.json"))
-                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                })
+            no_nested_config(root, source)
         })
         .cloned()
         .collect()
@@ -1248,7 +1378,7 @@ fn check_config(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<ConfigImpact, String> {
     let Some(file) = file else {
-        return Ok(ConfigImpact::default());
+        return Ok(ConfigImpact::plain(root, &serde_json::Value::Null, sources));
     };
     let path = root.resolve(file)?;
     let source =
@@ -1280,6 +1410,7 @@ fn check_config(
     let relative = inherited_or_custom || !config.references.is_empty();
     let mut impact = ConfigImpact {
         inherited: !custom && config.extends.is_some() && !virtual_roots,
+        written_sources: Default::default(),
         // An overlay can redirect a relative request. Cite only physical
         // matches with both files owned by this project. Never probe other roots.
         virtual_root_sources: if virtual_roots
@@ -1299,7 +1430,7 @@ fn check_config(
             || config.compiler_options.paths.is_some(),
     };
     if !impact.bare {
-        return Ok(ConfigImpact::default());
+        return Ok(ConfigImpact::plain(root, &raw, sources));
     }
     // Do not follow unsupported config chains. Validate their direct path
     // boundaries without reading referenced configs or sources.
@@ -1310,6 +1441,33 @@ fn check_config(
         .references
         .iter()
         .any(|r| filesystem.candidate(&root.path().join(&r.path)).is_err());
+    if impact.inherited && !reference_violation {
+        if config.references.is_empty() {
+            impact.written_sources = project_sources(root, &raw, sources);
+        } else if config.references.iter().all(|r| {
+            let path = root.path().join(&r.path);
+            path.parent() == Some(root.path())
+                && path.extension().is_some_and(|e| e == "json")
+                && fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        }) {
+            // An isolated solution snapshot may omit all referenced configs.
+            // Cite physical matches only, never infer ownership from empty
+            // solution include/files lists. Keep any explicit exclusions.
+            let mut scope = raw.clone();
+            if let Some(object) = scope.as_object_mut() {
+                for key in ["files", "include"] {
+                    if object
+                        .get(key)
+                        .and_then(|v| v.as_array())
+                        .is_some_and(Vec::is_empty)
+                    {
+                        object.remove(key);
+                    }
+                }
+            }
+            impact.written_sources = project_sources(root, &scope, sources);
+        }
+    }
     let mut candidates = Vec::new();
     if let Some(base) = &config.compiler_options.base_url {
         candidates.push(root.path().join(base));
@@ -1342,6 +1500,12 @@ fn check_config(
     }
     let options_violation = candidates.iter().any(|p| filesystem.candidate(p).is_err());
     let violation = reference_violation || options_violation;
+    if options_violation && !relative {
+        // Out-of-scope paths/baseUrl prevent package resolution. Only
+        // cite the literal package syntax in eligible project sources.
+        // No alias target is opened and no external symbol is certified.
+        impact.written_sources = project_sources(root, &raw, sources);
+    }
     // A solution can delegate files under this root to another tsconfig
     // with its own aliases. Accept only disjoint project roots here.
     let separate_projects = config.references.iter().all(|r| {

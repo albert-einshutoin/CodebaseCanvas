@@ -67,7 +67,37 @@ pub fn snapshot_with_catalog(
     analyzed_at: &str,
     catalog: bool,
 ) -> Result<Snapshot, String> {
-    assemble(root, analyzed_at, ImportResolver::analyze(root)?, catalog)
+    snapshot_indexed(
+        root,
+        analyzed_at,
+        if catalog {
+            Index::Catalog
+        } else {
+            Index::Basic
+        },
+    )
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Index {
+    Basic,
+    Catalog,
+    Trace,
+}
+impl Index {
+    pub fn for_view(view: &str) -> Self {
+        match view {
+            "catalog" => Self::Catalog,
+            "trace" | "direct" | "calls" | "columns" => Self::Trace,
+            _ => Self::Basic,
+        }
+    }
+}
+pub fn snapshot_indexed(
+    root: &RepositoryRoot,
+    analyzed_at: &str,
+    mode: Index,
+) -> Result<Snapshot, String> {
+    assemble(root, analyzed_at, ImportResolver::analyze(root)?, mode)
 }
 
 /// Read-only, single-root cache, confined to the lifetime of one stdio session.
@@ -103,11 +133,11 @@ impl Session {
             current: None,
         })
     }
-    fn load(&mut self, catalog: bool) -> Result<(), String> {
+    fn load(&mut self, mode: Index) -> Result<(), String> {
         #[cfg(unix)]
         self.root.verify_directory(&self.directory)?;
         let resolver = ImportResolver::analyze_cached(&self.root, Some(&mut self.cache))?;
-        let snapshot = assemble(&self.root, &utc_now()?, resolver, catalog)?;
+        let snapshot = assemble(&self.root, &utc_now()?, resolver, mode)?;
         #[cfg(unix)]
         self.root.verify_directory(&self.directory)?;
         self.current = Some(snapshot);
@@ -117,6 +147,16 @@ impl Session {
         self.get_with_catalog(refresh, false)
     }
     pub fn get_with_catalog(&mut self, refresh: bool, catalog: bool) -> Result<&Snapshot, String> {
+        self.indexed(
+            refresh,
+            if catalog {
+                Index::Catalog
+            } else {
+                Index::Basic
+            },
+        )
+    }
+    pub fn indexed(&mut self, refresh: bool, mode: Index) -> Result<&Snapshot, String> {
         if refresh || !self.requested {
             self.requested = true;
             // A failed refresh must not leave an older answer available.
@@ -125,7 +165,7 @@ impl Session {
             if refresh {
                 return Err("Refresh requires Unix directory identity. Restart the server.".into());
             }
-            self.load(catalog)?;
+            self.load(mode)?;
         } else {
             #[cfg(unix)]
             self.root.verify_directory(&self.directory)?;
@@ -140,7 +180,7 @@ fn assemble(
     root: &RepositoryRoot,
     analyzed_at: &str,
     resolver: ImportResolver,
-    catalog: bool,
+    mode: Index,
 ) -> Result<Snapshot, String> {
     let typescript_sources = resolver.sources().count();
     let root_name = root
@@ -175,7 +215,8 @@ fn assemble(
     let calls = calls::analyze(&resolver, &builder)?;
     calls.apply(&mut builder)?;
     resolver.apply_imports(&mut builder)?;
-    let prisma = prisma::analyze(root)?;
+    let mut trace = (mode == Index::Trace).then(crate::trace::Trace::default);
+    let prisma = prisma::analyze_indexed(root, trace.as_mut())?;
     let prisma_schemas = usize::from(prisma.selected_schema.is_some());
     prisma.apply(&mut builder, resolver.diagnostics())?;
     let mut exports = Vec::new();
@@ -235,6 +276,9 @@ fn assemble(
         .iter()
         .filter_map(|m| m.empty_exports_line.map(|line| (m.module_id.clone(), line)))
         .collect();
+    if let Some(trace) = &mut trace {
+        trace.observe_calls(&calls);
+    }
     let sites = modules
         .modules
         .into_iter()
@@ -242,10 +286,16 @@ fn assemble(
         .chain(di.sites)
         .chain(calls.observations);
     let mut index = crate::source_index::SourceIndex::new(&resolver, sites);
-    if catalog {
+    if let Some(trace) = trace {
+        trace.finish(root, &resolver, &mut index)?;
+    }
+    if mode == Index::Catalog {
         crate::catalog::collect(root, &resolver, &mut index)?;
     }
-    let graph = builder.finish_indexed(index)?;
+    let mut graph = builder.finish_indexed(index)?;
+    if mode == Index::Trace {
+        crate::trace::connect(&mut graph)?;
+    }
     Ok(Snapshot {
         written_controllers: routes.written_controllers,
         written_routes: routes.written_routes,

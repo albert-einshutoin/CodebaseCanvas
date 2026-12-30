@@ -16,6 +16,7 @@ pub mod pipeline;
 pub mod prisma;
 pub mod resolver;
 pub mod source_index;
+pub mod trace;
 pub mod typescript;
 pub use graph_builder::GraphBuilder;
 
@@ -139,6 +140,8 @@ pub enum SchemaVersion {
     V011,
     #[serde(rename = "0.1.2")]
     V012,
+    #[serde(rename = "0.1.3")]
+    V013,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -506,8 +509,13 @@ impl SystemGraph {
         if index.is_some() != (self.schema_version != SchemaVersion::V01)
             || index.is_some_and(|i| i.catalog.is_some())
                 != (self.schema_version == SchemaVersion::V012)
+            || index.is_some_and(|i| i.trace.is_some())
+                != (self.schema_version == SchemaVersion::V013)
         {
-            return Err("sourceIndex requires 0.1.1 or 0.1.2 and catalog requires 0.1.2".into());
+            return Err(
+                "Invalid sourceIndex version: catalog requires 0.1.2 and trace requires 0.1.3"
+                    .into(),
+            );
         }
         GraphParts {
             metadata: &self.metadata,

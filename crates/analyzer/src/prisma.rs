@@ -37,6 +37,12 @@ impl PrismaFindings {
 }
 
 pub fn analyze(root: &RepositoryRoot) -> Result<PrismaFindings, String> {
+    analyze_indexed(root, None)
+}
+pub(crate) fn analyze_indexed(
+    root: &RepositoryRoot,
+    trace: Option<&mut crate::trace::Trace>,
+) -> Result<PrismaFindings, String> {
     let (candidates, diagnostics) = discover_prisma(root)?;
     let selected = candidates
         .iter()
@@ -59,7 +65,21 @@ pub fn analyze(root: &RepositoryRoot) -> Result<PrismaFindings, String> {
             ));
         }
         let source = read_schema(root, &file)?;
-        let parsed = parse_schema(&file, &source)?;
+        let mut trace = trace;
+        let parsed = parse_indexed(&file, &source, trace.as_deref_mut())?;
+        if let Some(t) = trace {
+            if findings.candidates.len() == 1 {
+                t.schema = Some(file.clone());
+            }
+            if findings.candidates.len() > 1 {
+                t.unknown(
+                    &file,
+                    1,
+                    "schema",
+                    "multiple schemas; only selected schema inspected",
+                );
+            }
+        }
         findings.nodes = parsed.nodes;
         findings.diagnostics.extend(parsed.diagnostics);
     }
@@ -236,6 +256,13 @@ fn diagnostic(file: &str, line: Option<u64>, code: &str, message: &str) -> Diagn
 
 /// Pure analysis of an already acquired source. This does not validate Prisma semantics.
 pub fn parse_schema(file: &str, source: &str) -> Result<PrismaFindings, String> {
+    parse_indexed(file, source, None)
+}
+fn parse_indexed(
+    file: &str,
+    source: &str,
+    trace: Option<&mut crate::trace::Trace>,
+) -> Result<PrismaFindings, String> {
     if !crate::is_repository_path(file) {
         return Err("Prisma schema requires a repository-relative path".into());
     }
@@ -247,6 +274,9 @@ pub fn parse_schema(file: &str, source: &str) -> Result<PrismaFindings, String> 
         diagnostics: vec![],
     };
     let mut declarations = BTreeMap::<&str, Vec<u64>>::new();
+    // Count names before validating headers, so a malformed redeclaration
+    // cannot leave an apparently unique enum behind.
+    let mut enums = BTreeMap::<&str, (usize, bool)>::new();
     let mut i = 0;
     'blocks: while i < tokens.len() {
         let start = i;
@@ -257,6 +287,12 @@ pub fn parse_schema(file: &str, source: &str) -> Result<PrismaFindings, String> 
                 .entry(name.text)
                 .or_default()
                 .push(tokens[i].line);
+        }
+        if trace.is_some()
+            && tokens[start].text == "enum"
+            && let Some(name) = name
+        {
+            enums.entry(name.text).or_default().0 += 1;
         }
         let header_shape = tokens[i].kind == Kind::Ident
             && name.is_some()
@@ -341,6 +377,17 @@ pub fn parse_schema(file: &str, source: &str) -> Result<PrismaFindings, String> 
             continue;
         }
         if !is_model {
+            if trace.is_some() && tokens[start].text == "enum" {
+                let mut values = std::collections::BTreeSet::new();
+                let valid = rows(&tokens[open+1..close]).all(|row| {
+                    let mapped = |attr: &[Token<'_>]| matches!(attr, [at, key, left, value, right]
+                        if at.symbol(b'@') && key.text=="map" && left.symbol(b'(') && value.kind==Kind::String && right.symbol(b')'));
+                    let Some((first,rest)) = row.split_first() else { return false };
+                    if first.symbol(b'@') { return mapped(rest); }
+                    first.kind==Kind::Ident && values.insert(first.text) && (rest.is_empty() || mapped(rest))
+                });
+                enums.entry(name.unwrap().text).or_default().1 = valid && !values.is_empty();
+            }
             continue;
         }
         let name = name.unwrap().text;
@@ -390,25 +437,20 @@ pub fn parse_schema(file: &str, source: &str) -> Result<PrismaFindings, String> 
             message,
         ));
     }
+    if let Some(t) = trace {
+        t.fingerprint(file, source.as_bytes());
+        record_trace(t, file, &tokens, &enums, &out);
+    }
     Ok(out)
 }
 
-fn fields(
-    file: &str,
-    tokens: &[Token<'_>],
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Vec<serde_json::Value> {
-    let mut output = Vec::new();
-    let mut names = BTreeMap::<&str, Vec<u64>>::new();
+fn rows<'a, 't>(tokens: &'a [Token<'t>]) -> impl Iterator<Item = &'a [Token<'t>]> {
     let mut i = 0;
-    while i < tokens.len() {
-        let start = i;
-        if tokens[start].kind == Kind::Ident {
-            names
-                .entry(tokens[start].text)
-                .or_default()
-                .push(tokens[start].line);
+    std::iter::from_fn(move || {
+        if i == tokens.len() {
+            return None;
         }
+        let start = i;
         let mut depth = 0;
         while i < tokens.len() {
             let t = tokens[i];
@@ -423,7 +465,21 @@ fn fields(
                 break;
             }
         }
-        let row = &tokens[start..i];
+        Some(&tokens[start..i])
+    })
+}
+
+fn fields(
+    file: &str,
+    tokens: &[Token<'_>],
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<serde_json::Value> {
+    let mut output = Vec::new();
+    let mut names = BTreeMap::<&str, Vec<u64>>::new();
+    for row in rows(tokens) {
+        if row[0].kind == Kind::Ident {
+            names.entry(row[0].text).or_default().push(row[0].line);
+        }
         let block_attribute = row[0].symbol(b'@') && row.get(1).is_some_and(|t| t.symbol(b'@'));
         if block_attribute && attributes(&row[2..], true) {
             continue;
@@ -593,5 +649,165 @@ mod tests {
         )
         .unwrap();
         fs::remove_dir_all(path).unwrap();
+    }
+}
+
+fn record_trace(
+    trace: &mut crate::trace::Trace,
+    file: &str,
+    tokens: &[Token<'_>],
+    enums: &BTreeMap<&str, (usize, bool)>,
+    parsed: &PrismaFindings,
+) {
+    use crate::trace::{Kind as K, ident};
+    for node in &parsed.nodes {
+        trace.models.insert(node.name.clone());
+    }
+    for d in &parsed.diagnostics {
+        trace.unknown(file, d.line.unwrap_or(1), "schema", &d.code);
+    }
+    for n in &parsed.nodes {
+        let Some(line) = n.line else { continue };
+        let start = tokens.partition_point(|t| t.line < line);
+        // Locate the exact validated block, including one-line model declarations.
+        let Some(open) = tokens[start..]
+            .windows(3)
+            .position(|w| {
+                Some(w[0].line) == n.line
+                    && w[0].text == "model"
+                    && w[1].text == n.name
+                    && w[2].symbol(b'{')
+            })
+            .map(|i| start + i + 2)
+        else {
+            continue;
+        };
+        let mut depth = 1;
+        let Some(close) = tokens[open + 1..].iter().position(|t| {
+            if t.symbol(b'{') {
+                depth += 1
+            }
+            if t.symbol(b'}') {
+                depth -= 1
+            }
+            depth == 0
+        }) else {
+            continue;
+        };
+        let body = &tokens[open + 1..open + 1 + close];
+        let map = |part: &[Token<'_>]| -> Option<String> {
+            let i = part
+                .windows(2)
+                .position(|w| w[0].symbol(b'@') && w[1].text == "map")?;
+            let token = part.get(i + 3)?;
+            let name = token.text.strip_prefix('"')?.strip_suffix('"')?;
+            (part[i + 2].symbol(b'(')
+                && token.kind == Kind::String
+                && part.get(i + 4)?.symbol(b')')
+                && name.split('-').all(ident))
+            .then(|| name.to_string())
+        };
+        let table = rows(body).find(|row| {
+            row.len() >= 3 && row[0].symbol(b'@') && row[1].symbol(b'@') && row[2].text == "map"
+        });
+        let physical = match table {
+            Some(r) => map(r),
+            None => Some(n.name.clone()),
+        };
+        let Some(fields) = n
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("fields"))
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        let fields = fields
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for row in rows(body) {
+            let Some((name, ty)) = parse_field(row) else {
+                continue;
+            };
+            if !fields.contains(name) {
+                continue;
+            }
+            let key = format!("{file}::{}.{name}", n.name);
+            let line = row[0].line;
+            let base = ty.trim_end_matches('?').trim_end_matches("[]");
+            if trace.models.contains(base) && enums.contains_key(base) {
+                trace.unknown(file, line, &key, "model and enum share a type name");
+                continue;
+            }
+            if trace.models.contains(base) {
+                trace.add(
+                    file,
+                    line,
+                    K::Relation,
+                    &key,
+                    base,
+                    "Prisma relation field, foreign key unresolved",
+                );
+                continue;
+            }
+            let scalar = matches!(
+                base,
+                "String"
+                    | "Boolean"
+                    | "Int"
+                    | "BigInt"
+                    | "Float"
+                    | "Decimal"
+                    | "DateTime"
+                    | "Json"
+                    | "Bytes"
+            );
+            let category = match (scalar, enums.get(base)) {
+                (true, None) => "scalar",
+                (false, Some((1, true))) => "enum",
+                _ => {
+                    trace.unknown(
+                        file,
+                        line,
+                        &key,
+                        "unsupported or ambiguous Prisma field type",
+                    );
+                    continue;
+                }
+            };
+            let mapped = row
+                .windows(2)
+                .any(|w| w[0].symbol(b'@') && w[1].text == "map");
+            let col = if mapped {
+                map(row)
+            } else {
+                Some(name.to_owned())
+            };
+            let Some((table, column)) = physical.as_ref().zip(col) else {
+                trace.unknown(file, line, &key, "unsupported Prisma mapping");
+                continue;
+            };
+            let flags = if row
+                .windows(2)
+                .any(|w| w[0].symbol(b'@') && w[1].text == "id")
+            {
+                " primary key"
+            } else {
+                ""
+            };
+            trace.add(
+                file,
+                line,
+                K::Column,
+                &key,
+                &format!("{table}.{column}"),
+                &format!(
+                    "Prisma {category} {}{flags}",
+                    ty.strip_suffix("[]")
+                        .map_or_else(|| ty.to_owned(), |t| format!("{t} list"))
+                ),
+            );
+        }
     }
 }
