@@ -241,7 +241,7 @@ impl ImportResolver {
         };
         let js_sources = config
             .as_ref()
-            .filter(|c| cycles && c.node_extensions(root))
+            .filter(|c| cycles && c.single_root(root))
             .map(|c| project_sources(root, &c.raw, &sources))
             .unwrap_or_default();
         let unsupported_config =
@@ -1597,31 +1597,18 @@ struct ProjectConfig {
     raw: serde_json::Value,
 }
 impl ProjectConfig {
-    fn node_extensions(&self, root: &RepositoryRoot) -> bool {
+    fn single_root(&self, root: &RepositoryRoot) -> bool {
         let opts = &self.raw["compilerOptions"];
         self.path == root.path().join("tsconfig.json")
             && self.raw.get("extends").is_none()
             && self.raw.get("references").is_none()
             && opts.get("moduleSuffixes").is_none()
             && opts.get("rootDirs").is_none()
-            && opts
-                .get("moduleResolution")
-                .or_else(|| opts.get("module"))
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| {
-                    s.eq_ignore_ascii_case("NodeNext") || s.eq_ignore_ascii_case("Node16")
-                })
     }
     // A nested domain called build can be source when compiler output has
     // an explicit, separate location. Ambiguous settings keep exclusions.
     fn allows_nested_build(&self, root: &RepositoryRoot) -> bool {
-        self.path == root.path().join("tsconfig.json")
-            && ["extends", "references"]
-                .iter()
-                .all(|k| self.raw.get(k).is_none())
-            && ["rootDirs", "moduleSuffixes"]
-                .iter()
-                .all(|k| self.raw["compilerOptions"].get(k).is_none())
+        self.single_root(root)
             && self.raw["compilerOptions"]["outDir"]
                 .as_str()
                 .is_some_and(|v| {

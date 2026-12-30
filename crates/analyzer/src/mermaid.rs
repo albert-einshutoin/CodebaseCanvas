@@ -629,10 +629,15 @@ fn declarations(
     Ok(out)
 }
 
-pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<String, Failure> {
+pub fn render(
+    snapshot: &Snapshot,
+    focus: Option<&str>,
+    view: &str,
+    compact: bool,
+) -> Result<String, Failure> {
     let graph = &snapshot.analysis.graph;
     if matches!(view, "cycles" | "condensed" | "cuts" | "cycle-impact") {
-        return cycles::diagram(graph, focus, view);
+        return cycles::diagram(graph, focus, view, compact);
     }
     if matches!(view, "trace" | "direct" | "calls" | "columns") {
         return trace_view(graph, focus, view);

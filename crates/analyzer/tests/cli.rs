@@ -3333,9 +3333,40 @@ fn cycles_are_separate_and_have_source_witnesses() {
             .as_str()
             .unwrap();
         assert!(
-            context.contains("CodebaseCanvas MCP") && context.contains(evidence),
+            context.contains("CodebaseCanvas MCP")
+                && context.contains(evidence)
+                && !context.contains("%% Step "),
             "{context}"
         );
+    }
+    fs::write(
+        repo.0.join("hub.ts"),
+        "import './left'; import './right';\nimport './missing-hub';",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("left.ts"),
+        "import './hub';\nimport './missing-left';",
+    )
+    .unwrap();
+    fs::write(repo.0.join("right.ts"), "import './hub';").unwrap();
+    for (prompt, expected) in [
+        (
+            "hub.ts の強連結成分の全メンバーは？",
+            ["left.ts", "right.ts", "Other SCC members"],
+        ),
+        (
+            "hub.ts を変更した場合の left.ts への影響は？",
+            ["hub.ts:2", "left.ts:2", "import ./hub L1"],
+        ),
+    ] {
+        let event =
+            serde_json::json!({"hook_event_name":"UserPromptSubmit","prompt":prompt,"cwd":path});
+        let hook = run(&["hook", ".", "--auto"], event.to_string().as_bytes());
+        let context = hook["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(expected.iter().all(|s| context.contains(s)), "{context}");
     }
     fs::write(
         repo.0.join("unbound.ts"),
@@ -3551,6 +3582,23 @@ fn cycles_node_extensions_retain_literals_without_promoting_bindings() {
         assert_eq!(layer.groups.len(), 1);
         assert!(layer.basis().starts_with("candidate"));
     }
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"compilerOptions":{"module":"CommonJS","outDir":"dist"},"exclude":["other"]}"#,
+    )
+    .unwrap();
+    assert_eq!(layers()[..2], data[..2]);
+    let impact = cli(&[
+        "mermaid",
+        path,
+        "--view",
+        "cycle-impact",
+        "--focus",
+        "a.ts -> b.ts",
+    ]);
+    assert!(
+        String::from_utf8_lossy(&impact.stdout).contains("Step 1 reaches b.ts - cited at b.ts:2")
+    );
     for ambiguous in ["b.js", "b.d.ts", "b.tsx"] {
         let candidate = repo.0.join(ambiguous);
         fs::write(&candidate, "export class BModule {}").unwrap();

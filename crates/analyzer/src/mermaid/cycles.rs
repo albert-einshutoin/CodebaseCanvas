@@ -27,20 +27,30 @@ fn title(scope: Scope) -> &'static str {
     }
 }
 
-fn issue(out: &mut String, l: &Layer, root: Option<usize>) {
+fn issue(out: &mut String, l: &Layer, root: Option<usize>, end: Option<usize>, limit: usize) {
     let n = l.gaps.len();
     if n == 0 {
         return;
     }
-    let here = root.map(|v| file(&l.vertices[v]));
-    let relevant = |g: &&codebasecanvas_analyzer::cycles::Gap| Some(g.file.as_str()) == here;
-    for gap in l
-        .gaps
-        .iter()
-        .filter(relevant)
-        .chain(l.gaps.iter().filter(|g| !relevant(g)))
-        .take(3)
-    {
+    // Give both endpoints a diagnostic before filling the remaining space.
+    let mut chosen = Vec::new();
+    for v in [root, end].into_iter().flatten() {
+        if let Some(gap) = l.gaps.iter().find(|g| g.file == file(&l.vertices[v]))
+            && !chosen.contains(&gap)
+        {
+            chosen.push(gap);
+        }
+    }
+    for gap in &l.gaps {
+        if chosen.len() >= limit {
+            break;
+        }
+        if !chosen.contains(&gap) {
+            chosen.push(gap);
+        }
+    }
+    let shown = chosen.len();
+    for gap in chosen {
         writeln!(
             out,
             "  %% UNKNOWN {}:{} {}",
@@ -50,13 +60,18 @@ fn issue(out: &mut String, l: &Layer, root: Option<usize>) {
         )
         .unwrap();
     }
-    if n > 3 {
-        writeln!(out, "  %% UNKNOWN {} additional gaps in this layer", n - 3).unwrap();
+    if n > shown {
+        writeln!(
+            out,
+            "  %% UNKNOWN {} additional gaps in this layer",
+            n - shown
+        )
+        .unwrap();
     }
 }
 
-fn path(out: &mut String, l: &Layer, links: &[&Link], reverse: bool) {
-    if matches!(l.scope, Scope::Files | Scope::Modules) {
+fn path(out: &mut String, l: &Layer, links: &[&Link], reverse: bool, compact: bool) {
+    if !compact && matches!(l.scope, Scope::Files | Scope::Modules) {
         out.push_str("  %% Node = project path or path::class. Arrow = source spelling and citation. Steps below follow traversal order.\n");
     }
     let mut named = HashSet::new();
@@ -77,7 +92,7 @@ fn path(out: &mut String, l: &Layer, links: &[&Link], reverse: bool) {
             }
         }
         writeln!(out, "  n{a} -->|{} L{}| n{b}", safe(&e.detail), e.line).unwrap();
-        if matches!(l.scope, Scope::Files | Scope::Modules) {
+        if !compact && matches!(l.scope, Scope::Files | Scope::Modules) {
             writeln!(
                 out,
                 "  %% Step {} reaches {} - cited at {}:{}",
@@ -167,7 +182,12 @@ fn collapsed(out: &mut String, l: &Layer, root: Option<usize>) {
     }
 }
 
-pub(super) fn diagram(g: &SystemGraph, focus: Option<&str>, view: &str) -> Result<String, Failure> {
+pub(super) fn diagram(
+    g: &SystemGraph,
+    focus: Option<&str>,
+    view: &str,
+    compact: bool,
+) -> Result<String, Failure> {
     let layers = g
         .metadata
         .source_index
@@ -255,7 +275,16 @@ pub(super) fn diagram(g: &SystemGraph, focus: Option<&str>, view: &str) -> Resul
             .iter()
             .find(|l| l.scope == scope.unwrap_or(Scope::Files))
             .ok_or("Missing layer")?;
-        writeln!(out, "  %% {}", title(l.scope)).unwrap();
+        if compact && matches!(l.scope, Scope::Files | Scope::Modules) {
+            let what = if l.scope == Scope::Files {
+                "Relative imports incl types and side effects. No reexports. L on string"
+            } else {
+                "Module imports. L on class reference"
+            };
+            writeln!(out, "  %% {what}").unwrap();
+        } else {
+            writeln!(out, "  %% {}", title(l.scope)).unwrap();
+        }
         let select = |name: &str| {
             l.vertex(name).map_err(|why| {
                 let (reason, detail) = match why {
@@ -280,11 +309,15 @@ pub(super) fn diagram(g: &SystemGraph, focus: Option<&str>, view: &str) -> Resul
         } else {
             Some(select(root)?)
         };
-        writeln!(out, "  %% Basis - {}", l.basis()).unwrap();
-        if l.links.iter().any(|e| e.detail.starts_with("written ")) {
+        let basis = l.basis();
+        if !compact || basis != "static syntax only" {
+            writeln!(out, "  %% Basis - {basis}").unwrap();
+        }
+        if !compact && l.links.iter().any(|e| e.detail.starts_with("written ")) {
             out.push_str("  %% Written steps cite actual source syntax and unique physical file matches. The candidate qualification concerns bindings.\n");
         }
-        issue(&mut out, l, v);
+        let end = end.map(select).transpose()?;
+        issue(&mut out, l, v, end, if compact { 1 } else { 3 });
         match view {
             "condensed" => collapsed(&mut out, l, v),
             "cuts" => {
@@ -320,25 +353,37 @@ pub(super) fn diagram(g: &SystemGraph, focus: Option<&str>, view: &str) -> Resul
                             .iter()
                             .find(|g| g.binary_search(&v).is_ok())
                             .ok_or("Inconsistent cycle index")?;
-                        writeln!(out,"  %% {} SCC members. One shortest cycle - {} edges in order. Line in arrow source file",group.len(),links.len()).unwrap();
-                        path(&mut out, l, &links, false);
+                        writeln!(out,"  %% {} SCC members. Shortest cycle - {} edges. L in arrow source file",group.len(),links.len()).unwrap();
+                        path(&mut out, l, &links, false, compact);
                         if group.len() > links.len() {
+                            let mut members = group.iter().filter(|&&u| {
+                                !compact || !links.iter().take(MAX_NODES).any(|e| e.from == u)
+                            });
+                            let names = members
+                                .by_ref()
+                                .take(MAX_NODES)
+                                .map(|&u| safe(&l.vertices[u]))
+                                .collect::<Vec<_>>()
+                                .join(" / ");
                             writeln!(
                                 out,
-                                "  %% Members {}{}",
-                                group
-                                    .iter()
-                                    .take(MAX_NODES)
-                                    .map(|&u| safe(&l.vertices[u]))
-                                    .collect::<Vec<_>>()
-                                    .join(" / "),
-                                if group.len() > MAX_NODES { " ..." } else { "" }
+                                "  %% {} {}{}",
+                                if compact {
+                                    "Other SCC members"
+                                } else {
+                                    "Members"
+                                },
+                                names,
+                                if members.next().is_some() {
+                                    " ... (display limit)"
+                                } else {
+                                    ""
+                                }
                             )
                             .unwrap();
                         }
                     }
-                } else if let Some(end) = end {
-                    let w = select(end)?;
+                } else if let Some(w) = end {
                     if v == w {
                         writeln!(
                             out,
@@ -351,8 +396,8 @@ pub(super) fn diagram(g: &SystemGraph, focus: Option<&str>, view: &str) -> Resul
                         if links.is_empty() {
                             writeln!(out,"  %% UNKNOWN no dependency path from {} to changed {} in indexed syntax",safe(&l.vertices[w]),safe(&l.vertices[v])).unwrap();
                         } else {
-                            writeln!(out,"  %% Changed n{v}. Affected n{w}. One shortest impact path - {} edges in propagation order. Arrows point to dependents. L in arrow destination file",links.len()).unwrap();
-                            path(&mut out, l, &links, true);
+                            writeln!(out,"  %% Changed n{v}. Affected n{w}. Shortest impact - {} edges to dependents. L in arrow destination file",links.len()).unwrap();
+                            path(&mut out, l, &links, true, compact);
                         }
                     }
                 } else {

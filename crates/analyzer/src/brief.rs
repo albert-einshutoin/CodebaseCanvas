@@ -673,11 +673,15 @@ pub(crate) fn fetch(root: &Path, targets: &[String], view: &str) -> io::Result<L
         let mut bytes = 0;
         for (i, focus) in targets.iter().enumerate() {
             let id = (i + 2) as u8;
+            let mut arguments = json!({"focus":focus,"view":view,"refresh":false});
+            if matches!(view, "cycles" | "cycle-impact") {
+                arguments["compact"] = true.into();
+            }
             writeln!(
                 output,
                 "{}",
                 json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
-                    "name":"dependency_diagram","arguments":{"focus":focus,"view":view,"refresh":false}
+                    "name":"dependency_diagram","arguments":arguments
                 }})
             )?;
 
