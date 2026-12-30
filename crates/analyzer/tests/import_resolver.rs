@@ -1024,6 +1024,61 @@ fn directory_wildcards_prune_only_excluded_subtrees() {
 }
 
 #[test]
+fn recursive_literal_excludes_match_whole_components_at_any_depth() {
+    let repo = Repo::new();
+    for file in [
+        "src/main.ts",
+        "src/filtered/a.ts",
+        "Filtered/b.ts",
+        "src/filtered-app/c.ts",
+        "src/ignored.ts",
+    ] {
+        repo.put(file, "import { Module } from '@nestjs/common';");
+    }
+    repo.put(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"baseUrl":"./"},"exclude":["**/filtered","**/ignored.ts"]}"#,
+    );
+    let resolver = repo.resolve();
+    assert_eq!(resolver.imports().len(), 5);
+    for import in resolver.imports() {
+        assert_eq!(
+            matches!(import.resolution, Resolution::ExternalSymbol { .. }),
+            matches!(
+                import.site.file.as_str(),
+                "src/main.ts" | "src/filtered-app/c.ts"
+            ),
+            "{import:?}"
+        );
+    }
+    repo.put("root.ts", "import { Module } from '@nestjs/common';");
+    repo.put("src/view.tsx", "import { Module } from '@nestjs/common';");
+    repo.put(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"baseUrl":"./"},"include":["**/*.ts"]}"#,
+    );
+    let resolver = repo.resolve();
+    assert_eq!(resolver.imports().len(), 7);
+    for import in resolver.imports() {
+        assert_eq!(
+            matches!(import.resolution, Resolution::ExternalSymbol { .. }),
+            !import.site.file.ends_with(".tsx"),
+            "{import:?}"
+        );
+    }
+    repo.put(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"baseUrl":"./"},"exclude":["**/fil*red"]}"#,
+    );
+    assert!(
+        repo.resolve()
+            .imports()
+            .iter()
+            .all(|i| matches!(i.resolution, Resolution::Unresolved { .. }))
+    );
+}
+
+#[test]
 fn external_reference_paths_never_prove_root_project_membership() {
     let repo = Repo::new();
     repo.put(

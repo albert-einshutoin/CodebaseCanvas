@@ -416,6 +416,73 @@ fn trace_intent(question: &str) -> Option<&'static str> {
     }
     None
 }
+
+// A module class can participate in two independent layers. Never choose
+// its constructor tokens from a decorator alone, or vice versa.
+fn module_scope(question: &str) -> Result<Option<&'static str>, &'static str> {
+    let mut modules = false;
+    let mut tokens = false;
+    let mut excluded = false;
+    for clause in question
+        .to_ascii_lowercase()
+        .split(['。', '！', '？', '.', '!', '?', '\n', ';', ',', '、'])
+    {
+        let imports = clause.contains("imports")
+            && clause.split_once("@module").is_some_and(|(_, after)| {
+                !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            });
+        let injections = [
+            "トークン",
+            "コンストラクタ",
+            "注入",
+            "injection",
+            "constructor",
+            "@inject",
+        ]
+        .iter()
+        .any(|s| clause.contains(s))
+            || clause
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|s| matches!(s, "di" | "token" | "tokens"));
+        if !imports && !injections {
+            continue;
+        }
+        if [
+            "除",
+            "無視",
+            "不要",
+            "なし",
+            "以外",
+            "ではな",
+            "含めず",
+            "対象外",
+            "使わ",
+            "ignore",
+            "exclude",
+            "excluding",
+            "without",
+            "not ",
+            "except",
+            "skip",
+            "omit",
+        ]
+        .iter()
+        .any(|s| clause.contains(s))
+        {
+            excluded = true;
+        } else {
+            modules |= imports;
+            tokens |= injections;
+        }
+    }
+    match (modules, tokens) {
+        (true, false) => Ok(Some("modules:")),
+        (false, true) => Ok(Some("tokens:")),
+        (false, false) if !excluded => Ok(None),
+        _ => Err("Unclear dependency layer. Specify modules: or tokens: with --focus."),
+    }
+}
+
 pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
     let structure = structural_view(question);
     let trace = structure.is_some() || trace_intent(question).is_some();
@@ -570,6 +637,11 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
             targets.push(candidate);
         }
     }
+    let scope = if structure.is_some() && targets.iter().all(|s| s.ends_with("Module")) {
+        module_scope(question)?
+    } else {
+        None
+    };
     // A pair is a direction, not two unrelated neighbourhoods. In the absence
     // of a specific direction marker, show the assumed order in the diagram.
     if structure == Some("cycle-impact")
@@ -608,7 +680,15 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
         if pair.len() > 4096 {
             return Err("Invalid selector length");
         }
-        return Ok(vec![pair]);
+        targets = vec![pair];
+    }
+    if let Some(prefix) = scope {
+        for target in &mut targets {
+            target.insert_str(0, prefix);
+            if target.len() > 4096 {
+                return Err("Invalid selector length");
+            }
+        }
     }
     Ok(targets)
 }

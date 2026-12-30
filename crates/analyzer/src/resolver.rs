@@ -1426,6 +1426,7 @@ fn project_paths(
     directory: bool,
 ) -> std::collections::BTreeSet<String> {
     let mut extension_trees = Vec::new();
+    let mut excluded_parts = Vec::new();
     let mut excluded_suffixes = Vec::new();
     let mut excluded_basenames = Vec::new();
     let mut excluded_children = Vec::new();
@@ -1439,6 +1440,17 @@ fn project_paths(
         let mut dirs = Vec::new();
         for v in paths.as_array()? {
             let path = v.as_str()?;
+            // A literal component at any depth, including a root directory.
+            if key == "exclude"
+                && let Some(name) = path.strip_prefix("**/")
+                && !matches!(name, "" | "." | "..")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                excluded_parts.push(name.to_uppercase());
+                continue;
+            }
             // A basename suffix anywhere in the tree, e.g. **/*.spec.ts.
             if key == "exclude"
                 && let Some(suffix) = path.strip_prefix("**/*")
@@ -1468,7 +1480,9 @@ fn project_paths(
             // Keep extension globs distinct from plain directory trees:
             // src/**/*.ts does not claim sibling TSX sources.
             if key == "include"
-                && let Some((parent, ext)) = path.rsplit_once("/**/*.")
+                && let Some((parent, ext)) = path
+                    .rsplit_once("/**/*.")
+                    .or_else(|| path.strip_prefix("**/*.").map(|ext| (".", ext)))
                 && matches!(ext, "ts" | "tsx" | "d.ts")
                 && !parent.is_empty()
                 && !parent.contains(['*', '?', '\\', '$'])
@@ -1565,6 +1579,7 @@ fn project_paths(
                 let part = c.as_os_str().to_string_lossy();
                 part.starts_with('.')
                     || matches!(part.as_ref(), "bower_components" | "jspm_packages")
+                    || !excluded_parts.is_empty() && excluded_parts.contains(&part.to_uppercase())
             }) || excluded.iter().any(|dir| path.starts_with(dir))
                 || excluded_suffixes.iter().any(|suffix| {
                     source.components().any(|part| {

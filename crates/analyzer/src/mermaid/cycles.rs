@@ -195,7 +195,11 @@ pub(super) fn diagram(
         .and_then(|i| i.cycles.as_ref())
         .ok_or("Missing cycle index")?;
     let mut out = "flowchart LR\n".to_string();
-    write_coverage(&mut out, g);
+    // Keep evidence in traversal order. Reserve space for the independent
+    // coverage report, including when a long path has to be truncated.
+    let compact = compact && matches!(view, "cycles" | "cycle-impact");
+    let mut diagnostics = String::new();
+    write_coverage(if compact { &mut diagnostics } else { &mut out }, g);
     let mut q = focus.unwrap_or("").trim();
     let explicit = [
         ("modules:", Scope::Modules),
@@ -279,7 +283,7 @@ pub(super) fn diagram(
             let what = if l.scope == Scope::Files {
                 "Relative imports incl types and side effects. No reexports. L on string"
             } else {
-                "Module imports. L on class reference"
+                "NestJS Module imports. L on class reference"
             };
             writeln!(out, "  %% {what}").unwrap();
         } else {
@@ -313,11 +317,15 @@ pub(super) fn diagram(
         if !compact || basis != "static syntax only" {
             writeln!(out, "  %% Basis - {basis}").unwrap();
         }
-        if !compact && l.links.iter().any(|e| e.detail.starts_with("written ")) {
+        if l.links.iter().any(|e| e.detail.starts_with("written ")) {
             out.push_str("  %% Written steps cite actual source syntax and unique physical file matches. The candidate qualification concerns bindings.\n");
         }
         let end = end.map(select).transpose()?;
-        issue(&mut out, l, v, end, if compact { 1 } else { 3 });
+        if compact {
+            issue(&mut diagnostics, l, v, end, 1);
+        } else {
+            issue(&mut out, l, v, end, 3);
+        }
         match view {
             "condensed" => collapsed(&mut out, l, v),
             "cuts" => {
@@ -418,16 +426,20 @@ pub(super) fn diagram(
             }
         }
     }
-    if out.contains("...") {
+    if out.contains("...") || diagnostics.contains("...") {
         out.push_str("  %% UNKNOWN possible label or member truncation\n");
     }
-    if out.len() > 16000 {
-        let at = out.as_bytes()[..15900]
+    if out.len() + diagnostics.len() > 16000 {
+        let limit = 15900usize
+            .checked_sub(diagnostics.len())
+            .ok_or("Cycle diagnostics exceed display limit")?;
+        let at = out.as_bytes()[..limit]
             .iter()
             .rposition(|&b| b == b'\n')
-            .unwrap();
+            .ok_or("Cycle diagram exceeds display limit")?;
         out.truncate(at + 1);
         out.push_str("  %% UNKNOWN partial output at 16 KB\n");
     }
+    out.push_str(&diagnostics);
     Ok(out)
 }

@@ -3367,6 +3367,47 @@ fn cycles_are_separate_and_have_source_witnesses() {
             .as_str()
             .unwrap();
         assert!(expected.iter().all(|s| context.contains(s)), "{context}");
+        assert!(
+            context.find("-->").unwrap() < context.find("%% UNKNOWN").unwrap(),
+            "{context}"
+        );
+    }
+    fs::write(repo.0.join("token.ts"), "export class TokenModule {}").unwrap();
+    let event = serde_json::json!({"hook_event_name":"UserPromptSubmit","prompt":"@Module の imports で TokenModule の循環依存は？","cwd":path});
+    let hook = run(&["hook", ".", "--auto"], event.to_string().as_bytes());
+    let context = hook["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        context.contains("unknown") && !context.contains("Requested injection tokens"),
+        "{context}"
+    );
+    fs::write(repo.0.join("token.ts"), "import {Module} from '@nestjs/common';\n@Module({}) export class TokenModule { constructor(other:OtherModule){} }\n@Module({}) export class OtherModule { constructor(token:TokenModule){} }").unwrap();
+    for (prompt, expected) in [
+        (
+            "TokenModule の DI トークンの循環を教えて。@Module の imports は除いて。",
+            "2 SCC members",
+        ),
+        (
+            "Which injection token cycle contains TokenModule? Ignore @Module imports.",
+            "2 SCC members",
+        ),
+        (
+            "Which cycle contains TokenModule? Ignore @Module imports.",
+            "Unclear dependency layer",
+        ),
+        (
+            "Which @Module imports form a cycle from TokenModule? Ignore DI tokens.",
+            "UNKNOWN no return",
+        ),
+    ] {
+        let event =
+            serde_json::json!({"hook_event_name":"UserPromptSubmit","prompt":prompt,"cwd":path});
+        let hook = run(&["hook", ".", "--auto"], event.to_string().as_bytes());
+        let context = hook["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(context.contains(expected), "{context}");
     }
     fs::write(
         repo.0.join("unbound.ts"),
