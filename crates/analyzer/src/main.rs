@@ -78,7 +78,7 @@ fn main() -> ExitCode {
                     .get_one::<String>("view")
                     .map(String::as_str)
                     .unwrap_or("graph"),
-                false,
+                mermaid::CycleDetail::Full,
             )
             .map_err(|failure| failure.message)?;
             std::io::stdout()

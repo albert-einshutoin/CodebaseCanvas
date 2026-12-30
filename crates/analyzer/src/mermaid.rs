@@ -629,15 +629,23 @@ fn declarations(
     Ok(out)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CycleDetail {
+    Full,
+    Compact,
+    Path,
+}
+
 pub fn render(
     snapshot: &Snapshot,
     focus: Option<&str>,
     view: &str,
-    compact: bool,
+    detail: CycleDetail,
 ) -> Result<String, Failure> {
     let graph = &snapshot.analysis.graph;
     if matches!(view, "cycles" | "condensed" | "cuts" | "cycle-impact") {
-        return cycles::diagram(graph, focus, view, compact);
+        return cycles::diagram(graph, focus, view, detail);
     }
     if matches!(view, "trace" | "direct" | "calls" | "columns") {
         return trace_view(graph, focus, view);

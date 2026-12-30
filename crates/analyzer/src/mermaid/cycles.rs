@@ -1,4 +1,4 @@
-use super::{Failure, MAX_EDGES, MAX_NODES, bounded_label, write_coverage};
+use super::{CycleDetail, Failure, MAX_EDGES, MAX_NODES, bounded_label, write_coverage};
 use codebasecanvas_analyzer::{
     SystemGraph,
     cycles::{Layer, Link, LookupError, Scope, file},
@@ -186,7 +186,7 @@ pub(super) fn diagram(
     g: &SystemGraph,
     focus: Option<&str>,
     view: &str,
-    compact: bool,
+    detail: CycleDetail,
 ) -> Result<String, Failure> {
     let layers = g
         .metadata
@@ -197,7 +197,7 @@ pub(super) fn diagram(
     let mut out = "flowchart LR\n".to_string();
     // Keep evidence in traversal order. Reserve space for the independent
     // coverage report, including when a long path has to be truncated.
-    let compact = compact && matches!(view, "cycles" | "cycle-impact");
+    let compact = detail != CycleDetail::Full;
     let mut diagnostics = String::new();
     write_coverage(if compact { &mut diagnostics } else { &mut out }, g);
     let mut q = focus.unwrap_or("").trim();
@@ -363,7 +363,14 @@ pub(super) fn diagram(
                             .ok_or("Inconsistent cycle index")?;
                         writeln!(out,"  %% {} SCC members. Shortest cycle - {} edges. L in arrow source file",group.len(),links.len()).unwrap();
                         path(&mut out, l, &links, false, compact);
-                        if group.len() > links.len() {
+                        if detail == CycleDetail::Path && group.len() > links.len() {
+                            writeln!(
+                                out,
+                                "  %% Other members omitted (path only) - {}",
+                                group.len() - links.len()
+                            )
+                            .unwrap();
+                        } else if group.len() > links.len() {
                             let mut members = group.iter().filter(|&&u| {
                                 !compact || !links.iter().take(MAX_NODES).any(|e| e.from == u)
                             });

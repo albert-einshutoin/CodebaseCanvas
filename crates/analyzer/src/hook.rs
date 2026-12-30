@@ -241,7 +241,7 @@ pub fn run(root: &Path, auto: bool) -> Result<(), String> {
         Ok(targets) if targets.is_empty() && explicit.is_none() => return Ok(()),
         Ok(targets) if !targets.is_empty() => {
             let view = prompt_view(question, &targets);
-            match brief::fetch(root, &targets, view) {
+            match brief::fetch(root, &targets, view, question) {
                 Ok(brief::Lookup::Diagram(diagrams)) => evidence_context(question, view, &diagrams),
                 // Do not inject arbitrary server errors or ambiguous candidate names.
                 Ok(brief::Lookup::Unknown { reason, .. }) => {

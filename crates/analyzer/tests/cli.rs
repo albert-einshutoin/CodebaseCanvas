@@ -763,6 +763,9 @@ fn stdio_serves_one_fixed_snapshot_and_rejects_path_parameters() {
 {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"focus":"AuthService","view":"impact","refresh":true}}}
 {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"view":"arbitrary"}}}
 {"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"refresh":"../other"}}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"view":"cycles","detail":"path"}}}
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"view":"cycle-impact","focus":"AuthModule","detail":"path"}}}
+{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"dependency_diagram","arguments":{"view":"cycles","focus":"AuthModule","detail":"x"}}}
 "#).unwrap();
     drop(input);
     let output = child.wait_with_output().unwrap();
@@ -772,7 +775,7 @@ fn stdio_serves_one_fixed_snapshot_and_rejects_path_parameters() {
         .lines()
         .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(replies.len(), 10);
+    assert_eq!(replies.len(), 13);
     assert_eq!(replies[0]["error"]["code"], -32700);
     assert_eq!(replies[1]["error"]["code"], -32002);
     assert_eq!(replies[2]["id"], "i");
@@ -792,7 +795,9 @@ fn stdio_serves_one_fixed_snapshot_and_rejects_path_parameters() {
             .contains("direct incoming")
     );
     assert_eq!(replies[8]["error"]["code"], -32602);
-    assert_eq!(replies[9]["error"]["code"], -32602);
+    for reply in &replies[9..] {
+        assert_eq!(reply["error"]["code"], -32602);
+    }
     assert!(!repo.output().exists());
 }
 
@@ -3369,6 +3374,46 @@ fn cycles_are_separate_and_have_source_witnesses() {
         assert!(expected.iter().all(|s| context.contains(s)), "{context}");
         assert!(
             context.find("-->").unwrap() < context.find("%% UNKNOWN").unwrap(),
+            "{context}"
+        );
+    }
+    for (prompt, path_only) in [
+        ("hub.ts からの最短の循環依存を調べて", true),
+        ("Show the shortest cycle from hub.ts", true),
+        (
+            "Show each node mutually reachable with hub.ts, not just the shortest cycle.",
+            false,
+        ),
+        (
+            "hub.ts の最短閉路だけでなく各ノードの相互到達を教えて",
+            false,
+        ),
+        ("hub.ts の最短の閉路と強連結成分の全メンバーは？", false),
+        (
+            "Show the shortest cycle and other SCC members of hub.ts",
+            false,
+        ),
+    ] {
+        let event =
+            serde_json::json!({"hook_event_name":"UserPromptSubmit","prompt":prompt,"cwd":path});
+        let hook = run(&["hook", ".", "--auto"], event.to_string().as_bytes());
+        let context = hook["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            context.contains("3 SCC members")
+                && context.contains("hub.ts:2")
+                && context.contains("Shortest cycle - 2 edges"),
+            "{context}"
+        );
+        assert_eq!(
+            context.contains("Other members omitted (path only) - 1"),
+            path_only,
+            "{context}"
+        );
+        assert_ne!(
+            context.contains("Other SCC members"),
+            path_only,
             "{context}"
         );
     }

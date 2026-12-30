@@ -719,7 +719,71 @@ pub(crate) enum Lookup {
     },
 }
 
-pub(crate) fn fetch(root: &Path, targets: &[String], view: &str) -> io::Result<Lookup> {
+fn cycle_detail(question: &str, view: &str) -> crate::mermaid::CycleDetail {
+    use crate::mermaid::CycleDetail;
+    let q = question.to_ascii_lowercase();
+    // A shortest cycle need not include all vertices of its component.
+    // Default to keeping membership. Narrow only for an explicit path
+    // phrase without a request for component or mutual reachability data.
+    if view == "cycles"
+        && [
+            "shortest cycle",
+            "shortest dependency cycle",
+            "shortest import cycle",
+            "最短閉路",
+            "最短の閉路",
+            "最短循環",
+            "最短の循環",
+        ]
+        .iter()
+        .any(|s| q.contains(s))
+        && ![
+            "member",
+            "component",
+            "scc",
+            "all ",
+            "every ",
+            "list of files",
+            "each node",
+            "each vertex",
+            "mutual",
+            "reachable",
+            "not just",
+            "not only",
+            "besides",
+            "beyond",
+            "outside",
+            "各ノード",
+            "各頂点",
+            "相互",
+            "到達",
+            "だけで",
+            "以外",
+            "限らず",
+            "強連結",
+            "メンバ",
+            "構成",
+            "一覧",
+            "すべて",
+            "全",
+            "ほか",
+            "他の",
+        ]
+        .iter()
+        .any(|s| q.contains(s))
+    {
+        CycleDetail::Path
+    } else {
+        CycleDetail::Compact
+    }
+}
+
+pub(crate) fn fetch(
+    root: &Path,
+    targets: &[String],
+    view: &str,
+    question: &str,
+) -> io::Result<Lookup> {
     let mut child = Command::new(std::env::current_exe()?)
         .arg("mcp")
         .arg(root)
@@ -755,7 +819,7 @@ pub(crate) fn fetch(root: &Path, targets: &[String], view: &str) -> io::Result<L
             let id = (i + 2) as u8;
             let mut arguments = json!({"focus":focus,"view":view,"refresh":false});
             if matches!(view, "cycles" | "cycle-impact") {
-                arguments["compact"] = true.into();
+                arguments["detail"] = json!(cycle_detail(question, view));
             }
             writeln!(
                 output,
@@ -837,7 +901,7 @@ pub fn run(root: &Path, focus: Option<&str>) -> Result<(), String> {
         return Err("Unknown target. Name a class or route or specify --focus.".into());
     }
     let view = trace_view(&question, &targets).unwrap_or("summary");
-    let diagram = match fetch(root, &targets, view).map_err(|e| e.to_string())? {
+    let diagram = match fetch(root, &targets, view, &question).map_err(|e| e.to_string())? {
         Lookup::Diagram(parts) => parts.join("\n"),
         Lookup::Unknown { detail, .. } => return Err(detail),
     };
