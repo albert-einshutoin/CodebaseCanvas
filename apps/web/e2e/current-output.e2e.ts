@@ -382,7 +382,7 @@ test('expands CLI cycle evidence and separates unresolved sites', async ({ page 
     await page.locator('#graph-file').setInputFiles(join(root, '.codebasecanvas/graph.json'));
     const panel = page.locator('.cycle-panel');
     await panel.getByText('Dependency cycles', { exact: false }).click();
-    await panel.getByLabel('Show', { exact: true }).selectOption('unknown');
+    await panel.getByRole('combobox', { name: 'Show', exact: true }).selectOption('unknown');
     await expect(panel).toContainText('app.ts:2');
     await expect(panel).toContainText('MissingModule');
     await panel.getByLabel('Dependency layer').selectOption('1');
