@@ -34,6 +34,12 @@ pub struct SourceIndex {
         deserialize_with = "crate::present"
     )]
     pub trace: Option<Vec<crate::trace::Fact>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::present"
+    )]
+    pub cycles: Option<Vec<crate::cycles::Layer>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,6 +83,7 @@ impl SourceIndex {
             sites,
             catalog: None,
             trace: None,
+            cycles: None,
         }
     }
 
@@ -111,6 +118,12 @@ impl SourceIndex {
                     return Err("Invalid trace evidence".into());
                 }
             }
+        }
+        if let Some(layers) = &self.cycles
+            && (layers.iter().map(|l| l.scope).ne(crate::cycles::SCOPES)
+                || !layers.iter().all(|l| l.valid(&files)))
+        {
+            return Err("Invalid cycle layers or evidence".into());
         }
         for site in &self.sites {
             let Some(node) = nodes.get(site.node_id.as_str()) else {

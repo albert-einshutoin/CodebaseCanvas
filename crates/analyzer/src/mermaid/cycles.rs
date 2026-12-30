@@ -1,0 +1,373 @@
+use super::{Failure, MAX_EDGES, MAX_NODES, bounded_label, write_coverage};
+use codebasecanvas_analyzer::{
+    SystemGraph,
+    cycles::{Layer, Link, LookupError, Scope, file},
+};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt::Write,
+};
+
+fn safe(s: &str) -> String {
+    bounded_label(s, 260)
+}
+fn title(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Files => {
+            "Relative import statements including type-only. L is the module specifier line. Written = physical path only"
+        }
+        Scope::Modules => {
+            "NestJS Module imports. L is the referenced identifier line. Written = physical path only"
+        }
+        Scope::Tokens => "Requested injection tokens. Actual providers UNKNOWN",
+        Scope::Calls => "Direct function calls only. Runtime recursion UNKNOWN",
+        Scope::TypedCalls => {
+            "Candidate calls including declared receiver types. Runtime dispatch UNKNOWN"
+        }
+    }
+}
+
+fn issue(out: &mut String, l: &Layer, root: Option<usize>) {
+    let n = l.gaps.len();
+    if n == 0 {
+        return;
+    }
+    let here = root.map(|v| file(&l.vertices[v]));
+    let relevant = |g: &&codebasecanvas_analyzer::cycles::Gap| Some(g.file.as_str()) == here;
+    for gap in l
+        .gaps
+        .iter()
+        .filter(relevant)
+        .chain(l.gaps.iter().filter(|g| !relevant(g)))
+        .take(3)
+    {
+        writeln!(
+            out,
+            "  %% UNKNOWN {}:{} {}",
+            safe(&gap.file),
+            gap.line,
+            safe(&gap.reason)
+        )
+        .unwrap();
+    }
+    if n > 3 {
+        writeln!(out, "  %% UNKNOWN {} additional gaps in this layer", n - 3).unwrap();
+    }
+}
+
+fn path(out: &mut String, l: &Layer, links: &[&Link]) {
+    let mut named = HashSet::new();
+    for (i, e) in links.iter().enumerate() {
+        if i >= MAX_EDGES || named.len() >= MAX_NODES && !named.contains(&e.to) {
+            out.push_str("  %% UNKNOWN partial path at display limit\n");
+            break;
+        }
+        for v in [e.from, e.to] {
+            if named.insert(v) {
+                writeln!(out, "  n{v}[\"{}\"]", safe(&l.vertices[v])).unwrap();
+            }
+        }
+        writeln!(
+            out,
+            "  n{} -->|{} L{}| n{}",
+            e.from,
+            safe(&e.detail),
+            e.line,
+            e.to
+        )
+        .unwrap();
+    }
+}
+
+fn collapsed(out: &mut String, l: &Layer, root: Option<usize>) {
+    let ids = l.group_ids();
+    let groups: BTreeMap<_, _> = l.groups.iter().map(|g| (g[0], g)).collect();
+    let focus = root.map(|v| ids[v]);
+    let mut seen = HashSet::new();
+    let mut edges = HashSet::new();
+    let mut omitted = false;
+    let mut node = |v: usize, out: &mut String| {
+        if seen.contains(&v) {
+            return true;
+        }
+        if seen.len() >= MAX_NODES {
+            return false;
+        }
+        seen.insert(v);
+        let name = groups.get(&v).map_or_else(
+            || safe(&l.vertices[v]),
+            |g| {
+                let example = g
+                    .iter()
+                    .take(3)
+                    .map(|&u| safe(&l.vertices[u]))
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                format!(
+                    "SCC {} members {}{}",
+                    g.len(),
+                    example,
+                    if g.len() > 3 { " ..." } else { "" }
+                )
+            },
+        );
+        writeln!(out, "  n{v}[\"{name}\"]").unwrap();
+        true
+    };
+    if let Some(v) = focus {
+        node(v, out);
+    }
+    for e in &l.links {
+        let (a, b) = (ids[e.from], ids[e.to]);
+        if a == b || focus.is_some_and(|v| v != a && v != b) || !edges.insert((a, b)) {
+            continue;
+        }
+        if edges.len() > MAX_EDGES || !node(a, out) || !node(b, out) {
+            omitted = true;
+            break;
+        }
+        writeln!(
+            out,
+            "  n{a} -->|example {} L{}| n{b}",
+            safe(&e.detail),
+            e.line
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "  %% example {} L{} to {}",
+            safe(&l.vertices[e.from]),
+            e.line,
+            safe(&l.vertices[e.to])
+        )
+        .unwrap();
+    }
+    if focus.is_none() {
+        for (v, &id) in ids.iter().enumerate() {
+            if id == v && !node(v, out) {
+                omitted = true;
+                break;
+            }
+        }
+    }
+    if omitted {
+        out.push_str("  %% UNKNOWN partial condensed graph at display limit\n");
+    }
+}
+
+pub(super) fn diagram(g: &SystemGraph, focus: Option<&str>, view: &str) -> Result<String, Failure> {
+    let layers = g
+        .metadata
+        .source_index
+        .as_ref()
+        .and_then(|i| i.cycles.as_ref())
+        .ok_or("Missing cycle index")?;
+    let mut out = "flowchart LR\n".to_string();
+    write_coverage(&mut out, g);
+    let mut q = focus.unwrap_or("").trim();
+    let explicit = [
+        ("modules:", Scope::Modules),
+        ("tokens:", Scope::Tokens),
+        ("files:", Scope::Files),
+        ("calls:", Scope::Calls),
+        ("typed:", Scope::TypedCalls),
+    ]
+    .into_iter()
+    .find_map(|(prefix, scope)| {
+        q.strip_prefix(prefix).map(|s| {
+            q = s;
+            scope
+        })
+    });
+    let (root, end) = if view == "cycle-impact" {
+        q.split_once(" -> ")
+            .map_or((q, None), |(a, b)| (a.trim(), Some(b.trim())))
+    } else {
+        (q, None)
+    };
+    let scope = explicit.or_else(|| {
+        if root.is_empty() {
+            return None;
+        }
+        // Module classes also occur as tokens. Direct calls are contained in
+        // the typed layer. Prefer their narrower scopes and retain ambiguity.
+        [Scope::Files, Scope::Modules, Scope::Calls, Scope::Tokens]
+            .into_iter()
+            .find(|&s| {
+                layers
+                    .iter()
+                    .any(|l| l.scope == s && l.vertex(root) != Err(LookupError::Missing))
+            })
+            .or(Some(if root.ends_with("Module") {
+                Scope::Modules
+            } else if root.ends_with(".ts") || root.ends_with(".tsx") {
+                Scope::Files
+            } else {
+                Scope::Calls
+            }))
+    });
+    if scope.is_none() && view == "cycles" {
+        for (i, l) in layers.iter().enumerate() {
+            writeln!(
+                out,
+                "  n{i}[\"{:?} - {} - {} cyclic groups / {} unknown sites\"]",
+                l.scope,
+                l.basis(),
+                l.groups.len(),
+                l.gaps.len()
+            )
+            .unwrap();
+            writeln!(out, "  %% {}", title(l.scope)).unwrap();
+            if let Some(gap) = l.gaps.first() {
+                writeln!(
+                    out,
+                    "  %% UNKNOWN example {}:{} {}",
+                    safe(&gap.file),
+                    gap.line,
+                    safe(&gap.reason)
+                )
+                .unwrap();
+            }
+            for group in l.groups.iter().take(3) {
+                writeln!(
+                    out,
+                    "  %% {} members starting at {}",
+                    group.len(),
+                    safe(&l.vertices[group[0]])
+                )
+                .unwrap();
+            }
+        }
+    } else {
+        let l = layers
+            .iter()
+            .find(|l| l.scope == scope.unwrap_or(Scope::Files))
+            .ok_or("Missing layer")?;
+        writeln!(out, "  %% {}", title(l.scope)).unwrap();
+        let select = |name: &str| {
+            l.vertex(name).map_err(|why| {
+                let (reason, detail) = match why {
+                    LookupError::Ambiguous => {
+                        ("ambiguous", "multiple matches, qualify by path::symbol")
+                    }
+                    LookupError::Missing => ("no_match", "no matching declaration or file"),
+                };
+                Failure {
+                    reason,
+                    message: format!("UNKNOWN {} {} in {:?}", safe(name), detail, l.scope),
+                }
+            })
+        };
+        if end.is_some_and(|s| s.is_empty() || s.contains(" -> "))
+            || end.is_some() && root.is_empty()
+        {
+            return Err("Expected one changed target and one dependent".into());
+        }
+        let v = if root.is_empty() {
+            None
+        } else {
+            Some(select(root)?)
+        };
+        writeln!(out, "  %% Basis - {}", l.basis()).unwrap();
+        issue(&mut out, l, v);
+        match view {
+            "condensed" => collapsed(&mut out, l, v),
+            "cuts" => {
+                out.push_str("  %% Articulation points of the undirected projection. Runtime bottleneck UNKNOWN\n");
+                let cuts: Vec<_> = l
+                    .cuts
+                    .iter()
+                    .filter(|&&i| v.is_none_or(|v| v == i))
+                    .collect();
+                writeln!(
+                    out,
+                    "  %% {} observed articulation points in selection",
+                    cuts.len()
+                )
+                .unwrap();
+                for &&i in cuts.iter().take(MAX_NODES) {
+                    writeln!(out, "  n{i}[\"{}\"]", safe(&l.vertices[i])).unwrap();
+                }
+                if cuts.len() > MAX_NODES {
+                    out.push_str("  %% UNKNOWN partial list at display limit\n")
+                }
+            }
+            _ => {
+                let v = v.ok_or("A file or symbol is required")?;
+                if view == "cycles" {
+                    let links = l.path(v, v);
+                    if links.is_empty() {
+                        writeln!(out, "  n{v}[\"{}\"]", safe(&l.vertices[v])).unwrap();
+                        out.push_str("  %% UNKNOWN no return path observed in indexed syntax\n");
+                    } else {
+                        let group = l
+                            .groups
+                            .iter()
+                            .find(|g| g.binary_search(&v).is_ok())
+                            .ok_or("Inconsistent cycle index")?;
+                        writeln!(out,"  %% {} SCC members. One shortest cycle - {} edges in order. Line in arrow source file",group.len(),links.len()).unwrap();
+                        path(&mut out, l, &links);
+                        if group.len() > links.len() {
+                            writeln!(
+                                out,
+                                "  %% Members {}{}",
+                                group
+                                    .iter()
+                                    .take(MAX_NODES)
+                                    .map(|&u| safe(&l.vertices[u]))
+                                    .collect::<Vec<_>>()
+                                    .join(" / "),
+                                if group.len() > MAX_NODES { " ..." } else { "" }
+                            )
+                            .unwrap();
+                        }
+                    }
+                } else if let Some(end) = end {
+                    let w = select(end)?;
+                    if v == w {
+                        writeln!(
+                            out,
+                            "  n{v}[\"{} - changed root depth 0\"]",
+                            safe(&l.vertices[v])
+                        )
+                        .unwrap();
+                    } else {
+                        let links = l.path(w, v);
+                        if links.is_empty() {
+                            writeln!(out,"  %% UNKNOWN no dependency path from {} to changed {} in indexed syntax",safe(&l.vertices[w]),safe(&l.vertices[v])).unwrap();
+                        } else {
+                            writeln!(out,"  %% Changed n{v}. Affected n{w}. One shortest dependency path - {} edges. Arrows point to dependencies. Impact runs in reverse. L in arrow source file",links.len()).unwrap();
+                            path(&mut out, l, &links);
+                        }
+                    }
+                } else {
+                    let affected = l.affected(std::iter::once(v));
+                    writeln!(
+                        out,
+                        "  %% {} other reachable dependents. Minimum distance from change",
+                        affected.len() - 1
+                    )
+                    .unwrap();
+                    for &(i, d) in affected.iter().take(MAX_NODES) {
+                        writeln!(out, "  n{i}[\"{} depth {d}\"]", safe(&l.vertices[i])).unwrap();
+                    }
+                    if affected.len() > MAX_NODES {
+                        out.push_str("  %% UNKNOWN partial list at display limit\n");
+                    }
+                }
+            }
+        }
+    }
+    if out.contains("...") {
+        out.push_str("  %% UNKNOWN possible label or member truncation\n");
+    }
+    if out.len() > 16000 {
+        let at = out.as_bytes()[..15900]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .unwrap();
+        out.truncate(at + 1);
+        out.push_str("  %% UNKNOWN partial output at 16 KB\n");
+    }
+    Ok(out)
+}

@@ -10,6 +10,7 @@ use codebasecanvas_analyzer::{
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+mod cycles;
 const MAX_NODES: usize = 24;
 const MAX_EDGES: usize = 32;
 const MAX_NOTES: usize = 8;
@@ -630,6 +631,9 @@ fn declarations(
 
 pub fn render(snapshot: &Snapshot, focus: Option<&str>, view: &str) -> Result<String, Failure> {
     let graph = &snapshot.analysis.graph;
+    if matches!(view, "cycles" | "condensed" | "cuts" | "cycle-impact") {
+        return cycles::diagram(graph, focus, view);
+    }
     if matches!(view, "trace" | "direct" | "calls" | "columns") {
         return trace_view(graph, focus, view);
     }

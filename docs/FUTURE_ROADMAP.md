@@ -15,7 +15,7 @@ Future targets include JavaScript, React, Express, Fastify, Python, FastAPI, Go,
 - Context export
 
 ## v0.2 — Change Canvas
-- Git path input and bounded incoming traversal are available. Historical base/head graph comparison remains open.
+- Git path input and bounded incoming traversal are available. `cycle-diff` compares recorded and current cyclic member sets. General base/head graph comparison remains open.
 - Symbol-level diff
 - Architecture change visualization
 - Blast radius

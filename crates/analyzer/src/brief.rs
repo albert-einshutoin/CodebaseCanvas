@@ -109,7 +109,108 @@ fn words(text: &str) -> Vec<(&str, bool)> {
     out
 }
 
+fn structural_view(question: &str) -> Option<&'static str> {
+    let q = question.to_ascii_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|s| q.contains(s));
+    if has(&[
+        "関節点",
+        "切断点",
+        "articulation",
+        "cut point",
+        "cut vertex",
+    ]) {
+        Some("cuts")
+    } else if has(&["縮約", "condens", "collapse scc"]) {
+        Some("condensed")
+    } else if has(&[
+        "変更影響",
+        "影響先",
+        "波及",
+        "影響範囲",
+        "依存元",
+        "逆向き",
+        "逆方向",
+        "逆依存",
+        "影響経路",
+        "依存側",
+        "逆順",
+        "reverse chain",
+        "downstream",
+        "逆に辿",
+        "逆に追",
+        "影響を",
+        "影響が",
+        "影響する",
+        "影響は",
+        "impact",
+        "affected",
+        "affect ",
+        "reverse dep",
+        "reverse import",
+        "upstream",
+        "dependents of",
+        "propagat",
+    ]) {
+        Some("cycle-impact")
+    } else if has(&[
+        "循環",
+        "一巡",
+        "一周",
+        "閉路",
+        "巡回",
+        "ループ",
+        "強連結",
+        "再帰",
+        "に戻",
+        "へ戻",
+        "cycle",
+        "cyclic",
+        "circular",
+        "scc",
+        "loop back",
+        "closed path",
+        "closed chain",
+        "round trip",
+        "comes back",
+        "立ち戻",
+        "戻って",
+        "巡って",
+        "return path",
+        "back to",
+        "recurs",
+    ]) {
+        Some("cycles")
+    } else if has(&[
+        "を変更",
+        "が変更",
+        "を変え",
+        "を修正",
+        "changes to ",
+        "change to ",
+        " changed",
+        " changes",
+        "modify ",
+        "changing ",
+    ]) && !has(&[
+        "変更せず",
+        "変更しない",
+        "without changing",
+        "without changes",
+    ]) {
+        Some("cycle-impact")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn trace_view(question: &str, targets: &[String]) -> Option<&'static str> {
+    if let Some(view) = structural_view(question)
+        && !targets
+            .iter()
+            .any(|s| s.contains(" /") && !s.contains(" -> "))
+    {
+        return Some(view);
+    }
     if !targets
         .iter()
         .any(|t| t.contains('.') || t.contains(" /") || !class_name(t))
@@ -316,12 +417,21 @@ fn trace_intent(question: &str) -> Option<&'static str> {
     None
 }
 pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
-    let trace = trace_intent(question).is_some();
+    let structure = structural_view(question);
+    let trace = structure.is_some() || trace_intent(question).is_some();
     let mut targets = Vec::new();
     let mut words = words(question).into_iter().peekable();
     let mut pending = None;
     while let Some((word, quoted)) = pending.take().or_else(|| words.next()) {
-        let (token, next) = if quoted || word.contains("::") {
+        let (token, next) = if structure.is_some()
+            && !quoted
+            && let Some((a, b)) = word.split_once("から")
+            && (a.ends_with(".ts") || a.ends_with(".tsx") || a.ends_with("Module"))
+            && b.starts_with(|c: char| c.is_ascii_alphanumeric())
+        {
+            pending = Some((b, false));
+            (a, None)
+        } else if quoted || word.contains("::") {
             (word, None)
         } else {
             boundary(word)
@@ -334,11 +444,22 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
         let (prefix, name) = token
             .rsplit_once("::")
             .map_or(("", token), |(prefix, name)| (prefix, name));
-        let candidate = if matches!(
+        let candidate = if structure.is_some()
+            && (token.ends_with(".ts") || token.ends_with(".tsx"))
+        {
+            let path = token.strip_prefix("./").unwrap_or(token);
+            if path.split('/').any(|c| matches!(c, "" | "." | ".."))
+                || !path
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "/_-.@[]".contains(c))
+            {
+                return Err("Use an exact repository-relative TypeScript file path.");
+            }
+            path.to_owned()
+        } else if matches!(
             name,
             "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "HEAD"
-        ) && let Some((path, literal)) =
-            words.next_if(|(p, _)| p.starts_with('/'))
+        ) && let Some((path, literal)) = words.next_if(|(p, _)| p.starts_with('/'))
         {
             let (path, rest) = if literal || !prefix.is_empty() {
                 (path, None)
@@ -385,6 +506,16 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
             if quoted && !symbol.is_ascii() && class_name(boundary(symbol).0) {
                 return Err("Quoted identifier requires an exact --focus selector.");
             }
+            // Decorator helpers and graph terminology in a structure question
+            // are not additional path endpoints.
+            if structure.is_some()
+                && matches!(
+                    symbol,
+                    "forwardRef" | "Module" | "Inject" | "Injectable" | "SCC" | "import"
+                )
+            {
+                continue;
+            }
             let trace_target = trace
                 && (symbol.split_once('.').is_some_and(|(a, b)| {
                     !a.is_empty()
@@ -415,7 +546,9 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
             {
                 return Err("Unknown class boundary. Specify the exact class with --focus.");
             }
-            pending = next.map(|v| (v, false));
+            if let Some(v) = next {
+                pending = Some((v, false));
+            }
             symbol.to_owned()
         };
         if candidate.len() > 4096 {
@@ -427,6 +560,46 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
             }
             targets.push(candidate);
         }
+    }
+    // A pair is a direction, not two unrelated neighbourhoods. In the absence
+    // of a specific direction marker, show the assumed order in the diagram.
+    if structure == Some("cycle-impact")
+        && let [a, b] = targets.as_slice()
+        && !a.contains(" /")
+        && !b.contains(" /")
+    {
+        let before_b = question
+            .split_once(b)
+            .map_or("", |p| p.0)
+            .trim_end_matches(['`', '\'', '"', '「', ' '])
+            .to_ascii_lowercase();
+        let after_b = question
+            .split_once(b)
+            .map_or("", |p| p.1)
+            .trim_start_matches(['`', '\'', '"', '」', ' ']);
+        let reversed = ["を変更", "が変更", "を変え", "を修正"]
+            .iter()
+            .any(|s| after_b.starts_with(s))
+            || [
+                "change to",
+                "changes to",
+                "changing",
+                "modify",
+                "depends on",
+                "変更元",
+                "変更元：",
+            ]
+            .iter()
+            .any(|s| before_b.ends_with(s));
+        let pair = if reversed {
+            format!("{b} -> {a}")
+        } else {
+            format!("{a} -> {b}")
+        };
+        if pair.len() > 4096 {
+            return Err("Invalid selector length");
+        }
+        return Ok(vec![pair]);
     }
     Ok(targets)
 }
@@ -512,6 +685,11 @@ pub(crate) fn fetch(root: &Path, targets: &[String], view: &str) -> io::Result<L
                     Some("no_match") => "No exact match in this snapshot. Check the declared name.",
                     Some("partial") => {
                         "No exact match. There are analysis errors. Check the diagnostics."
+                    }
+                    Some("ambiguous")
+                        if matches!(view, "cycles" | "cycle-impact" | "cuts" | "condensed") =>
+                    {
+                        "Multiple matches. Qualify the symbol with its repository path and ::name."
                     }
                     Some("ambiguous") => {
                         "Multiple matches. Retry with cbc file:line::name or a canonical ID, or use mermaid --focus to list candidates."

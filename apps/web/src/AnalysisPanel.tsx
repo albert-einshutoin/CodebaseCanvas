@@ -1,3 +1,4 @@
+import { CyclePanel } from './CyclePanel';
 import { SourceLocation } from './SourceInspection';
 import { useMemo, useRef, useState } from 'react';
 import type { Declaration, SystemGraph, TraceFact } from './graph';
@@ -43,6 +44,7 @@ export function AnalysisPanel({ graph, generation, visibleIds, onNavigate }: Pro
       {model.counts.error > 0 && <button onClick={() => show({ ...allFilters, severity: 'error' })}>{model.counts.error} error{model.counts.error === 1 ? '' : 's'}</button>}
       {calls.examinedCalls === 0 && <span>No call coverage recorded</span>}
     </div>
+    {graph.metadata.sourceIndex?.cycles && <CyclePanel layers={graph.metadata.sourceIndex.cycles} />}
     {graph.metadata.sourceIndex?.trace && <TracePanel facts={graph.metadata.sourceIndex.trace} />}
     {catalog && <DeclarationList facts={catalog} expanded={!graph.nodes.length} />}
     <details className="snapshot-disclosure" ref={snapshot}>

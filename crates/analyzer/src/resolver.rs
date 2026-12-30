@@ -116,6 +116,8 @@ pub struct ReferenceFinding {
     import: ImportFinding,
     /// Declaration-only evidence. Does not establish a module or a runtime binding.
     pub(crate) source_class: Option<String>,
+    /// Only a physical declaration match in the written imports projection.
+    pub(crate) cycle_class: Option<String>,
     // Exact in-tree spelling under an unsupported config. Only for
     // UNKNOWN trace notes, never evidence of resolved module identity.
     pub(crate) written_module: Option<String>,
@@ -141,6 +143,9 @@ pub struct ImportResolver {
     declarations: BTreeMap<(String, u32), DeclarationSite>,
     sources: BTreeMap<String, String>,
     imports: Vec<ImportFinding>,
+    pub(crate) written_sources: std::collections::BTreeSet<String>,
+    pub(crate) failed_sources: std::collections::BTreeSet<String>,
+    pub(crate) relative_files: Vec<crate::cycles::FileRequest>,
     references: Vec<ReferenceFinding>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -197,11 +202,12 @@ impl ImportResolver {
     }
 
     pub fn analyze(root: &RepositoryRoot) -> Result<Self, String> {
-        Self::analyze_cached(root, None)
+        Self::analyze_cached(root, None, false)
     }
     pub(crate) fn analyze_cached(
         root: &RepositoryRoot,
         mut cache: Option<&mut ParseCache>,
+        cycles: bool,
     ) -> Result<Self, String> {
         let discovered = discover(root)?;
         let mut result = Self {
@@ -210,6 +216,9 @@ impl ImportResolver {
             type_only_references: BTreeMap::new(),
             declarations: BTreeMap::new(),
             imports: vec![],
+            written_sources: Default::default(),
+            failed_sources: Default::default(),
+            relative_files: vec![],
             references: vec![],
             diagnostics: discovered.diagnostics,
         };
@@ -256,6 +265,9 @@ impl ImportResolver {
             cache.0.retain(|path, _| files.contains_key(path));
         }
         for (file, facts) in &files {
+            if cycles && facts.failed {
+                result.failed_sources.insert(file.clone());
+            }
             result.diagnostics.extend(facts.diagnostics.clone());
             for (start, declaration) in &facts.declaration_sites {
                 result
@@ -281,7 +293,7 @@ impl ImportResolver {
                 result.diagnostics.push(diagnostic(site, &reason));
             }
             for raw in &facts.imports {
-                let mut value_module = None;
+                let mut resolved = ResolvedFiles::default();
                 let resolution = resolve_target(
                     root,
                     &filesystem,
@@ -289,8 +301,51 @@ impl ImportResolver {
                     &files,
                     (file, raw),
                     &unsupported_config,
-                    &mut value_module,
+                    &mut resolved,
                 );
+                let value_module = resolved.value;
+                let mut cycle_class = None;
+                if cycles && is_relative(&raw.specifier) {
+                    // Under extends/rootDirs the compiler may redirect an import.
+                    // Record *only* the physical pairing of two in-scope files.
+                    let written = matches!(
+                        resolution,
+                        Resolution::Unresolved {
+                            reason: UnresolvedReason::UnsupportedConfig
+                        }
+                    );
+                    if written
+                        && unsupported_config.written_sources.contains(file)
+                        && let Some(key) = physical_request(
+                            root,
+                            file,
+                            &raw.specifier,
+                            &unsupported_config,
+                            &files,
+                        )
+                    {
+                        if !raw.unsupported
+                            && !raw.type_only
+                            && let Some(Some((class, false))) =
+                                files[&key].exports.get(&raw.exported)
+                            && class.kind == NodeKind::Class
+                        {
+                            cycle_class = Some(class.id.clone());
+                        }
+                        resolved.path = Some(key);
+                    }
+                    result.relative_files.push(crate::cycles::FileRequest {
+                        written,
+                        file: file.clone(),
+                        line: raw.request_line,
+                        spec: raw.specifier.clone(),
+                        type_only: raw.type_only,
+                        target: resolved.path.ok_or_else(|| match &resolution {
+                            Resolution::Unresolved { reason } => format!("{reason:?}"),
+                            _ => "unverified file target".into(),
+                        }),
+                    });
+                }
                 let type_only = raw.type_only
                     || matches!(
                         &resolution,
@@ -354,6 +409,7 @@ impl ImportResolver {
                         consumer_id: reference.consumer.clone(),
                         import: finding.clone(),
                         source_class: source_class.clone(),
+                        cycle_class: cycle_class.clone(),
                         written_module: written_module.clone(),
                         written_syntax,
                         value_module: value_module.clone(),
@@ -371,6 +427,9 @@ impl ImportResolver {
                 }
                 result.imports.push(finding);
             }
+        }
+        if cycles {
+            result.written_sources = unsupported_config.written_sources;
         }
         result
             .references
@@ -458,6 +517,7 @@ fn diagnostic(site: &SourceSite, reason: &UnresolvedReason) -> Diagnostic {
 }
 #[derive(Clone)]
 struct RawImport {
+    request_line: u64,
     site: SourceSite,
     specifier: String,
     exported: String,
@@ -706,6 +766,7 @@ fn parse_file(file: &str, source: &str) -> FileFacts {
             ImportImportName::NamespaceObject => ("*".into(), true),
         };
         facts.imports.push(RawImport {
+            request_line: lines.at(entry.module_request.span.start),
             site: SourceSite::new(file, &lines, entry.local_name.span),
             specifier: entry.module_request.name.to_string(),
             exported,
@@ -773,6 +834,7 @@ fn parse_file(file: &str, source: &str) -> FileFacts {
                     .any(|entry| entry.module_request.span == occurrence.span)
             {
                 facts.imports.push(RawImport {
+                    request_line: lines.at(occurrence.span.start),
                     site: SourceSite::new(file, &lines, occurrence.span),
                     specifier: request.to_string(),
                     exported: String::new(),
@@ -813,6 +875,59 @@ fn is_external_specifier(specifier: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, ':' | '\\' | '?' | '%'))
         && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
+// Only called after checked_request and with an unsupported compiler config.
+// No alias or package lookup. Require a unique canonical match inside both
+// the discovered set and the project scope. Never feed this to resolve_target.
+fn physical_request(
+    root: &RepositoryRoot,
+    file: &str,
+    spec: &str,
+    config: &ConfigImpact,
+    files: &BTreeMap<String, Arc<FileFacts>>,
+) -> Option<String> {
+    if !spec
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"._-/ ".contains(&c))
+    {
+        return None;
+    }
+    let base = root.path().join(file);
+    let dir = base.parent()?;
+    let mut result = None;
+    let candidates = if spec.ends_with(".ts") || spec.ends_with(".tsx") {
+        vec![spec.to_owned()]
+    } else if let Some(stem) = spec.strip_suffix(".js") {
+        vec![format!("{stem}.ts"), format!("{stem}.tsx")]
+    } else {
+        vec![
+            format!("{spec}.ts"),
+            format!("{spec}.tsx"),
+            format!("{spec}/index.ts"),
+            format!("{spec}/index.tsx"),
+        ]
+    };
+    for candidate in candidates {
+        let p = dir.join(candidate);
+        let canonical = normalized(&p);
+        let key = canonical.strip_prefix(root.path()).ok()?.to_str()?;
+        if let Some(facts) = files.get(key) {
+            if result.is_some()
+                || facts.failed
+                || !config.written_sources.contains(key)
+                || p.canonicalize().ok()? != canonical
+            {
+                return None;
+            }
+            result = Some(key.into());
+        }
+    }
+    result
+}
+#[derive(Default)]
+struct ResolvedFiles {
+    value: Option<String>,
+    path: Option<String>,
+}
 fn resolve_target(
     root: &RepositoryRoot,
     filesystem: &RootFileSystem,
@@ -820,7 +935,7 @@ fn resolve_target(
     files: &BTreeMap<String, Arc<FileFacts>>,
     (file, raw): (&str, &RawImport),
     config: &ConfigImpact,
-    value_module: &mut Option<String>,
+    resolved: &mut ResolvedFiles,
 ) -> Resolution {
     let unresolved = |reason| Resolution::Unresolved { reason };
     if files[file].failed || (raw.local.is_some() && raw.symbol.is_none()) {
@@ -881,6 +996,10 @@ fn resolve_target(
         if target_facts.failed {
             return unresolved(UnresolvedReason::ParseIncomplete);
         }
+        // A resolved file request need not have a named, used binding.
+        if is_relative(&raw.specifier) {
+            resolved.path = Some(target.clone());
+        }
         if raw.unsupported {
             return unresolved(UnresolvedReason::UnsupportedImport);
         }
@@ -893,7 +1012,7 @@ fn resolve_target(
                 export_type_only: *type_only,
             },
             Some(None) => {
-                *value_module = Some(target);
+                resolved.value = Some(target);
                 unresolved(UnresolvedReason::UnsupportedExport)
             }
             None => unresolved(if target_facts.reexports.is_empty() {

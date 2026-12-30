@@ -3229,3 +3229,170 @@ class Api { constructor(private repo:Repository<Row>){} get(){return this.repo.f
         "{text}"
     );
 }
+
+#[test]
+fn cycles_are_separate_and_have_source_witnesses() {
+    use std::{io::Write, process::Stdio};
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(repo.0.join("a.ts"),"import {Module, forwardRef as later, Injectable, Inject} from '@nestjs/common';\nimport {BModule,BService} from\n './b';\n@Module({imports:[later(()=>\n BModule)]}) export class AModule {}\n@Injectable() export class AService {constructor(@Inject(later(()=>BService)) b:BService){}}\nexport function recurse(){return recurse()}\n").unwrap();
+    fs::write(repo.0.join("b.ts"),"import {Module, Injectable} from '@nestjs/common';\nimport {AModule,AService} from './a';\n@Module({imports:[AModule]}) export class BModule {}\n@Injectable() export class BService { constructor(a:AService){} }\n").unwrap();
+    fs::write(repo.0.join("c.ts"),"import './b';\nimport type {BModule} from './b';\nimport './missing';\nimport {Module} from '@nestjs/common';\nimport {AModule} from './a';\nconst forwardRef=(f:any)=>f();\n@Module({imports:[forwardRef(()=>AModule)]}) export class FakeModule {}").unwrap();
+    let result = cli(&["analyze", path, "--cycles"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let g = repo.graph();
+    let layers = g
+        .metadata
+        .source_index
+        .as_ref()
+        .unwrap()
+        .cycles
+        .as_ref()
+        .unwrap();
+    assert_eq!(layers[0].groups, vec![vec![0, 1]]);
+    assert!(
+        layers[0]
+            .links
+            .iter()
+            .any(|e| e.detail == "type import ./b")
+    );
+    assert_eq!(layers[1].links.len(), 2, "{:?}", layers[1]);
+    assert_eq!(layers[2].groups.len(), 1, "{:?}", layers[2]);
+    assert_eq!(layers[3].groups.len(), 1, "{:?}", layers[3]);
+    let render = |view: &str, name: &str| {
+        let r = cli(&["mermaid", path, "--view", view, "--focus", name]);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        String::from_utf8(r.stdout).unwrap()
+    };
+    let modules = render("cycles", "AModule");
+    assert!(
+        modules.contains("forwardRef L5") && modules.contains("direct L3"),
+        "{modules}"
+    );
+    let files = render("cycle-impact", "a.ts -> c.ts");
+    assert!(
+        files.contains("import ./a L5") && files.contains("c.ts:3") && files.contains("UNKNOWN"),
+        "{files}"
+    );
+    assert!(render("cycles", "a.ts").contains("import ./b L3"));
+    assert!(render("cycles", "FakeModule").contains("UNKNOWN no return"));
+    fs::write(repo.0.join("bad.ts"), "const x = (").unwrap();
+    fs::write(
+        repo.0.join("mod.ts"),
+        "export function recurseModule(){return recurseModule()}",
+    )
+    .unwrap();
+    assert!(render("cycles", "recurseModule").contains("1 SCC members"));
+    assert!(render("condensed", "a.ts").contains("SCC 2"));
+    assert!(render("cuts", "a.ts").contains("undirected"));
+    let run = |args: &[&str], input: &[u8]| {
+        let mut proc = Command::new(env!("CARGO_BIN_EXE_codebasecanvas"))
+            .current_dir(&repo.0)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        proc.stdin.take().unwrap().write_all(input).unwrap();
+        let result = proc.wait_with_output().unwrap();
+        assert!(result.status.success());
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    for (question, evidence) in [
+        ("AModuleからの循環依存を教えて", "forwardRef L5"),
+        (
+            "AModuleからBModuleへの変更影響と`forwardRef`の有無",
+            "direct L3",
+        ),
+        ("How does changing `a.ts` affect `c.ts`?", "import ./a L5"),
+        (
+            "`c.ts` への影響を `a.ts` を変更した場合で調べて",
+            "import ./a L5",
+        ),
+    ] {
+        let event =
+            serde_json::json!({"hook_event_name":"UserPromptSubmit","prompt":question,"cwd":path});
+        let hook = run(&["hook", ".", "--auto"], event.to_string().as_bytes());
+        let context = hook["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            context.contains("CodebaseCanvas MCP") && context.contains(evidence),
+            "{context}"
+        );
+    }
+    fs::write(
+        repo.0.join("unbound.ts"),
+        "export class Seen {}\nexport { Missing };",
+    )
+    .unwrap();
+    let impact = run(&["changes", ".", "--cycles"], b"bad.ts\0unbound.ts\0a.ts\0");
+    assert_eq!(
+        impact["unknownFiles"],
+        serde_json::json!(["bad.ts", "unbound.ts"])
+    );
+    assert_eq!(
+        impact["cycleImpact"][0]["affected"][0]["basis"],
+        "static syntax only"
+    );
+    let before = fs::read(repo.output()).unwrap();
+    let mut invalid: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    invalid["metadata"]["sourceIndex"]["cycles"][0]["groups"] = serde_json::json!([]);
+    assert!(SystemGraph::from_json(&invalid.to_string()).is_err());
+    fs::write(repo.0.join("b.ts"), "export class BModule {}").unwrap();
+    let diff = run(&["cycle-diff", "."], &before);
+    assert_eq!(
+        diff["layers"][0]["noLongerObserved"]["groups"][0]["size"],
+        2
+    );
+}
+
+#[test]
+fn cycles_in_an_inherited_project_show_only_written_matches() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"extends":"./unavailable.json","include":["src/**/*.ts"]}"#,
+    )
+    .unwrap();
+    fs::create_dir(repo.0.join("src")).unwrap();
+    fs::write(repo.0.join("outside.ts"),"import {Module,forwardRef} from '@nestjs/common'; @Module({imports:[forwardRef(()=>YModule)]}) class XModule{}; @Module({imports:[XModule]}) class YModule{}").unwrap();
+    for (a, b, expr) in [("A", "B", "forwardRef(()=>BModule)"), ("B", "A", "AModule")] {
+        fs::write(repo.0.join(format!("src/{a}.module.ts")),format!("import {{Module,forwardRef}} from '@nestjs/common';\nimport {{{b}Module}} from './{b}.module';\n@Module({{imports:[{expr}]}}) export class {a}Module {{}}")).unwrap();
+    }
+    let result = cli(&["analyze", path, "--cycles"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let g = repo.graph();
+    let layers = g
+        .metadata
+        .source_index
+        .as_ref()
+        .unwrap()
+        .cycles
+        .as_ref()
+        .unwrap();
+    for l in &layers[..2] {
+        assert_eq!(l.groups.len(), 1, "{l:?}");
+        assert!(l.links.iter().all(|e| e.detail.starts_with("written ")));
+        assert!(l.basis().starts_with("candidate"));
+        assert!(
+            l.gaps
+                .iter()
+                .any(|g| g.reason.contains("UnsupportedConfig"))
+        );
+    }
+    assert!(
+        g.edges
+            .iter()
+            .all(|e| e.kind != codebasecanvas_analyzer::EdgeKind::DependsOn)
+    );
+}

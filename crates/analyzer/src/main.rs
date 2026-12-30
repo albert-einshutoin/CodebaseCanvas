@@ -46,7 +46,11 @@ fn main() -> ExitCode {
             if command == "mcp" {
                 return mcp::serve(pipeline::Session::open(root)?).map_err(|e| e.to_string());
             }
-            let mode = if command == "changes" {
+            let mode = if command == "cycle-diff"
+                || (command == "changes" && arguments.get_flag("cycles"))
+            {
+                pipeline::Index::Cycles
+            } else if command == "changes" {
                 if arguments.get_flag("trace") {
                     pipeline::Index::Trace
                 } else {
@@ -61,8 +65,11 @@ fn main() -> ExitCode {
                 )
             };
             let snapshot = pipeline::snapshot_indexed(&root, &pipeline::utc_now()?, mode)?;
+            if command == "cycle-diff" {
+                return impact::diff(&snapshot.analysis.graph);
+            }
             if command == "changes" {
-                return impact::changed(&snapshot.analysis.graph);
+                return impact::changed(&snapshot);
             }
             let diagram = mermaid::render(
                 &snapshot,
@@ -91,7 +98,9 @@ fn main() -> ExitCode {
         Ok(pipeline::snapshot_indexed(
             root,
             &analyzed_at,
-            if arguments.get_flag("trace") {
+            if arguments.get_flag("cycles") {
+                pipeline::Index::Cycles
+            } else if arguments.get_flag("trace") {
                 pipeline::Index::Trace
             } else if arguments.get_flag("catalog") {
                 pipeline::Index::Catalog
