@@ -96,25 +96,8 @@ pub struct DiscoveredRepository {
 }
 
 pub fn discover(root: &RepositoryRoot) -> Result<DiscoveredRepository, String> {
-    let mut files = Vec::new();
-    let mut diagnostics = Vec::new();
-    let mut visited = HashSet::new();
-    let root_path = root.path().to_path_buf();
-    visited.insert(root_path.clone());
-    walk(
-        root,
-        &root_path,
-        Path::new(""),
-        &mut visited,
-        &mut files,
-        &mut diagnostics,
-        FileKind::TypeScript,
-    )?;
-    files.sort();
-    files.dedup();
-
     let tsconfig = discover_tsconfig(root)?;
-
+    let (files, diagnostics) = discover_typescript(root, None)?;
     Ok(DiscoveredRepository {
         root: root.clone(),
         files,
@@ -123,12 +106,21 @@ pub fn discover(root: &RepositoryRoot) -> Result<DiscoveredRepository, String> {
     })
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum FileKind {
-    TypeScript,
+#[derive(Clone, Copy)]
+enum FileKind<'a> {
+    TypeScript {
+        nested_build: Option<&'a dyn Fn(&str) -> bool>,
+    },
     Prisma,
     Rails,
     Trace,
+}
+
+pub(crate) fn discover_typescript(
+    root: &RepositoryRoot,
+    nested_build: Option<&dyn Fn(&str) -> bool>,
+) -> Result<(Vec<String>, Vec<Diagnostic>), String> {
+    discover_kind(root, FileKind::TypeScript { nested_build })
 }
 
 /// Schema candidates share the walk, but never enter the TypeScript source list.
@@ -151,7 +143,7 @@ pub(crate) fn discover_trace(
 }
 fn discover_kind(
     root: &RepositoryRoot,
-    kind: FileKind,
+    kind: FileKind<'_>,
 ) -> Result<(Vec<String>, Vec<Diagnostic>), String> {
     let mut files = Vec::new();
     let mut diagnostics = Vec::new();
@@ -177,7 +169,7 @@ fn walk(
     visited: &mut HashSet<PathBuf>,
     files: &mut Vec<String>,
     diagnostics: &mut Vec<Diagnostic>,
-    kind: FileKind,
+    kind: FileKind<'_>,
 ) -> Result<(), String> {
     let mut entries = fs::read_dir(actual)
         .map_err(|_| format!("cannot read repository directory {}", display(logical)))?
@@ -189,7 +181,12 @@ fn walk(
         let child_logical = logical.join(&name);
         name.to_str()
             .ok_or_else(|| format!("repository path is not valid UTF-8 at {}", display(logical)))?;
-        if logical_excluded(&child_logical) {
+        let in_project = match kind {
+            FileKind::TypeScript { nested_build } => nested_build,
+            _ => None,
+        };
+        let allow_build = in_project.is_some();
+        if excluded(&child_logical, allow_build) {
             continue;
         }
         let link = fs::symlink_metadata(entry.path())
@@ -215,7 +212,7 @@ fn walk(
             }
         };
         if !resolved.starts_with(root.path()) {
-            if kind == FileKind::Prisma {
+            if matches!(kind, FileKind::Prisma) {
                 return Err(
                     "Prisma discovery encountered a reference outside the repository".into(),
                 );
@@ -228,7 +225,15 @@ fn walk(
             ));
             continue;
         }
-        if excluded_resolved(root, &resolved) {
+        let canonical = resolved
+            .strip_prefix(root.path())
+            .map_err(|_| "invalid source path")?;
+        // The narrow source exception is never inherited by a symlink alias.
+        if excluded(canonical, allow_build)
+            || (allow_build
+                && (logical_excluded(canonical) || logical_excluded(&child_logical))
+                && (link || canonical != child_logical))
+        {
             if link {
                 diagnostics.push(diagnostic(
                     "DISCOVERY_EXCLUDED_ALIAS",
@@ -241,7 +246,7 @@ fn walk(
         }
         let metadata = fs::metadata(&resolved)
             .map_err(|_| format!("cannot inspect repository path {}", display(&child_logical)))?;
-        if kind == FileKind::Prisma
+        if matches!(kind, FileKind::Prisma)
             && resolved
                 .file_name()
                 .is_some_and(|name| name == "schema.prisma")
@@ -250,6 +255,12 @@ fn walk(
             return Err("Prisma schema candidate is not a regular file".into());
         }
         if metadata.is_dir() {
+            if let Some(eligible) = in_project
+                && logical_excluded(canonical)
+                && !eligible(&relative(canonical)?)
+            {
+                continue;
+            }
             if !visited.insert(resolved.clone()) {
                 diagnostics.push(diagnostic(
                     "DISCOVERY_SYMLINK_LOOP",
@@ -268,7 +279,7 @@ fn walk(
                 diagnostics,
                 kind,
             )?;
-        } else if kind == FileKind::TypeScript
+        } else if matches!(kind, FileKind::TypeScript { .. })
             && metadata.is_file()
             && resolved.ends_with("config/routes.rb")
         {
@@ -284,7 +295,7 @@ fn walk(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| match kind {
-                    FileKind::TypeScript => is_source(name),
+                    FileKind::TypeScript { .. } => is_source(name),
                     FileKind::Prisma => name == "schema.prisma",
                     FileKind::Trace => {
                         name.ends_with(".sql")
@@ -314,7 +325,7 @@ fn walk(
     Ok(())
 }
 
-fn discover_tsconfig(root: &RepositoryRoot) -> Result<Option<String>, String> {
+pub(crate) fn discover_tsconfig(root: &RepositoryRoot) -> Result<Option<String>, String> {
     let path = root.path().join("tsconfig.json");
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -350,7 +361,13 @@ fn is_source(name: &str) -> bool {
 }
 
 pub(crate) fn logical_excluded(path: &Path) -> bool {
-    path.components().any(|component| {
+    excluded(path, false)
+}
+pub(crate) fn excluded(path: &Path, nested_build: bool) -> bool {
+    path.components().enumerate().any(|(i, component)| {
+        if nested_build && i == 2 && path.starts_with("src") && component.as_os_str() == "build" {
+            return false;
+        }
         component
             .as_os_str()
             .to_str()

@@ -441,6 +441,15 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
         } else {
             token.trim_end_matches(['?', ',', '!', '.'])
         };
+        // Scope filters such as .ts / .spec.ts and glob patterns do not
+        // name files. A decorator describes the relation, not another class.
+        if structure.is_some()
+            && (matches!(token, "@Module" | "@Module()" | "@Inject" | "@Injectable")
+                || (token.ends_with(".ts") || token.ends_with(".tsx"))
+                    && ((token.starts_with('.') && !token.contains('/')) || token.contains('*')))
+        {
+            continue;
+        }
         let (prefix, name) = token
             .rsplit_once("::")
             .map_or(("", token), |(prefix, name)| (prefix, name));

@@ -14,10 +14,10 @@ fn safe(s: &str) -> String {
 fn title(scope: Scope) -> &'static str {
     match scope {
         Scope::Files => {
-            "Relative import statements including type-only. L is the module specifier line. Written = physical path only"
+            "Static relative imports incl. type-only and side effects, excluding re-exports. L marks the import string"
         }
         Scope::Modules => {
-            "NestJS Module imports. L is the referenced identifier line. Written = physical path only"
+            "NestJS Module imports - direct and forwardRef. L marks the referenced class identifier"
         }
         Scope::Tokens => "Requested injection tokens. Actual providers UNKNOWN",
         Scope::Calls => "Direct function calls only. Runtime recursion UNKNOWN",
@@ -55,27 +55,25 @@ fn issue(out: &mut String, l: &Layer, root: Option<usize>) {
     }
 }
 
-fn path(out: &mut String, l: &Layer, links: &[&Link]) {
+fn path(out: &mut String, l: &Layer, links: &[&Link], reverse: bool) {
     let mut named = HashSet::new();
-    for (i, e) in links.iter().enumerate() {
-        if i >= MAX_EDGES || named.len() >= MAX_NODES && !named.contains(&e.to) {
+    for i in 0..links.len() {
+        let e = links[if reverse { links.len() - 1 - i } else { i }];
+        let (a, b) = if reverse {
+            (e.to, e.from)
+        } else {
+            (e.from, e.to)
+        };
+        if i >= MAX_EDGES || named.len() >= MAX_NODES && !named.contains(&b) {
             out.push_str("  %% UNKNOWN partial path at display limit\n");
             break;
         }
-        for v in [e.from, e.to] {
+        for v in [a, b] {
             if named.insert(v) {
                 writeln!(out, "  n{v}[\"{}\"]", safe(&l.vertices[v])).unwrap();
             }
         }
-        writeln!(
-            out,
-            "  n{} -->|{} L{}| n{}",
-            e.from,
-            safe(&e.detail),
-            e.line,
-            e.to
-        )
-        .unwrap();
+        writeln!(out, "  n{a} -->|{} L{}| n{b}", safe(&e.detail), e.line).unwrap();
     }
 }
 
@@ -306,7 +304,7 @@ pub(super) fn diagram(g: &SystemGraph, focus: Option<&str>, view: &str) -> Resul
                             .find(|g| g.binary_search(&v).is_ok())
                             .ok_or("Inconsistent cycle index")?;
                         writeln!(out,"  %% {} SCC members. One shortest cycle - {} edges in order. Line in arrow source file",group.len(),links.len()).unwrap();
-                        path(&mut out, l, &links);
+                        path(&mut out, l, &links, false);
                         if group.len() > links.len() {
                             writeln!(
                                 out,
@@ -336,8 +334,8 @@ pub(super) fn diagram(g: &SystemGraph, focus: Option<&str>, view: &str) -> Resul
                         if links.is_empty() {
                             writeln!(out,"  %% UNKNOWN no dependency path from {} to changed {} in indexed syntax",safe(&l.vertices[w]),safe(&l.vertices[v])).unwrap();
                         } else {
-                            writeln!(out,"  %% Changed n{v}. Affected n{w}. One shortest dependency path - {} edges. Arrows point to dependencies. Impact runs in reverse. L in arrow source file",links.len()).unwrap();
-                            path(&mut out, l, &links);
+                            writeln!(out,"  %% Changed n{v}. Affected n{w}. One shortest impact path - {} edges in propagation order. Arrows point to dependents. L in arrow destination file",links.len()).unwrap();
+                            path(&mut out, l, &links, true);
                         }
                     }
                 } else {

@@ -82,7 +82,7 @@ Webで `graph.json` を選び **Dependency cycles** を開きます。調べた�
 
 - `files:` は静的な相対import（型・副作用を含む）、`modules:` はNestJSのModule imports、`tokens:` は要求されたクラス、`calls:` は直接呼び出し、`typed:` は宣言型から得た候補を加えた呼び出しです。再export、動的import、実行時のDIや動的ディスパッチを補完しません。設定継承等で物理的な記述のみ照合できる場合は `written` と表示し、その層の集計全体を候補とします。結合は `UNKNOWN` として理由を残します。
 - 各層で相互到達できる集合と自己ループを列挙します。`cycles` のフォーカスにはリポジトリ相対パスか宣言名を指定します。同名の識別子は `modules:src/a.ts::AModule` のように限定してください。最短閉路の一例と集合の大きさを示します。自己再帰や相互再帰を障害とは判定しません。`condensed` は各集合を1頂点にまとめた有向非巡回グラフです。
-- `cycle-impact` は変更元を先に、調べたい依存元を後に指定します。矢印は参照先を指し、影響は逆に伝わります。`L` は矢印の始点にある記述の行です。相対importでは文字列、Moduleでは参照した識別子を指します。一つだけ指定すると到達できる依存元を最短距離順に表示します。図は24頂点、32辺、16 KBまでで、打ち切りを明記します。
+- `cycle-impact` は変更元を先に、調べたい依存元を後に指定します。この2点間の影響図は変更元から依存元に向かう順で、`L` は矢印の終点にある記述の行です。循環図は参照先に向かう順で、`L` は始点にある記述の行です。相対importでは文字列、Moduleでは参照した識別子を指します。一つだけ指定すると到達できる依存元を最短距離順に表示します。図は24頂点、32辺、16 KBまでで、打ち切りを明記します。
 - `changes --cycles` は通常の出力に層ごとの全深度の最短距離と所属グループを追加します（表示は各256件まで）。`cycle-diff` は比較元コミットの別作業コピーで同じCLIの `analyze --cycles` を実行して保存したJSON（64 MiBまで）を標準入力から読み、現在のソースと比較します。`added` と `noLongerObserved` はメンバー集合の差です。名前変更・分割や解析漏れでも変化するため、未観測は解消の証明になりません。
 - MCP `dependency_diagram` の `view` と `focus` も同じ指定です。自動フックの有効時は「AuthModule の循環依存は？」「`src/db.ts` を変更した場合の `src/api.ts` への影響は？」等で結果を添えます。質問からの方向の推定に誤りがあれば明示的に指定してください。解析範囲外や経路を検出できない場合は `UNKNOWN` として扱います。
 
@@ -270,7 +270,7 @@ Recognizer は `codebasecanvas_analyzer::GraphBuilder` に findings を追加し
 `typescript::extract_file` は Oxc で named class/interface/method と `contains` edge を抽出し、宣言の lexical scope・export metadata・AST evidence を保持します。anonymous class、computed method name、parse failureは推測でnode化せず、限定されたDiagnosticとして返します。
 `web:e2e` は現checkoutのRust解析結果をproduction File入力へ渡し、Cloudflare plugin preview上のCanvas・Clipboard・拒否境界・SPA reloadをChromiumで確認します。
 
-Issue #6 の discovery API (`codebasecanvas_analyzer::discovery::discover`) は、選択した root を canonicalize し、`.ts`/`.tsx`（`.d.ts`を除く）を root 相対 `/` 区切りで決定論的に列挙します。`.git`、`.codebasecanvas`、`node_modules`、`dist`、`build`、`coverage`、`.next`、generated directory は除外し、root 外・loop・除外先への symlink alias は取り込みません。`tsconfig.json` は root 直下だけ検出します。Resolver と Prisma はこの共有境界を用います。
+Issue #6 の discovery API (`codebasecanvas_analyzer::discovery::discover`) は、選択した root を canonicalize し、`.ts`/`.tsx`（`.d.ts`を除く）を root 相対 `/` 区切りで決定論的に列挙します。`.git`、`.codebasecanvas`、`node_modules`、`dist`、`build`、`coverage`、`.next`、generated directory は除外し、root 外・loop・除外先への symlink alias は取り込みません。`tsconfig.json` は root 直下だけ検出します。Resolver と Prisma はこの共有境界を用います。循環調査（`--cycles` と対応するMCPビュー）だけは `src/サブディレクトリ/build` 以下のTS/TSXも調べます。ルートのtsconfigが出力先をsrc以外の別の直下ディレクトリに明記し、継承・プロジェクト参照・仮想ルートがなく、対象ソースの所属と実パスを確認できる場合に限定します。`build` 直下や `src/build`、別プロジェクト、symlink経由は除外します。
 
 ## 構成と後続作業
 

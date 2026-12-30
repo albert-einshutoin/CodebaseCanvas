@@ -3305,6 +3305,18 @@ fn cycles_are_separate_and_have_source_witnesses() {
     for (question, evidence) in [
         ("AModuleからの循環依存を教えて", "forwardRef L5"),
         (
+            "Use .ts, ignore *.spec.ts, .test.ts and .d.ts. Which @Module imports form a cycle from AModule?",
+            "forwardRef L5",
+        ),
+        (
+            "Affect b.ts by changing a.ts. Ignore .tsx and .spec.ts.",
+            "import ./a L2",
+        ),
+        (
+            "@Module の imports で AModule の循環依存を教えて",
+            "forwardRef L5",
+        ),
+        (
             "AModuleからBModuleへの変更影響と`forwardRef`の有無",
             "direct L3",
         ),
@@ -3395,4 +3407,110 @@ fn cycles_in_an_inherited_project_show_only_written_matches() {
             .iter()
             .all(|e| e.kind != codebasecanvas_analyzer::EdgeKind::DependsOn)
     );
+}
+
+#[test]
+fn cycles_distinguish_nested_source_from_build_artifacts() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    for dir in [
+        "build",
+        "src/build",
+        "src/domain/build",
+        "src/domain/build/generated",
+        "src/domain/cache/build",
+        "src/other/build",
+        "src/nested/build",
+    ] {
+        fs::create_dir_all(repo.0.join(dir)).unwrap();
+        fs::write(repo.0.join(dir).join("file.ts"), "import '../entry';").unwrap();
+    }
+    fs::write(repo.0.join("src/nested/tsconfig.json"), "{}").unwrap();
+    fs::write(repo.0.join("src/domain/entry.ts"), "import './build/file';").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(repo.0.join("build"), repo.0.join("src/domain/build/link")).unwrap();
+    #[cfg(unix)]
+    {
+        // A visit to an excluded directory would report a broken symlink.
+        for name in [
+            "src/nested/build",
+            "src/other/build",
+            "src/domain/cache/build",
+        ] {
+            std::os::unix::fs::symlink("missing", repo.0.join(name).join("unused.ts")).unwrap();
+        }
+    }
+    let config = repo.0.join("tsconfig.json");
+    let cycle = || {
+        let result = cli(&["analyze", path, "--cycles"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let graph = repo.graph();
+        assert!(
+            !graph
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "DISCOVERY_UNRESOLVED_SYMLINK")
+        );
+        graph
+            .metadata
+            .source_index
+            .unwrap()
+            .cycles
+            .unwrap()
+            .remove(0)
+    };
+    for settings in [
+        r#"{}"#,
+        r#"{"compilerOptions":{"outDir":"src/domain/build"}}"#,
+        r#"{"extends":"./unknown","compilerOptions":{"outDir":"dist"}}"#,
+    ] {
+        fs::write(&config, settings).unwrap();
+        assert!(cycle().groups.is_empty());
+    }
+    fs::write(
+        &config,
+        r#"{"compilerOptions":{"outDir":"./dist"},"exclude":["src/other"]}"#,
+    )
+    .unwrap();
+    assert!(repo.run().status.success());
+    assert!(
+        repo.graph()
+            .metadata
+            .source_index
+            .unwrap()
+            .files
+            .iter()
+            .all(|f| !f.file.contains("build/"))
+    );
+    let files = cycle();
+    assert_eq!(
+        files.vertices,
+        vec!["src/domain/build/file.ts", "src/domain/entry.ts"]
+    );
+    assert_eq!(files.groups, vec![vec![0, 1]]);
+    fs::create_dir(repo.0.join("src/domain/build/sub")).unwrap();
+    fs::write(
+        repo.0.join("src/domain/build/sub/only.ts"),
+        "export const v=1;",
+    )
+    .unwrap();
+    for pattern in [
+        "src/domain/build/sub/**/*.ts",
+        "src/domain/build/sub/only.ts",
+    ] {
+        fs::write(
+            &config,
+            serde_json::json!({"compilerOptions":{"outDir":"dist"},"include":[pattern]})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            cycle().vertices,
+            vec!["src/domain/build/sub/only.ts", "src/domain/entry.ts"]
+        );
+    }
 }
