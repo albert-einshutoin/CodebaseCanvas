@@ -116,10 +116,10 @@ pub struct ReferenceFinding {
     import: ImportFinding,
     /// Declaration-only evidence. Does not establish a module or a runtime binding.
     pub(crate) source_class: Option<String>,
-    // Exact in-tree spelling under an unsupported inherited config. Only
-    // for UNKNOWN trace notes, never evidence of resolved module identity.
+    // Exact in-tree spelling under an unsupported config. Only for
+    // UNKNOWN trace notes, never evidence of resolved module identity.
     pub(crate) written_module: Option<String>,
-    pub(crate) inherited_syntax: bool,
+    pub(crate) written_syntax: bool,
     // Resolved module with a real, directly exported value outside graph node kinds.
     // The trace recognizer still checks that this export is a function declaration.
     pub(crate) value_module: Option<String>,
@@ -317,7 +317,7 @@ impl ImportResolver {
                     } => unsupported_config.source_class(root, &files, file, raw),
                     _ => None,
                 };
-                let inherited_syntax = unsupported_config.written_sources.contains(file)
+                let written_syntax = unsupported_config.written_sources.contains(file)
                     && !raw.unsupported
                     && !finding.type_only
                     && matches!(
@@ -326,7 +326,7 @@ impl ImportResolver {
                             reason: UnresolvedReason::UnsupportedConfig
                         }
                     );
-                let written_module = if inherited_syntax && is_relative(&raw.specifier) {
+                let written_module = if written_syntax && is_relative(&raw.specifier) {
                     unsupported_config
                         .source_file(root, &files, file, raw, true)
                         .filter(|key| unsupported_config.written_sources.contains(key))
@@ -355,7 +355,7 @@ impl ImportResolver {
                         import: finding.clone(),
                         source_class: source_class.clone(),
                         written_module: written_module.clone(),
-                        inherited_syntax,
+                        written_syntax,
                         value_module: value_module.clone(),
                         written_nest,
                     });
@@ -1127,10 +1127,12 @@ impl ConfigImpact {
         } else {
             return None;
         };
-        if !spec
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"./_-".contains(&c))
-        {
+        // Spaces in relative trace paths are significant. The unmodified
+        // spelling still has to match a canonical, indexed file below.
+        let allow_space = trace && is_relative(spec);
+        if !spec.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || b"./_-".contains(&c) || (allow_space && c == b' ')
+        }) {
             return None;
         }
         // The trace may also cite literal Nest stems under extends. Keep
@@ -1498,6 +1500,12 @@ fn check_config(
     }
     let options_violation = candidates.iter().any(|p| filesystem.candidate(p).is_err());
     let violation = reference_violation || options_violation;
+    if options_violation && !relative {
+        // Out-of-scope paths/baseUrl prevent package resolution. Only
+        // cite the literal package syntax in eligible project sources.
+        // No alias target is opened and no external symbol is certified.
+        impact.written_sources = project_sources(root, &raw, sources);
+    }
     // A solution can delegate files under this root to another tsconfig
     // with its own aliases. Accept only disjoint project roots here.
     let separate_projects = config.references.iter().all(|r| {

@@ -302,7 +302,7 @@ impl Collector<'_> {
             .at_reference(self.file, id.span.start)
             .is_some_and(|r| {
                 let imp = self.resolver.import_for(r);
-                r.inherited_syntax && imp.specifier == module && imp.exported_name == name
+                r.written_syntax && imp.specifier == module && imp.exported_name == name
             })
     }
     fn origin(&self, id: &IdentifierReference<'_>, module: &str, name: &str) -> bool {

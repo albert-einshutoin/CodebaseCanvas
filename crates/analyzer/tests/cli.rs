@@ -3125,3 +3125,107 @@ class Api {{
             && f.note.contains("receiver omitted at display limit")));
     }
 }
+
+#[test]
+fn trace_out_of_scope_paths_keep_only_written_orm_evidence() {
+    use codebasecanvas_analyzer::trace::{Kind, reach};
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(repo.0.join("schema.prisma"), "model Row {\n id Int\n}\n").unwrap();
+    fs::write(
+        repo.0.join("db.ts"),
+        "import {PrismaClient} from '@prisma/client'; export class Store extends PrismaClient {}",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("api.ts"),
+        r#"import {Store} from './db';
+class Api {
+ constructor(private db:Store){}
+ load(){ return this.db.row.findUnique({where:{id:1}}) }
+}"#,
+    )
+    .unwrap();
+    for paths in [
+        r#"{"lib/*":["../lib/*"]}"#,
+        r#"{"@prisma/client":["./node_modules/.prisma/client"]}"#,
+    ] {
+        fs::write(
+            repo.0.join("tsconfig.json"),
+            format!(r#"{{"compilerOptions":{{"baseUrl":".","paths":{paths}}}}}"#),
+        )
+        .unwrap();
+        let result = cli(&["mermaid", path, "--view", "direct", "--focus", "Row.id"]);
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            result.status.success()
+                && text.contains("TS_IMPORT_BOUNDARYVIOLATION")
+                && text.contains("Api.load api.ts:4")
+                && text.contains("WRITTEN n1 L4 key this.db.row.findUnique L4 where")
+                && text.contains("UNKNOWN import binding")
+                && !text.contains("-->")
+                && !text.contains("-.->"),
+            "{text}"
+        );
+    }
+    assert!(cli(&["analyze", path, "--trace"]).status.success());
+    let facts = repo.graph().metadata.source_index.unwrap().trace.unwrap();
+    assert!(!facts.iter().any(|f| f.kind == Kind::Filter));
+    assert!(
+        !reach(&facts, &["schema.prisma::Row.id"].into(), true, true)
+            .0
+            .contains("api.ts::Api.load")
+    );
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"exclude":["db.ts"],"compilerOptions":{"paths":{"other":["../lib"]}}}"#,
+    )
+    .unwrap();
+    let result = cli(&["mermaid", path, "--view", "direct", "--focus", "Row.id"]);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        result.status.success()
+            && text.contains("unverified Prisma client origin")
+            && !text.contains("WRITTEN"),
+        "{text}"
+    );
+}
+
+#[test]
+fn trace_relative_import_keeps_significant_spaces_in_directory_names() {
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"extends":"../missing.json"}"#,
+    )
+    .unwrap();
+    for dir in ["db", "db "] {
+        fs::create_dir(repo.0.join(dir)).unwrap();
+        fs::write(
+            repo.0.join(dir).join("row.entity.ts"),
+            "import {Column} from 'typeorm'; export class Row { @Column() id:number }",
+        )
+        .unwrap();
+    }
+    fs::write(repo.0.join("api.ts"),r#"import {Repository} from 'typeorm';
+import {Row} from './db /row.entity';
+class Api { constructor(private repo:Repository<Row>){} get(){return this.repo.findOneBy({id:1})} }"#).unwrap();
+    let result = cli(&[
+        "mermaid",
+        repo.0.to_str().unwrap(),
+        "--view",
+        "direct",
+        "--focus",
+        "Api.get",
+    ]);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        result.status.success()
+            && text.contains("Row.id db /row.entity.ts:1")
+            && !text.contains("db/row.entity.ts")
+            && text.contains("WRITTEN")
+            && text.contains("UNKNOWN import binding")
+            && !text.contains("-->"),
+        "{text}"
+    );
+}
