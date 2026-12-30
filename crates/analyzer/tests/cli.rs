@@ -3514,3 +3514,54 @@ fn cycles_distinguish_nested_source_from_build_artifacts() {
         );
     }
 }
+
+#[test]
+fn cycles_node_extensions_retain_literals_without_promoting_bindings() {
+    let repo = Repo::new();
+    let path = repo.0.to_str().unwrap();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"compilerOptions":{"moduleResolution":"NodeNext"},"exclude":["other"]}"#,
+    )
+    .unwrap();
+    fs::create_dir(repo.0.join("other")).unwrap();
+    fs::write(repo.0.join("other/b.ts"), "export class BModule {}").unwrap();
+    fs::write(repo.0.join("a.ts"),"import {Module} from '@nestjs/common';\nimport {BModule} from './b.js';\nimport './other/b.js';\n@Module({imports:[BModule]}) export class AModule {}").unwrap();
+    fs::write(repo.0.join("b.ts"),"import {Module,forwardRef} from '@nestjs/common';\nimport {AModule} from './a.js';\n@Module({imports:[forwardRef(()=>AModule)]}) export class BModule {}").unwrap();
+    let layers = || {
+        let result = cli(&["analyze", path, "--cycles"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let graph = repo.graph();
+        assert!(
+            graph
+                .edges
+                .iter()
+                .all(|e| e.kind != codebasecanvas_analyzer::EdgeKind::DependsOn)
+        );
+        graph.metadata.source_index.unwrap().cycles.unwrap()
+    };
+    let data = layers();
+    assert_eq!(data[0].links.len(), 2);
+    assert_eq!(data[0].links[0].detail, "written import ./b.js");
+    for layer in &data[..2] {
+        assert_eq!(layer.groups.len(), 1);
+        assert!(layer.basis().starts_with("candidate"));
+    }
+    for ambiguous in ["b.js", "b.d.ts", "b.tsx"] {
+        let candidate = repo.0.join(ambiguous);
+        fs::write(&candidate, "export class BModule {}").unwrap();
+        assert!(layers()[..2].iter().all(|l| l.groups.is_empty()));
+        fs::remove_file(candidate).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        fs::rename(repo.0.join("b.ts"), repo.0.join("b.tsx")).unwrap();
+        fs::write(repo.0.join("alias.ts"), "export class BModule {}").unwrap();
+        std::os::unix::fs::symlink("alias.ts", repo.0.join("b.ts")).unwrap();
+        assert!(layers()[..2].iter().all(|l| l.groups.is_empty()));
+    }
+}

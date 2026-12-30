@@ -397,14 +397,16 @@ impl Collector<'_> {
                             .filter(|(_, k)| *k == NodeKind::Class)
                             .map(|(key, _)| key.clone())
                     });
+                let tentative = direct.is_none();
                 if let Some(token) = direct.or(observed) {
                     finding.syntax.push((
                         token,
                         line_at(self.source, id.span.start),
-                        if inner.is_some() {
-                            "forwardRef"
-                        } else {
-                            "direct"
+                        match (tentative, inner.is_some()) {
+                            (true, true) => "written forwardRef",
+                            (true, false) => "written direct",
+                            (false, true) => "forwardRef",
+                            (false, false) => "direct",
                         },
                     ));
                 }

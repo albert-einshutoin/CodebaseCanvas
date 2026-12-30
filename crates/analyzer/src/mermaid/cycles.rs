@@ -56,6 +56,9 @@ fn issue(out: &mut String, l: &Layer, root: Option<usize>) {
 }
 
 fn path(out: &mut String, l: &Layer, links: &[&Link], reverse: bool) {
+    if matches!(l.scope, Scope::Files | Scope::Modules) {
+        out.push_str("  %% Node = project path or path::class. Arrow = source spelling and citation. Steps below follow traversal order.\n");
+    }
     let mut named = HashSet::new();
     for i in 0..links.len() {
         let e = links[if reverse { links.len() - 1 - i } else { i }];
@@ -74,6 +77,17 @@ fn path(out: &mut String, l: &Layer, links: &[&Link], reverse: bool) {
             }
         }
         writeln!(out, "  n{a} -->|{} L{}| n{b}", safe(&e.detail), e.line).unwrap();
+        if matches!(l.scope, Scope::Files | Scope::Modules) {
+            writeln!(
+                out,
+                "  %% Step {} reaches {} - cited at {}:{}",
+                i + 1,
+                safe(&l.vertices[b]),
+                safe(file(&l.vertices[e.from])),
+                e.line
+            )
+            .unwrap();
+        }
     }
 }
 
@@ -267,6 +281,9 @@ pub(super) fn diagram(g: &SystemGraph, focus: Option<&str>, view: &str) -> Resul
             Some(select(root)?)
         };
         writeln!(out, "  %% Basis - {}", l.basis()).unwrap();
+        if l.links.iter().any(|e| e.detail.starts_with("written ")) {
+            out.push_str("  %% Written steps cite actual source syntax and unique physical file matches. The candidate qualification concerns bindings.\n");
+        }
         issue(&mut out, l, v);
         match view {
             "condensed" => collapsed(&mut out, l, v),

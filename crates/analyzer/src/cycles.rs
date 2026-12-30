@@ -414,7 +414,11 @@ pub(crate) fn attach(
                                 gap(
                                     &r.file,
                                     r.line,
-                                    "UnsupportedConfig - physical file only, compiler target unknown",
+                                    if r.spec.ends_with(".js") {
+                                        "JS specifier paired to physical TypeScript source - runtime target unknown"
+                                    } else {
+                                        "UnsupportedConfig - physical file only, compiler target unknown"
+                                    },
                                 );
                             }
                             requests.push((
@@ -481,7 +485,9 @@ pub(crate) fn attach(
                         if let Some(b) = keys.get(target.as_str())
                             && names.contains(b.as_str())
                         {
-                            let prefix = if physical || written.contains(target.as_str()) {
+                            let prefix = if !detail.starts_with("written ")
+                                && (physical || written.contains(target.as_str()))
+                            {
                                 "written "
                             } else {
                                 ""

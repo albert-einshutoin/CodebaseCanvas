@@ -239,6 +239,11 @@ impl ImportResolver {
             root: root.clone(),
             denied: Arc::new(AtomicBool::new(false)),
         };
+        let js_sources = config
+            .as_ref()
+            .filter(|c| cycles && c.node_extensions(root))
+            .map(|c| project_sources(root, &c.raw, &sources))
+            .unwrap_or_default();
         let unsupported_config =
             check_config(root, &filesystem, config, &sources, &mut result.diagnostics)?;
         let module_resolver = ResolverGeneric::new_with_file_system(
@@ -316,21 +321,30 @@ impl ImportResolver {
                 if cycles && is_relative(&raw.specifier) {
                     // Under extends/rootDirs the compiler may redirect an import.
                     // Record *only* the physical pairing of two in-scope files.
-                    let written = matches!(
-                        resolution,
-                        Resolution::Unresolved {
-                            reason: UnresolvedReason::UnsupportedConfig
-                        }
-                    );
+                    let substitution = raw.specifier.ends_with(".js")
+                        && js_sources.contains(file)
+                        && matches!(
+                            resolution,
+                            Resolution::Unresolved {
+                                reason: UnresolvedReason::MissingModule
+                            }
+                        );
+                    let written = substitution
+                        || matches!(
+                            resolution,
+                            Resolution::Unresolved {
+                                reason: UnresolvedReason::UnsupportedConfig
+                            }
+                        );
+                    let scope = if substitution {
+                        &js_sources
+                    } else {
+                        &unsupported_config.written_sources
+                    };
                     if written
-                        && unsupported_config.written_sources.contains(file)
-                        && let Some(key) = physical_request(
-                            root,
-                            file,
-                            &raw.specifier,
-                            &unsupported_config,
-                            &files,
-                        )
+                        && scope.contains(file)
+                        && let Some(key) =
+                            physical_request(root, file, &raw.specifier, scope, &files)
                     {
                         if !raw.unsupported
                             && !raw.type_only
@@ -904,14 +918,15 @@ fn is_external_specifier(specifier: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, ':' | '\\' | '?' | '%'))
         && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
-// Only called after checked_request and with an unsupported compiler config.
+// Only after checked_request, for written matches with unsupported settings
+// or a missing .js in a TypeScript project using Node extension substitution.
 // No alias or package lookup. Require a unique canonical match inside both
 // the discovered set and the project scope. Never feed this to resolve_target.
 fn physical_request(
     root: &RepositoryRoot,
     file: &str,
     spec: &str,
-    config: &ConfigImpact,
+    scope: &std::collections::BTreeSet<String>,
     files: &BTreeMap<String, Arc<FileFacts>>,
 ) -> Option<String> {
     if !spec
@@ -922,10 +937,29 @@ fn physical_request(
     }
     let base = root.path().join(file);
     let dir = base.parent()?;
+    // Do not probe a path that can change meaning across a symlink/..
+    // pair. Only initial parent components may move up the source tree.
+    if spec
+        .split('/')
+        .skip_while(|s| matches!(*s, "." | ".."))
+        .any(|s| matches!(s, "" | "." | ".."))
+    {
+        return None;
+    }
     let mut result = None;
     let candidates = if spec.ends_with(".ts") || spec.ends_with(".tsx") {
         vec![spec.to_owned()]
     } else if let Some(stem) = spec.strip_suffix(".js") {
+        // No physical pairing in the presence of a JS file, declaration,
+        // symlink or ambiguous filesystem outcome.
+        if stem.ends_with(".d")
+            || [spec, &format!("{stem}.d.ts")].iter().any(|p| {
+                !fs::symlink_metadata(normalized(&dir.join(p)))
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            })
+        {
+            return None;
+        }
         vec![format!("{stem}.ts"), format!("{stem}.tsx")]
     } else {
         vec![
@@ -939,10 +973,19 @@ fn physical_request(
         let p = dir.join(candidate);
         let canonical = normalized(&p);
         let key = canonical.strip_prefix(root.path()).ok()?.to_str()?;
+        if spec.ends_with(".js") {
+            // Discovery canonicalizes aliases. A competing unindexed path
+            // must not silently disappear when checking the other extension.
+            match fs::symlink_metadata(&canonical) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Ok(meta) if meta.is_file() && files.contains_key(key) => {}
+                _ => return None,
+            }
+        }
         if let Some(facts) = files.get(key) {
             if result.is_some()
                 || facts.failed
-                || !config.written_sources.contains(key)
+                || !scope.contains(key)
                 || p.canonicalize().ok()? != canonical
             {
                 return None;
@@ -1554,6 +1597,21 @@ struct ProjectConfig {
     raw: serde_json::Value,
 }
 impl ProjectConfig {
+    fn node_extensions(&self, root: &RepositoryRoot) -> bool {
+        let opts = &self.raw["compilerOptions"];
+        self.path == root.path().join("tsconfig.json")
+            && self.raw.get("extends").is_none()
+            && self.raw.get("references").is_none()
+            && opts.get("moduleSuffixes").is_none()
+            && opts.get("rootDirs").is_none()
+            && opts
+                .get("moduleResolution")
+                .or_else(|| opts.get("module"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| {
+                    s.eq_ignore_ascii_case("NodeNext") || s.eq_ignore_ascii_case("Node16")
+                })
+    }
     // A nested domain called build can be source when compiler output has
     // an explicit, separate location. Ambiguous settings keep exclusions.
     fn allows_nested_build(&self, root: &RepositoryRoot) -> bool {
