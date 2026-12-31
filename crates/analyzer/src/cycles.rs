@@ -200,7 +200,7 @@ impl Layer {
     // Every aggregate derived from a mixed layer is a candidate. A shortest
     // path can omit the very edge that made its component provisional.
     pub fn basis(&self) -> &'static str {
-        if self.links.iter().any(|e| e.detail.starts_with("written ")) {
+        if self.has_written() {
             "candidate - includes written physical matches, compiler binding UNKNOWN"
         } else if self.scope == Scope::TypedCalls {
             "candidate - declared receiver types, runtime dispatch UNKNOWN"
@@ -209,6 +209,10 @@ impl Layer {
         } else {
             "static syntax only"
         }
+    }
+
+    pub fn has_written(&self) -> bool {
+        self.links.iter().any(|e| e.detail.starts_with("written "))
     }
 
     pub fn vertex(&self, name: &str) -> Result<usize, LookupError> {
@@ -500,9 +504,10 @@ pub(crate) fn attach(
                             ));
                         }
                     }
-                    for d in &m.diagnostics {
+                    for &i in &m.import_diagnostics {
+                        let d = &m.diagnostics[i];
                         let reason = if d.code == "unsupported_module_forward_ref" {
-                            "forwardRef registration unknown - only a verified identifier can form a syntax link"
+                            "forwardRef registration unverified - syntax links only"
                         } else {
                             &d.code
                         };

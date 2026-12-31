@@ -3285,6 +3285,35 @@ fn cycles_are_separate_and_have_source_witnesses() {
     );
     assert!(render("cycles", "a.ts").contains("import ./b L3"));
     assert!(render("cycles", "FakeModule").contains("UNKNOWN no return"));
+    // Only import gaps belong in a module cycle. A provider with the same
+    // diagnostic code and source line must still be visible in the graph.
+    fs::write(repo.0.join("fields.ts"), "import {Module} from '@nestjs/common';\n@Module({providers:[build()]}) export class ProviderModule {}\n@Module({imports:[build()],providers:[build()]}) export class MixedModule {}").unwrap();
+    let result = cli(&["analyze", path, "--cycles"]);
+    assert!(result.status.success());
+    let indexed = repo.graph();
+    assert!(
+        indexed
+            .diagnostics
+            .iter()
+            .any(|d| d.file.as_deref() == Some("fields.ts")
+                && d.line == Some(2)
+                && d.code == "unsupported_module_dynamic")
+    );
+    let gaps = &indexed
+        .metadata
+        .source_index
+        .as_ref()
+        .unwrap()
+        .cycles
+        .as_ref()
+        .unwrap()[1]
+        .gaps;
+    assert!(!gaps.iter().any(|g| g.file == "fields.ts" && g.line == 2));
+    assert!(
+        gaps.iter().any(|g| g.file == "fields.ts"
+            && g.line == 3
+            && g.reason == "unsupported_module_dynamic")
+    );
     fs::write(repo.0.join("bad.ts"), "const x = (").unwrap();
     fs::write(
         repo.0.join("mod.ts"),

@@ -314,11 +314,13 @@ pub(super) fn diagram(
             Some(select(root)?)
         };
         let basis = l.basis();
-        if !compact || basis != "static syntax only" {
+        if compact && l.has_written() {
+            out.push_str("  %% Written = syntax and unique physical match. Layer candidate - compiler binding UNKNOWN\n");
+        } else if !compact || basis != "static syntax only" {
             writeln!(out, "  %% Basis - {basis}").unwrap();
-        }
-        if l.links.iter().any(|e| e.detail.starts_with("written ")) {
-            out.push_str("  %% Written steps cite actual source syntax and unique physical file matches. The candidate qualification concerns bindings.\n");
+            if l.has_written() {
+                out.push_str("  %% Written steps cite actual source syntax and unique physical file matches. The candidate qualification concerns bindings.\n");
+            }
         }
         let end = end.map(select).transpose()?;
         if compact {
