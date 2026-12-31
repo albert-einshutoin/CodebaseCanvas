@@ -423,7 +423,14 @@ fn module_scope(question: &str) -> Result<Option<&'static str>, &'static str> {
     let mut modules = false;
     let mut tokens = false;
     let mut excluded = false;
-    for clause in question
+    // A qualified selector such as token.ts::Store must not vote for DI.
+    let mut prose = question.to_owned();
+    for (word, _) in words(question) {
+        if word.contains("::") {
+            prose = prose.replace(word, " ");
+        }
+    }
+    for clause in prose
         .to_ascii_lowercase()
         .split(['。', '！', '？', '.', '!', '?', '\n', ';', ',', '、'])
     {
@@ -483,9 +490,56 @@ fn module_scope(question: &str) -> Result<Option<&'static str>, &'static str> {
     }
 }
 
+// NestJS does not require a Module suffix. Only consider an unfamiliar
+// identifier in an endpoint position. Quoting alone can mark output data.
+fn named_endpoint(question: &str, name: &str) -> bool {
+    if !name.starts_with(|c: char| c.is_ascii_uppercase())
+        || !oxc_syntax::identifier::is_identifier_name(name)
+    {
+        return false;
+    }
+    question.match_indices(name).any(|(at, _)| {
+        let before = question[..at].trim_end_matches(['`', '\'', '"', '「', '『']);
+        let after = question[at + name.len()..].trim_start_matches(['`', '\'', '"', '」', '』']);
+        if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            || after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return false;
+        }
+        if before.trim_end().ends_with("から") {
+            return true;
+        }
+        let role = before.split_whitespace().next_back().unwrap_or_default();
+        [
+            "changing", "modify", "affect", "affects", "from", "to", "at", "into",
+        ]
+        .iter()
+        .any(|s| role.eq_ignore_ascii_case(s))
+            || [
+                "の変更",
+                "の循環",
+                "から",
+                "まで",
+                "を起点",
+                "を変更",
+                "が変更",
+                "にどう",
+                "への影響",
+            ]
+            .iter()
+            .any(|s| after.trim_start().starts_with(s))
+    })
+}
+
 pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
     let structure = structural_view(question);
     let trace = structure.is_some() || trace_intent(question).is_some();
+    let requested = if structure.is_some() {
+        module_scope(question)
+    } else {
+        Ok(None)
+    };
+    let modules = matches!(requested, Ok(Some("modules:")));
     let mut targets = Vec::new();
     let mut words = words(question).into_iter().peekable();
     let mut pending = None;
@@ -493,7 +547,10 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
         let (token, next) = if structure.is_some()
             && !quoted
             && let Some((a, b)) = word.split_once("から")
-            && (a.ends_with(".ts") || a.ends_with(".tsx") || a.ends_with("Module"))
+            && (a.ends_with(".ts")
+                || a.ends_with(".tsx")
+                || a.ends_with("Module")
+                || modules && named_endpoint(question, a))
             && b.starts_with(|c: char| c.is_ascii_alphanumeric())
         {
             pending = Some((b, false));
@@ -605,10 +662,11 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
                         && symbol.chars().any(|c| c.is_ascii_uppercase())
                         && symbol.starts_with(|c: char| c.is_ascii_lowercase()))
                     && oxc_syntax::identifier::is_identifier_name(symbol));
-            if !trace_target
-                && !symbol
+            if !(trace_target
+                || symbol
                     .split(|c| !oxc_syntax::identifier::is_identifier_part(c))
                     .any(class_name)
+                || modules && named_endpoint(question, symbol))
             {
                 if word.split('.').any(class_name) {
                     return Err("Unknown class boundary. Specify the exact class with --focus.");
@@ -637,8 +695,14 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
             targets.push(candidate);
         }
     }
-    let scope = if structure.is_some() && targets.iter().all(|s| s.ends_with("Module")) {
-        module_scope(question)?
+    let scope = if targets.iter().all(|s| {
+        s.ends_with("Module")
+            || modules
+                && oxc_syntax::identifier::is_identifier_name(
+                    s.rsplit("::").next().unwrap_or_default(),
+                )
+    }) {
+        requested?
     } else {
         None
     };
@@ -658,7 +722,7 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
             .split_once(b)
             .map_or("", |p| p.1)
             .trim_start_matches(['`', '\'', '"', '」', ' ']);
-        let reversed = ["を変更", "が変更", "を変え", "を修正"]
+        let reversed = ["を変更", "が変更", "の変更", "を変え", "を修正"]
             .iter()
             .any(|s| after_b.starts_with(s))
             || [
@@ -757,7 +821,9 @@ fn cycle_detail(question: &str, view: &str) -> crate::mermaid::CycleDetail {
             "各頂点",
             "相互",
             "到達",
-            "だけで",
+            "だけでなく",
+            "だけでは",
+            "だけじゃ",
             "以外",
             "限らず",
             "強連結",

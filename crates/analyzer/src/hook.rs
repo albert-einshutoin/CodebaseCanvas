@@ -202,7 +202,7 @@ fn evidence_context(question: &str, view: &str, diagrams: &[String]) -> String {
     };
     let lower = question.to_ascii_lowercase();
     let output = if matches!(view, "cycles" | "cycle-impact") && lower.contains("json") {
-        "\nFor JSON only, no prose or fences. Quote counts in string fields. Keep integer fields numeric. Unless instructed otherwise, start arrays with [ alone on line one, one item per line, end with ] alone. Check completeness."
+        "\nCheck the requested JSON types silently before answering. String fields require quotes even for counts. Integer fields stay numeric. For JSON only, output exactly one complete value. No fences, comments or second draft. Unless specified otherwise put outer array brackets alone on separate lines."
     } else if lower.contains("json") {
         "\nMatch requested JSON types exactly, including quoted numbers. For JSON only, emit a single JSON value without commentary or fences. Unless specified otherwise, put the outer array brackets on their own lines."
     } else {

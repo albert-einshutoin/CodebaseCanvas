@@ -3417,7 +3417,41 @@ fn cycles_are_separate_and_have_source_witnesses() {
             "{context}"
         );
     }
-    fs::write(repo.0.join("token.ts"), "export class TokenModule {}").unwrap();
+    fs::write(repo.0.join("shop.ts"),"import {Module} from '@nestjs/common';\n@Module({}) export class ShopArea {}\n@Module({imports:[ShopArea]}) export class RootModule {}").unwrap();
+    for prompt in [
+        "ShopArea の変更が RootModule にどう影響する？ NestJSの @Module の imports で調べて。",
+        "RootModule への影響を `ShopArea` の変更で調べて。@Module importsで。未確認なら `UNKNOWN` と返して。",
+        "How would changing ShopArea affect RootModule? Use NestJS @Module imports.",
+        "Show the impact from `ShopArea` to RootModule in @Module imports.",
+    ] {
+        let event =
+            serde_json::json!({"hook_event_name":"UserPromptSubmit","prompt":prompt,"cwd":path});
+        let hook = run(&["hook", ".", "--auto"], event.to_string().as_bytes());
+        let context = hook["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            context.contains("ShopArea")
+                && context.contains("RootModule")
+                && context.contains("direct L3")
+                && context.contains("re-export"),
+            "{context}"
+        );
+    }
+    fs::write(
+        repo.0.join("token.ts"),
+        "export class TokenModule {} export class BareName {}",
+    )
+    .unwrap();
+    let query = serde_json::json!({"hook_event_name":"UserPromptSubmit","prompt":"@Module imports の `token.ts::BareName` の循環は？","cwd":path});
+    let missing = run(&["hook", ".", "--auto"], query.to_string().as_bytes());
+    assert!(
+        missing["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("unknown"),
+        "{missing}"
+    );
     let event = serde_json::json!({"hook_event_name":"UserPromptSubmit","prompt":"@Module の imports で TokenModule の循環依存は？","cwd":path});
     let hook = run(&["hook", ".", "--auto"], event.to_string().as_bytes());
     let context = hook["hookSpecificOutput"]["additionalContext"]

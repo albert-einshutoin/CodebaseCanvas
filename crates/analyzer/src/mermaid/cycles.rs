@@ -17,7 +17,7 @@ fn title(scope: Scope) -> &'static str {
             "Static relative imports incl. type-only and side effects, excluding re-exports. L marks the import string"
         }
         Scope::Modules => {
-            "NestJS Module imports - direct and forwardRef. L marks the referenced class identifier"
+            "NestJS Module imports - direct and forwardRef, excluding re-exports. L marks the referenced class identifier"
         }
         Scope::Tokens => "Requested injection tokens. Actual providers UNKNOWN",
         Scope::Calls => "Direct function calls only. Runtime recursion UNKNOWN",
@@ -283,7 +283,7 @@ pub(super) fn diagram(
             let what = if l.scope == Scope::Files {
                 "Relative imports incl types and side effects. No reexports. L on string"
             } else {
-                "NestJS Module imports. L on class reference"
+                "NestJS Module imports (direct or forwardRef). No re-exports. L on class reference"
             };
             writeln!(out, "  %% {what}").unwrap();
         } else {
