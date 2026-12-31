@@ -1427,7 +1427,7 @@ fn project_paths(
 ) -> std::collections::BTreeSet<String> {
     let mut extension_trees = Vec::new();
     let mut excluded_parts = Vec::new();
-    let mut excluded_suffixes = Vec::new();
+    let mut excluded_workspaces = Vec::new();
     let mut excluded_basenames = Vec::new();
     let mut excluded_children = Vec::new();
     // TypeScript may run on a case-insensitive host. Withhold ownership
@@ -1440,27 +1440,44 @@ fn project_paths(
         let mut dirs = Vec::new();
         for v in paths.as_array()? {
             let path = v.as_str()?;
-            // A literal component at any depth, including a root directory.
-            if key == "exclude"
-                && let Some(name) = path.strip_prefix("**/")
-                && !matches!(name, "" | "." | "..")
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            {
-                excluded_parts.push(name.to_uppercase());
-                continue;
-            }
-            // A basename suffix anywhere in the tree, e.g. **/*.spec.ts.
-            if key == "exclude"
-                && let Some(suffix) = path.strip_prefix("**/*")
-                && (suffix.starts_with('.') || suffix.ends_with(".ts") || suffix.ends_with(".tsx"))
-                && suffix
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            {
-                excluded_suffixes.push(suffix.to_uppercase());
-                continue;
+            let literal = |s: &str| {
+                !matches!(s, "" | "." | "..")
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            };
+            if key == "exclude" {
+                if let Some(pattern) = path.strip_prefix("**/") {
+                    let (leading, part) = pattern
+                        .strip_prefix('*')
+                        .map_or((false, pattern), |s| (true, s));
+                    let (trailing, part) =
+                        part.strip_suffix('*').map_or((false, part), |s| (true, s));
+                    if literal(part)
+                        && match (leading, trailing) {
+                            (false, false) => true,
+                            (true, false) => {
+                                part.starts_with('.')
+                                    || part.ends_with(".ts")
+                                    || part.ends_with(".tsx")
+                            }
+                            (true, true) => part.starts_with('.'),
+                            _ => false,
+                        }
+                    {
+                        excluded_parts.push((leading, part.to_uppercase(), trailing));
+                        continue;
+                    }
+                    return None;
+                }
+                // An exact subtree one directory below a workspace parent.
+                if let Some((parent, child)) = path.split_once("/*/")
+                    && parent.split('/').all(literal)
+                    && literal(child)
+                {
+                    excluded_workspaces
+                        .push((PathBuf::from(parent.to_uppercase()), child.to_uppercase()));
+                    continue;
+                }
             }
             // A single wildcard in a root basename can also match a
             // directory. Exclude that entire first component without
@@ -1519,10 +1536,25 @@ fn project_paths(
     let (Some(included), Some(mut excluded)) = (trees("include"), trees("exclude")) else {
         return Default::default();
     };
-    if raw.get("files").is_some() {
+    let implicit = raw.get("include").is_none();
+    // Explicit declaration inputs are additive to include. Never read or
+    // traverse them, or infer a default include from a files-only project.
+    if let Some(files) = raw.get("files")
+        && (implicit
+            || !files.as_array().is_some_and(|items| {
+                items.iter().all(|v| {
+                    v.as_str().is_some_and(|s| {
+                        s.ends_with(".d.ts")
+                            && !s.contains(['*', '?', '\\', '$', ':', '\0'])
+                            && Path::new(s)
+                                .components()
+                                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+                    })
+                })
+            }))
+    {
         return Default::default();
     }
-    let implicit = raw.get("include").is_none();
     for key in ["outDir", "declarationDir"] {
         if let Some(value) = raw["compilerOptions"].get(key) {
             let Some(dir) = value.as_str() else {
@@ -1575,20 +1607,36 @@ fn project_paths(
                     return false;
                 }
             }
+            if !excluded_workspaces.is_empty() {
+                let relative = folded(source);
+                if excluded_workspaces.iter().any(|(parent, child)| {
+                    relative.strip_prefix(parent).is_ok_and(|suffix| {
+                        suffix
+                            .components()
+                            .nth(1)
+                            .is_some_and(|c| c.as_os_str() == child.as_str())
+                    })
+                }) {
+                    return false;
+                }
+            }
             if source.components().any(|c| {
                 let part = c.as_os_str().to_string_lossy();
                 part.starts_with('.')
                     || matches!(part.as_ref(), "bower_components" | "jspm_packages")
-                    || !excluded_parts.is_empty() && excluded_parts.contains(&part.to_uppercase())
+                    || !excluded_parts.is_empty() && {
+                        let part = part.to_uppercase();
+                        excluded_parts.iter().any(|(leading, text, trailing)| {
+                            if *trailing {
+                                part.contains(text)
+                            } else if *leading {
+                                part.ends_with(text)
+                            } else {
+                                part == *text
+                            }
+                        })
+                    }
             }) || excluded.iter().any(|dir| path.starts_with(dir))
-                || excluded_suffixes.iter().any(|suffix| {
-                    source.components().any(|part| {
-                        part.as_os_str()
-                            .to_string_lossy()
-                            .to_uppercase()
-                            .ends_with(suffix)
-                    })
-                })
                 || file.ends_with(".tsx")
                     && sources
                         .binary_search_by(|s| s.as_str().cmp(&file[..file.len() - 1]))
