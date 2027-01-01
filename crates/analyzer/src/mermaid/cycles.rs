@@ -28,20 +28,28 @@ fn title(scope: Scope) -> &'static str {
 }
 
 fn issue(out: &mut String, l: &Layer, root: Option<usize>, end: Option<usize>, limit: usize) {
-    let n = l.gaps.len();
-    if n == 0 {
-        return;
+    let mut bindings = BTreeMap::new();
+    for gap in &l.gaps {
+        if let Some(reason) = gap.binding_limit() {
+            let (count, first) = bindings.entry(reason).or_insert((0, gap));
+            *count += 1;
+            if gap.file != first.file && root.is_some_and(|v| file(&l.vertices[v]) == gap.file) {
+                *first = gap;
+            }
+        }
     }
+    let n = l.gaps.len() - bindings.values().map(|(count, _)| *count).sum::<usize>();
+    let syntax = || l.gaps.iter().filter(|g| g.binding_limit().is_none());
     // Give both endpoints a diagnostic before filling the remaining space.
     let mut chosen = Vec::new();
     for v in [root, end].into_iter().flatten() {
-        if let Some(gap) = l.gaps.iter().find(|g| g.file == file(&l.vertices[v]))
+        if let Some(gap) = syntax().find(|g| g.file == file(&l.vertices[v]))
             && !chosen.contains(&gap)
         {
             chosen.push(gap);
         }
     }
-    for gap in &l.gaps {
+    for gap in syntax() {
         if chosen.len() >= limit {
             break;
         }
@@ -65,6 +73,25 @@ fn issue(out: &mut String, l: &Layer, root: Option<usize>, end: Option<usize>, l
             out,
             "  %% UNKNOWN {} additional gaps in this layer",
             n - shown
+        )
+        .unwrap();
+    }
+    // Keep binding uncertainty separate from unobserved syntax. Group
+    // repeated limits without dropping the example at either endpoint.
+    for (reason, (count, first)) in bindings {
+        let mut sites = format!("{}:{}", safe(&first.file), first.line);
+        if let Some(v) = end
+            && file(&l.vertices[v]) != first.file
+            && let Some(other) = l
+                .gaps
+                .iter()
+                .find(|g| g.file == file(&l.vertices[v]) && g.binding_limit() == Some(reason))
+        {
+            write!(sites, " / {}:{}", safe(&other.file), other.line).unwrap();
+        }
+        writeln!(
+            out,
+            "  %% UNKNOWN binding only - {reason} (distinct file:line locations = {count}) {sites}"
         )
         .unwrap();
     }
@@ -246,7 +273,7 @@ pub(super) fn diagram(
         for (i, l) in layers.iter().enumerate() {
             writeln!(
                 out,
-                "  n{i}[\"{:?} - {} - {} cyclic groups / {} unknown sites\"]",
+                "  n{i}[\"{:?} - {} - {} cyclic groups / {} unknown diagnostics\"]",
                 l.scope,
                 l.basis(),
                 l.groups.len(),
@@ -254,16 +281,7 @@ pub(super) fn diagram(
             )
             .unwrap();
             writeln!(out, "  %% {}", title(l.scope)).unwrap();
-            if let Some(gap) = l.gaps.first() {
-                writeln!(
-                    out,
-                    "  %% UNKNOWN example {}:{} {}",
-                    safe(&gap.file),
-                    gap.line,
-                    safe(&gap.reason)
-                )
-                .unwrap();
-            }
+            issue(&mut out, l, None, None, 1);
             for group in l.groups.iter().take(3) {
                 writeln!(
                     out,
@@ -315,7 +333,8 @@ pub(super) fn diagram(
         };
         let basis = l.basis();
         if compact && l.has_written() {
-            out.push_str("  %% Written = syntax and unique physical match. Layer candidate - compiler binding UNKNOWN\n");
+            out.push_str("  %% Written edges cite AST and physical files. Distances refer to this syntax graph.\n");
+            diagnostics.push_str("  %% UNKNOWN compiler binding - layer is a candidate\n");
         } else if !compact || basis != "static syntax only" {
             writeln!(out, "  %% Basis - {basis}").unwrap();
             if l.has_written() {

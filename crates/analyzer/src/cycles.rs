@@ -39,6 +39,26 @@ pub struct Gap {
     pub line: u64,
     pub reason: String,
 }
+
+// Only these diagnostics accompany an observed physical match. A missing
+// target or unverified project membership still affects the syntax graph.
+const JS_SOURCE: &str =
+    "JS specifier paired to physical TypeScript source - runtime target unknown";
+const FILE_SOURCE: &str = "UnsupportedConfig - physical file only, compiler target unknown";
+const MODULE_SOURCE: &str =
+    "UnsupportedConfig - written Module only, decorator and compiler binding unknown";
+
+impl Gap {
+    pub fn binding_limit(&self) -> Option<&'static str> {
+        match self.reason.as_str() {
+            JS_SOURCE => Some("JS specifier paired to TypeScript source"),
+            FILE_SOURCE => Some("UnsupportedConfig - physical import"),
+            MODULE_SOURCE => Some("UnsupportedConfig - written decorator"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layer {
@@ -419,9 +439,9 @@ pub(crate) fn attach(
                                     &r.file,
                                     r.line,
                                     if r.spec.ends_with(".js") {
-                                        "JS specifier paired to physical TypeScript source - runtime target unknown"
+                                        JS_SOURCE
                                     } else {
-                                        "UnsupportedConfig - physical file only, compiler target unknown"
+                                        FILE_SOURCE
                                     },
                                 );
                             }
@@ -479,11 +499,7 @@ pub(crate) fn attach(
                     };
                     let physical = written.contains(m.module_id.as_str());
                     if physical {
-                        gap(
-                            &m.site.file,
-                            m.site.line,
-                            "UnsupportedConfig - written Module only, decorator and compiler binding unknown",
-                        );
+                        gap(&m.site.file, m.site.line, MODULE_SOURCE);
                     }
                     for (target, line, detail) in &m.syntax {
                         if let Some(b) = keys.get(target.as_str())

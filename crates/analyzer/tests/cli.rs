@@ -3590,6 +3590,66 @@ fn cycles_in_an_inherited_project_show_only_written_matches() {
 }
 
 #[test]
+fn written_cycle_separates_binding_limits_from_missing_imports() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("tsconfig.json"),
+        r#"{"extends":"../outside.json"}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("a.ts"),
+        "import './b'; import './c';\nimport './missing';",
+    )
+    .unwrap();
+    fs::write(repo.0.join("b.ts"), "import './a';").unwrap();
+    fs::write(repo.0.join("c.ts"), "export {};").unwrap();
+    let overview = cli(&["mermaid", repo.0.to_str().unwrap(), "--view", "cycles"]);
+    assert!(overview.status.success());
+    let diagram = String::from_utf8(overview.stdout).unwrap();
+    for expected in [
+        "a.ts:2",
+        "./missing",
+        "UNKNOWN binding",
+        "distinct file:line locations = 2",
+        "a.ts:1",
+    ] {
+        assert!(diagram.contains(expected), "{expected} in {diagram}");
+    }
+    let event = serde_json::json!({"hook_event_name":"UserPromptSubmit","prompt":"a.ts からの最短循環は？","cwd":repo.0});
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_codebasecanvas"))
+        .current_dir(&repo.0)
+        .args(["hook", ".", "--auto"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    proc.stdin
+        .take()
+        .unwrap()
+        .write_all(event.to_string().as_bytes())
+        .unwrap();
+    let result = proc.wait_with_output().unwrap();
+    assert!(result.status.success());
+    let hook: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let ctx = hook["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    for expected in [
+        "written import ./b L1",
+        "a.ts:2",
+        "./missing",
+        "UNKNOWN binding",
+        "a.ts:1",
+        "tsconfig.json:1",
+    ] {
+        assert!(ctx.contains(expected), "{expected} in {ctx}");
+    }
+}
+
+#[test]
 fn cycles_distinguish_nested_source_from_build_artifacts() {
     let repo = Repo::new();
     let path = repo.0.to_str().unwrap();
