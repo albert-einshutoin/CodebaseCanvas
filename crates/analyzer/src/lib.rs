@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 pub mod calls;
 pub mod catalog;
+pub mod cycles;
 pub mod discovery;
 pub mod graph_builder;
 pub mod graph_v02;
@@ -142,6 +143,8 @@ pub enum SchemaVersion {
     V012,
     #[serde(rename = "0.1.3")]
     V013,
+    #[serde(rename = "0.1.4")]
+    V014,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,10 +513,15 @@ impl SystemGraph {
             || index.is_some_and(|i| i.catalog.is_some())
                 != (self.schema_version == SchemaVersion::V012)
             || index.is_some_and(|i| i.trace.is_some())
-                != (self.schema_version == SchemaVersion::V013)
+                != matches!(
+                    self.schema_version,
+                    SchemaVersion::V013 | SchemaVersion::V014
+                )
+            || index.is_some_and(|i| i.cycles.is_some())
+                != (self.schema_version == SchemaVersion::V014)
         {
             return Err(
-                "Invalid sourceIndex version: catalog requires 0.1.2 and trace requires 0.1.3"
+                "Invalid sourceIndex version: catalog requires 0.1.2, trace 0.1.3 or 0.1.4, cycles 0.1.4"
                     .into(),
             );
         }

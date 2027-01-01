@@ -153,3 +153,24 @@ it('requires versioned, file-backed trace facts with bounded text and a reason',
     expect(SystemGraphSchema.safeParse({ ...data, metadata: { ...data.metadata, sourceIndex: index } }).success).toBe(false);
   }
 });
+
+it('checks both membership and articulation against the directed evidence, including self-loops', () => {
+  const vertices = ['a.ts', 'b.ts', 'c.ts'];
+  const files = vertices.map(file => ({ file, sha256: '1'.repeat(64) }));
+  const links = [[0, 1], [1, 0], [1, 2], [2, 2]].map(([from, to]) => ({ from, to, line: 1, detail: 'import' }));
+  const layer = { scope: 'files', vertices, links, groups: [[0, 1], [2]], cuts: [1], gaps: [] };
+  const parse = (overrides: object, schemaVersion = '0.1.4') => {
+    const cycles = [{ ...layer, ...overrides }, ...['modules', 'tokens', 'calls', 'typed_calls'].map(scope =>
+      ({ scope, vertices: [], links: [], groups: [], cuts: [], gaps: [] }))];
+    const sourceIndex = { files, sites: [], trace: [], cycles };
+    return SystemGraphSchema.safeParse({ ...graph, schemaVersion, metadata: { ...graph.metadata, sourceIndex } });
+  };
+  const valid = parse({});
+  expect(valid.success && render(valid.data)).toContain('Dependency cycles');
+  expect(parse({}, '0.1.3').success).toBe(false);
+  for (const malformed of [
+    { groups: [[0, 1]] }, { groups: [[0, 1, 2]] }, { cuts: [] }, { cuts: [0, 1] }, { groups: [[0, 0], [2]] },
+    { links: [{ ...links[0], to: 3 }] }, { scope: 'calls' }, { vertices: ['a.ts', 'b.ts', 'missing.ts'] },
+    { gaps: [{ file: 'a.ts', line: 1, reason: '' }] },
+  ]) expect(parse(malformed).success).toBe(false);
+});

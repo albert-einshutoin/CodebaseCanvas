@@ -28,6 +28,8 @@ pub fn analyze(root: &RepositoryRoot, analyzed_at: &str) -> Result<Analysis, Str
 /// Keep declaration evidence together with its graph, without adding syntax
 /// to the wire format or rereading files after parsing.
 pub struct Snapshot {
+    /// Files the cycle resolver could not parse or bind, even if some declarations survived.
+    pub failed_sources: std::collections::BTreeSet<String>,
     pub analysis: Analysis,
     pub parameters: Vec<nestjs_di::DiFinding>,
     pub handler_lines: std::collections::BTreeMap<String, u64>,
@@ -82,10 +84,12 @@ pub enum Index {
     Basic,
     Catalog,
     Trace,
+    Cycles,
 }
 impl Index {
     pub fn for_view(view: &str) -> Self {
         match view {
+            "cycles" | "condensed" | "cycle-impact" | "cuts" => Self::Cycles,
             "catalog" => Self::Catalog,
             "trace" | "direct" | "calls" | "columns" => Self::Trace,
             _ => Self::Basic,
@@ -97,7 +101,12 @@ pub fn snapshot_indexed(
     analyzed_at: &str,
     mode: Index,
 ) -> Result<Snapshot, String> {
-    assemble(root, analyzed_at, ImportResolver::analyze(root)?, mode)
+    assemble(
+        root,
+        analyzed_at,
+        ImportResolver::analyze_cached(root, None, mode == Index::Cycles)?,
+        mode,
+    )
 }
 
 /// Read-only, single-root cache, confined to the lifetime of one stdio session.
@@ -136,7 +145,11 @@ impl Session {
     fn load(&mut self, mode: Index) -> Result<(), String> {
         #[cfg(unix)]
         self.root.verify_directory(&self.directory)?;
-        let resolver = ImportResolver::analyze_cached(&self.root, Some(&mut self.cache))?;
+        let resolver = ImportResolver::analyze_cached(
+            &self.root,
+            Some(&mut self.cache),
+            mode == Index::Cycles,
+        )?;
         let snapshot = assemble(&self.root, &utc_now()?, resolver, mode)?;
         #[cfg(unix)]
         self.root.verify_directory(&self.directory)?;
@@ -206,7 +219,7 @@ fn assemble(
     for (file, _) in resolver.sources() {
         nestjs_roles::extract_file(file, &resolver, &mut builder)?;
     }
-    let modules = nestjs_modules::analyze(&resolver, &builder)?;
+    let mut modules = nestjs_modules::analyze(&resolver, &builder)?;
     modules.apply(&mut builder)?;
     let routes = nestjs_routes::analyze(&resolver, &builder)?;
     routes.apply(&mut builder)?;
@@ -215,7 +228,7 @@ fn assemble(
     let calls = calls::analyze(&resolver, &builder)?;
     calls.apply(&mut builder)?;
     resolver.apply_imports(&mut builder)?;
-    let mut trace = (mode == Index::Trace).then(crate::trace::Trace::default);
+    let mut trace = matches!(mode, Index::Trace | Index::Cycles).then(crate::trace::Trace::default);
     let prisma = prisma::analyze_indexed(root, trace.as_mut())?;
     let prisma_schemas = usize::from(prisma.selected_schema.is_some());
     prisma.apply(&mut builder, resolver.diagnostics())?;
@@ -281,8 +294,8 @@ fn assemble(
     }
     let sites = modules
         .modules
-        .into_iter()
-        .flat_map(|m| m.sites)
+        .iter_mut()
+        .flat_map(|m| std::mem::take(&mut m.sites))
         .chain(di.sites)
         .chain(calls.observations);
     let mut index = crate::source_index::SourceIndex::new(&resolver, sites);
@@ -293,10 +306,14 @@ fn assemble(
         crate::catalog::collect(root, &resolver, &mut index)?;
     }
     let mut graph = builder.finish_indexed(index)?;
-    if mode == Index::Trace {
+    if matches!(mode, Index::Trace | Index::Cycles) {
         crate::trace::connect(&mut graph)?;
     }
+    if mode == Index::Cycles {
+        crate::cycles::attach(&mut graph, &resolver, &modules, &di.deferred)?;
+    }
     Ok(Snapshot {
+        failed_sources: resolver.failed_sources,
         written_controllers: routes.written_controllers,
         written_routes: routes.written_routes,
         handler_lines: routes

@@ -12,7 +12,7 @@ CLI解析とgraph生成、Module / I/O Flowの段階的探索、関係の両端�
 
 ブラウザで **Try the NestJS sample** を押すと、CLIやローカルファイルの許可なしで手定義のサンプルを試せます。検索欄で `GET /users` を開くと、同じルートの2つのハンドラを行番号で区別できます。**Direct impact** で直接の依存を確認し、**Preview Markdown** でコピー内容を確認できます。
 
-通常の出力は `0.1.1`、`analyze --catalog` は宣言一覧付きの `0.1.2`、`analyze --trace` は呼び出し・カラム調査用の `0.1.3` です。同じ版のWebは全形式と既存の `0.1` ファイルを読み込めます。旧Webは新しい形式を拒否します。
+通常の出力は `0.1.1`、`analyze --catalog` は宣言一覧付きの `0.1.2`、`analyze --trace` は呼び出し・カラム調査用の `0.1.3`、`analyze --cycles` はトレースと循環調査を含む `0.1.4` です。同じ版のWebは全形式と既存の `0.1` ファイルを読み込めます。旧Webは新しい形式を拒否します。
 
 自分のプロジェクトを解析する前に、対象リポジトリで `.codebasecanvas/` をGit管理から除外してください。CLIは対象の `.gitignore` を変更しません。生成物には構造・識別子・ファイルのSHA-256が含まれます。
 
@@ -63,6 +63,29 @@ codebasecanvas mermaid . --focus UserRepository --view transitive
 `changes` はNUL区切りのリポジトリ相対パスを読み、現在のグラフ内で変更ファイルに所属する全宣言を深さ0、依存元を深さ1〜4としてJSONで返します。登録・所有・importも含みます。循環では最短距離を採用します。削除済み・対応外のファイルは `unknownFiles` に残ります。上限は入力1 MiB、4,096パス、表示256宣言で、`omitted` と `depthLimitReached` で打ち切りを確認します。空入力、絶対パス、改行区切りは拒否します。
 
 未追跡は `git ls-files -z --others --exclude-standard` の出力で別途調べられます。変更前にしか存在しない関係や個々の変更行までは復元できません。テストの省略判断には使えません。
+
+### 循環依存と変更影響を調べる
+
+```sh
+codebasecanvas analyze . --cycles
+codebasecanvas mermaid . --view cycles
+codebasecanvas mermaid . --view cycles --focus AuthModule
+codebasecanvas mermaid . --view cycles --focus 'calls:Tree.walk'
+codebasecanvas mermaid . --view condensed --focus modules:
+codebasecanvas mermaid . --view cuts --focus files:
+codebasecanvas mermaid . --view cycle-impact --focus 'src/db.ts -> src/api.ts'
+git diff --no-renames --name-only -z HEAD -- | codebasecanvas changes . --cycles
+codebasecanvas cycle-diff . < ../baseline/.codebasecanvas/graph.json
+```
+
+Webで `graph.json` を選び **Dependency cycles** を開きます。調べたい層を選び、ファイル名や宣言名で検索します。グループを開くと内部の辺と外部への依存、外部からの依存を記述行付きで確認できます。**Unknown sites** は不明な理由と位置、**Articulation points** は向きを無視したときに分断を生じる頂点です。
+
+- `files:` は静的な相対import（型・副作用を含む）、`modules:` はNestJSのModule imports、`tokens:` は要求されたクラス、`calls:` は直接呼び出し、`typed:` は宣言型から得た候補を加えた呼び出しです。再export、動的import、実行時のDIや動的ディスパッチを補完しません。設定継承等で物理的な記述のみ照合できる場合は `written` と表示し、その層の集計全体を候補とします。結合は `UNKNOWN` として理由を残します。Module層の不明箇所には `imports` とモジュール全体の診断を含めます。`providers`・`controllers`・`exports` だけの問題は通常のグラフの診断で確認できます。
+- NodeNextやCommonJSなど、単一のルート設定で相対指定の `.js` が存在しないときは、設定と所属を確認でき、同名の宣言ファイルがなく `.ts` または `.tsx` が一意に一致した場合だけ `written` に元の表記と行を残します。実行時の解決は不明です。
+- 各層で相互到達できる集合と自己ループを列挙します。`cycles` のフォーカスにはリポジトリ相対パスか宣言名を指定します。同名の識別子は `modules:src/a.ts::AModule` のように限定してください。最短閉路の一例と集合の大きさを示します。自己再帰や相互再帰を障害とは判定しません。`condensed` は各集合を1頂点にまとめた有向非巡回グラフです。
+- `cycle-impact` は変更元を先に、調べたい依存元を後に指定します。この2点間の影響図は変更元から依存元に向かう順で、`L` は矢印の終点にある記述の行です。循環図は参照先に向かう順で、`L` は始点にある記述の行です。相対importでは文字列、Moduleでは参照した識別子を指します。一つだけ指定すると到達できる依存元を最短距離順に表示します。図は24頂点、32辺、16 KBまでで、打ち切りを明記します。
+- `changes --cycles` は通常の出力に層ごとの全深度の最短距離と所属グループを追加します（表示は各256件まで）。`cycle-diff` は比較元コミットの別作業コピーで同じCLIの `analyze --cycles` を実行して保存したJSON（64 MiBまで）を標準入力から読み、現在のソースと比較します。`added` と `noLongerObserved` はメンバー集合の差です。名前変更・分割や解析漏れでも変化するため、未観測は解消の証明になりません。
+- MCP `dependency_diagram` の `view` と `focus` も同じ指定です。`cycles` と `cycle-impact` で `detail: "compact"` を指定すると、各辺の説明の重複を省き、最短閉路に出ない強連結成分のメンバーも表示上限まで補足します。未解決の構文は両端のファイルから各1例を優先し、残件数を示します。物理ファイルを確認できて結合が不明な場合は `UNKNOWN binding` として理由ごとにファイル名と行番号の組を重複なく数え、位置の例も表示します。距離は観測した構文に限ります。対象を指定した `cycles` では `detail: "path"` で閉路外のメンバーを件数だけにできます。省略時は `full` です。`brief` と自動フックは通常 `compact`、最短閉路だけの問い合わせと判定したときは `path` を選び、構文の根拠と解析範囲の診断を分けて示します。`@Module` の `imports` を調べる意図が明確な場合は、末尾が `Module` ではないクラスも「〜の変更」など端点を示す指定から識別します。モジュールを確認できない場合もDIトークンの図に切り替えません。自動フックの有効時は「AuthModule の循環依存は？」「`src/db.ts` を変更した場合の `src/api.ts` への影響は？」等で結果を添えます。質問からの方向の推定に誤りがあれば明示的に指定してください。解析範囲外や経路を検出できない場合は `UNKNOWN` として扱います。
 
 ### 関数からカラムまで辿る
 
@@ -185,7 +208,7 @@ CLIの既定は `graph`、MCPの既定は `summary`。指定したController、S
 
 未解決のimportでも、同一プロジェクトの静的な `controllers` 要素と、import指定に対応するTSファイルの明示的なクラスexportを照合できた場合は `signature` と `summary` に構文上の根拠を併記します。対象はルート設定の所属を確認できる相対指定と、パスの再割当がない `baseUrl` の直接指定の一部、`"paths": {"@/*": ["./src/*"]}` のように接頭辞が1つで対応するディレクトリも1つの設定です。明示的な `.ts`・`.tsx`、`.js` に対応する `.ts`、拡張子なしまたは `.controller` への `.ts` 補完だけを扱います。この観測は `import binding UNKNOWN` として残し、グラフの辺や確認済みの登録数には加えません。
 
-ルートの設定への所属を調べる際、`exclude` の `dir/*` と `dir/**/*` はそのディレクトリ配下のファイルとサブディレクトリを除外します。この判定にはパスだけを使い、大小文字だけが違う場合も所属を確定しません。解析時のファイル検出範囲は変わりません。この扱いを `include` の `dir/*` には適用しません。
+ルートの設定への所属を調べる際、`exclude` の `dir/*` と `dir/**/*` はそのディレクトリ配下のファイルとサブディレクトリを除外します。この判定にはパスだけを使い、大小文字だけが違う場合も所属を確定しません。解析時のファイル検出範囲は変わりません。この扱いを `include` の `dir/*` には適用しません。`exclude` の `**/dist` のような固定名は、ルートを含む任意の階層でパス要素全体と照合します。`include` の `**/*.ts`・`**/*.tsx`・`**/*.d.ts` はルートから指定拡張子で照合します。明示した `include` に宣言ファイル（相対パスの `.d.ts`）だけの `files` を併記した場合、宣言ファイルをたどらず `include` の範囲だけを判定します。`exclude` は `**/*.spec*` のような名前の部分一致や `packages/*/dist` のように1階層だけが可変の除外にも対応します。
 
 ルートの `tsconfig.json` に `extends` と `compilerOptions.rootDirs` のどちらか一方がある場合も、`@nestjs/common` から直接importした識別子とデコレータの対応を確認できれば、`summary`・`routes`・`signature` でクラス・引数・リテラルのHTTP宣言を表示できます。`moduleSuffixes` の指定や別ディレクトリへの設定ファイルのリンクがある場合は対象外です。
 
@@ -248,7 +271,7 @@ Recognizer は `codebasecanvas_analyzer::GraphBuilder` に findings を追加し
 `typescript::extract_file` は Oxc で named class/interface/method と `contains` edge を抽出し、宣言の lexical scope・export metadata・AST evidence を保持します。anonymous class、computed method name、parse failureは推測でnode化せず、限定されたDiagnosticとして返します。
 `web:e2e` は現checkoutのRust解析結果をproduction File入力へ渡し、Cloudflare plugin preview上のCanvas・Clipboard・拒否境界・SPA reloadをChromiumで確認します。
 
-Issue #6 の discovery API (`codebasecanvas_analyzer::discovery::discover`) は、選択した root を canonicalize し、`.ts`/`.tsx`（`.d.ts`を除く）を root 相対 `/` 区切りで決定論的に列挙します。`.git`、`.codebasecanvas`、`node_modules`、`dist`、`build`、`coverage`、`.next`、generated directory は除外し、root 外・loop・除外先への symlink alias は取り込みません。`tsconfig.json` は root 直下だけ検出します。Resolver と Prisma はこの共有境界を用います。
+Issue #6 の discovery API (`codebasecanvas_analyzer::discovery::discover`) は、選択した root を canonicalize し、`.ts`/`.tsx`（`.d.ts`を除く）を root 相対 `/` 区切りで決定論的に列挙します。`.git`、`.codebasecanvas`、`node_modules`、`dist`、`build`、`coverage`、`.next`、generated directory は除外し、root 外・loop・除外先への symlink alias は取り込みません。`tsconfig.json` は root 直下だけ検出します。Resolver と Prisma はこの共有境界を用います。循環調査（`--cycles` と対応するMCPビュー）だけは `src/サブディレクトリ/build` 以下のTS/TSXも調べます。ルートのtsconfigが出力先をsrc以外の別の直下ディレクトリに明記し、継承・プロジェクト参照・仮想ルートがなく、対象ソースの所属と実パスを確認できる場合に限定します。`build` 直下や `src/build`、別プロジェクト、symlink経由は除外します。
 
 ## 構成と後続作業
 

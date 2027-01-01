@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { validLayers } from './cycleValidation.ts';
 
 export const integer = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const scalarString = z.string().refine(s => Array.from(s).every(c => c.length !== 1 || c.charCodeAt(0) < 0xd800 || c.charCodeAt(0) > 0xdfff), 'Invalid Unicode scalar string');
@@ -94,12 +95,22 @@ const traceFact = z.strictObject({
 });
 export type TraceFact = z.infer<typeof traceFact>;
 
+export const cycleScopes = ['files', 'modules', 'tokens', 'calls', 'typed_calls'] as const;
+const cycleText = text.refine(s => new TextEncoder().encode(s).length <= 4096 && !/\p{Cc}/u.test(s));
+const cycleLayer = z.strictObject({
+  scope: z.enum(cycleScopes), vertices: z.array(cycleText),
+  links: z.array(z.strictObject({ from: integer, to: integer, line: integer.min(1), detail: cycleText })),
+  groups: z.array(z.array(integer).min(1)), cuts: z.array(integer),
+  gaps: z.array(z.strictObject({ file, line: integer.min(1), reason: cycleText })),
+});
+export type CycleLayer = z.infer<typeof cycleLayer>;
+
 export const GraphCoreFields = {
   metadata: z.strictObject({
     analyzerVersion: text, analyzedAt: text.refine(timestamp, 'Expected a UTC second-resolution timestamp'), rootName: text.optional(),
     sourceIndex: z.strictObject({
       files: z.array(z.strictObject({ file, sha256: z.string().regex(/^[0-9a-f]{64}$/) })),
-      sites: z.array(observation), catalog: z.array(fact).optional(), trace: z.array(traceFact).optional(),
+      sites: z.array(observation), catalog: z.array(fact).optional(), trace: z.array(traceFact).optional(), cycles: z.array(cycleLayer).optional(),
     }).optional(),
     callAnalysis: z.strictObject({
       scope: z.literal('parsed_named_class_methods'), mode: z.literal('same_class_only'),
@@ -108,7 +119,7 @@ export const GraphCoreFields = {
   }),
   nodes: z.array(GraphNodeSchema), edges: z.array(GraphEdgeSchema), diagnostics: z.array(DiagnosticSchema),
 };
-const WireGraphSchema = z.strictObject({ schemaVersion: z.enum(['0.1', '0.1.1', '0.1.2', '0.1.3']), ...GraphCoreFields });
+const WireGraphSchema = z.strictObject({ schemaVersion: z.enum(['0.1', '0.1.1', '0.1.2', '0.1.3', '0.1.4']), ...GraphCoreFields });
 export type GraphNode = z.infer<typeof GraphNodeSchema>;
 export type GraphEdge = z.infer<typeof GraphEdgeSchema>;
 export type Evidence = z.infer<typeof EvidenceSchema>;
@@ -146,6 +157,7 @@ export function graphSemanticError(g: Pick<SystemGraph, 'metadata' | 'nodes' | '
   if (source) {
     const files = new Set(source.files.map(f => f.file));
     if (files.size !== source.files.length) return 'Duplicate source fingerprint';
+    if (source.cycles && !validLayers(source.cycles, cycleScopes, files)) return 'Invalid dependency components or evidence';
     if (source.trace?.some(f => !files.has(f.file))) return 'Missing trace file fingerprint';
     if (source.catalog?.some(f => !files.has(f.file))) return 'Missing declaration file fingerprint';
     for (const site of source.sites) {
@@ -233,8 +245,9 @@ export function graphSemanticError(g: Pick<SystemGraph, 'metadata' | 'nodes' | '
 export const SystemGraphSchema = WireGraphSchema.superRefine((graph, ctx) => {
   if ((graph.metadata.sourceIndex !== undefined) !== (graph.schemaVersion !== '0.1')
     || (graph.metadata.sourceIndex?.catalog !== undefined) !== (graph.schemaVersion === '0.1.2')
-    || (graph.metadata.sourceIndex?.trace !== undefined) !== (graph.schemaVersion === '0.1.3')) {
-    ctx.addIssue({ code: 'custom', message: 'Invalid sourceIndex version: catalog requires 0.1.2 and trace requires 0.1.3' });
+    || (graph.metadata.sourceIndex?.trace !== undefined) !== (graph.schemaVersion === '0.1.3' || graph.schemaVersion === '0.1.4')
+    || (graph.metadata.sourceIndex?.cycles !== undefined) !== (graph.schemaVersion === '0.1.4')) {
+    ctx.addIssue({ code: 'custom', message: 'Invalid sourceIndex version: catalog requires 0.1.2, trace 0.1.3 or 0.1.4, cycles 0.1.4' });
     return;
   }
   const error = graphSemanticError(graph);
@@ -248,7 +261,7 @@ export type GraphImportResult =
 function validationDetails(issues: readonly { path: PropertyKey[]; message: string }[]): string[] {
   const details = issues.slice(0, 5).map(issue => {
     const path = issue.path.map(part => String(part)).join('.');
-    if (path === 'schemaVersion') return 'Unsupported schema version (expected 0.1, 0.1.1, 0.1.2 or 0.1.3).';
+    if (path === 'schemaVersion') return 'Unsupported schema version (expected 0.1, 0.1.1, 0.1.2, 0.1.3 or 0.1.4).';
     return path ? `${path}: ${issue.message}` : issue.message;
   });
   if (issues.length > details.length) details.push(`Additional validation errors: ${issues.length - details.length}.`);

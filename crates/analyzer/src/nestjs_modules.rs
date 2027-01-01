@@ -57,12 +57,16 @@ pub struct ModuleEntry {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModuleFinding {
+    pub(crate) syntax: Vec<(String, u64, &'static str)>,
     pub empty_exports_line: Option<u64>,
     pub(crate) sites: Vec<crate::source_index::Observation>,
     pub module_id: String,
     pub site: SourceSite,
     pub entries: Vec<ModuleEntry>,
     pub diagnostics: Vec<Diagnostic>,
+    // Index by occurrence. Imports and providers can fail on the same line
+    // with the same code, but only the former affect module reachability.
+    pub(crate) import_diagnostics: Vec<usize>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModuleFindings {
@@ -193,7 +197,16 @@ impl Collector<'_> {
             line: line_at(self.source, span.start),
         }
     }
-    fn diagnostic(&self, finding: &mut ModuleFinding, span: Span, code: &str) {
+    fn diagnostic(
+        &self,
+        finding: &mut ModuleFinding,
+        span: Span,
+        code: &str,
+        field: Option<ModuleField>,
+    ) {
+        if matches!(field, None | Some(ModuleField::Imports)) {
+            finding.import_diagnostics.push(finding.diagnostics.len());
+        }
         finding.diagnostics.push(Diagnostic {
             code: code.into(),
             severity: Severity::Warning,
@@ -379,8 +392,40 @@ impl Collector<'_> {
                 _ => Err("unsupported_module_reference".into()),
             }
         };
+        if field == ModuleField::Imports
+            && !spread
+            && let Some(expr) = expr
+        {
+            let inner = crate::cycles::forward_ref(self.resolver, self.file, expr, true);
+            if let Expression::Identifier(id) = inner.unwrap_or(expr) {
+                let direct = self.target(inner.unwrap_or(expr), field).ok();
+                let observed = self
+                    .resolver
+                    .at_reference(self.file, id.span.start)
+                    .and_then(|r| r.cycle_class.clone())
+                    .or_else(|| {
+                        self.resolver
+                            .local_reference(self.file, id.span.start)
+                            .filter(|(_, k)| *k == NodeKind::Class)
+                            .map(|(key, _)| key.clone())
+                    });
+                let tentative = direct.is_none();
+                if let Some(token) = direct.or(observed) {
+                    finding.syntax.push((
+                        token,
+                        line_at(self.source, id.span.start),
+                        match (tentative, inner.is_some()) {
+                            (true, true) => "written forwardRef",
+                            (true, false) => "written direct",
+                            (false, true) => "forwardRef",
+                            (false, false) => "direct",
+                        },
+                    ));
+                }
+            }
+        }
         if let Err(code) = &target {
-            self.diagnostic(finding, span, code);
+            self.diagnostic(finding, span, code, Some(field));
             if let Some(text) = expr.and_then(|expr| self.observed(expr, code))
                 && text.len() <= 256
             {
@@ -421,17 +466,29 @@ impl<'a> Visit<'a> for Collector<'_> {
                 .collect();
             if !calls.is_empty() {
                 let mut finding = ModuleFinding {
+                    syntax: vec![],
                     empty_exports_line: None,
                     sites: vec![],
                     module_id: declaration.id.clone(),
                     site: self.site(calls[0].span),
                     entries: vec![],
                     diagnostics: vec![],
+                    import_diagnostics: vec![],
                 };
                 if declaration.ambiguous {
-                    self.diagnostic(&mut finding, class.span, "unsupported_module_ambiguous");
+                    self.diagnostic(
+                        &mut finding,
+                        class.span,
+                        "unsupported_module_ambiguous",
+                        None,
+                    );
                 } else if calls.len() != 1 {
-                    self.diagnostic(&mut finding, class.span, "unsupported_module_metadata");
+                    self.diagnostic(
+                        &mut finding,
+                        class.span,
+                        "unsupported_module_metadata",
+                        None,
+                    );
                 } else {
                     let call = calls[0];
                     let object = if call.arguments.len() == 1 {
@@ -454,6 +511,7 @@ impl<'a> Visit<'a> for Collector<'_> {
                                 &mut finding,
                                 object.span,
                                 "unsupported_module_metadata",
+                                None,
                             );
                         } else {
                             let mut fields: BTreeMap<ModuleField, Vec<_>> = BTreeMap::new();
@@ -473,6 +531,7 @@ impl<'a> Visit<'a> for Collector<'_> {
                                         &mut finding,
                                         p.span,
                                         "unsupported_module_metadata",
+                                        Some(field),
                                     );
                                     continue;
                                 }
@@ -498,12 +557,18 @@ impl<'a> Visit<'a> for Collector<'_> {
                                         &mut finding,
                                         p.value.span(),
                                         "unsupported_module_metadata",
+                                        Some(field),
                                     );
                                 }
                             }
                         }
                     } else {
-                        self.diagnostic(&mut finding, call.span, "unsupported_module_metadata");
+                        self.diagnostic(
+                            &mut finding,
+                            call.span,
+                            "unsupported_module_metadata",
+                            None,
+                        );
                     }
                 }
                 if syntax_only {

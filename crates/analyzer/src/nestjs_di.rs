@@ -28,6 +28,7 @@ pub struct DiFinding {
 }
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DiFindings {
+    pub(crate) deferred: Vec<(String, String, u64)>,
     pub(crate) sites: Vec<crate::source_index::Observation>,
     pub parameters: Vec<DiFinding>,
     pub diagnostics: Vec<Diagnostic>,
@@ -409,6 +410,26 @@ impl<'a> Visit<'a> for Collector<'_> {
                                 entity: entity.name.to_string(),
                             },
                         });
+                    }
+                    if let [decorator] = p.decorators.as_slice()
+                        && self.origin(decorator) == Some("Inject")
+                        && let Expression::CallExpression(call) = &decorator.expression
+                        && !call.optional
+                        && call.type_arguments.is_none()
+                        && let [arg] = call.arguments.as_slice()
+                        && matches!(&p.pattern, BindingPattern::BindingIdentifier(_))
+                        && p.initializer.is_none()
+                        && let Some(Expression::Identifier(inner)) =
+                            arg.as_expression().and_then(|e| {
+                                crate::cycles::forward_ref(self.resolver, self.file, e, false)
+                            })
+                        && let Ok(token) = self.class_token(inner.span.start)
+                    {
+                        self.result.deferred.push((
+                            id.clone(),
+                            token,
+                            line_at(self.source, inner.span.start),
+                        ));
                     }
                     self.parameter(&id, index, p.span, self.token(p), annotation);
                 }

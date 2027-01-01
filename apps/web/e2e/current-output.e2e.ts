@@ -369,3 +369,29 @@ test('trace follows a column back to its consumer and exposes uncertainty', asyn
   await expect(gap).toContainText('user.ts:5');
   expect(rejected).toEqual([]);
 });
+
+test('expands CLI cycle evidence and separates unresolved sites', async ({ page }) => {
+  const rejected = await guardNetwork(page);
+  await page.goto('/');
+  const root = mkdtempSync(join(tmpdir(), 'canvas-cycles-'));
+  try {
+    writeFileSync(join(root, 'a.ts'), "import {Module,forwardRef} from '@nestjs/common';\nimport {BModule} from './b';\n@Module({imports:[forwardRef(()=>BModule)]}) export class AModule {}");
+    writeFileSync(join(root, 'b.ts'), "import {Module} from '@nestjs/common';\nimport {AModule} from './a';\n@Module({imports:[AModule]}) export class BModule {}");
+    writeFileSync(join(root, 'app.ts'), "import './a';\nimport './missing';");
+    execFileSync('cargo', ['run', '--locked', '--offline', '--bin', 'codebasecanvas', '--', 'analyze', root, '--cycles'], { cwd: checkout });
+    await page.locator('#graph-file').setInputFiles(join(root, '.codebasecanvas/graph.json'));
+    const panel = page.locator('.cycle-panel');
+    await panel.getByText('Dependency cycles', { exact: false }).click();
+    await panel.getByRole('combobox', { name: 'Show', exact: true }).selectOption('unknown');
+    await expect(panel).toContainText('app.ts:2');
+    await expect(panel).toContainText('MissingModule');
+    await panel.getByLabel('Dependency layer').selectOption('1');
+    await panel.getByRole('searchbox').fill('BModule');
+    await panel.getByText('2 members', { exact: false }).click();
+    await expect(panel.locator('li').filter({ hasText: 'forwardRef' })).toContainText('a.ts::AModule:3');
+    await expect(panel.locator('li').filter({ hasText: 'direct' })).toContainText('b.ts::BModule:3');
+    expect(rejected).toEqual([]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

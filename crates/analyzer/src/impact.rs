@@ -39,7 +39,8 @@ pub fn incoming<'a>(graph: &'a SystemGraph, roots: impl Iterator<Item = &'a str>
 
 // Accept Git's NUL-delimited names only. Git, its filters and repository
 // configuration are outside the analyzer's execution boundary.
-pub fn changed(graph: &SystemGraph) -> Result<(), String> {
+pub fn changed(snapshot: &codebasecanvas_analyzer::pipeline::Snapshot) -> Result<(), String> {
+    let graph = &snapshot.analysis.graph;
     let mut input = String::new();
     std::io::stdin()
         .take(1_048_577)
@@ -111,6 +112,37 @@ pub fn changed(graph: &SystemGraph) -> Result<(), String> {
             "traceScope":"Static syntax only. traceCandidates are name matches only. Database identity, runtime dispatch and unobserved dependencies are unknown."
         });
     }
+    if let Some(layers) = graph
+        .metadata
+        .source_index
+        .as_ref()
+        .and_then(|i| i.cycles.as_ref())
+    {
+        report["cycleScope"] = serde_json::json!(
+            "All reachable indexed dependents by layer, minimum reverse edge distance. Components use a representative key. Written matches are physical only. Typed calls are candidates. Gaps, deleted paths and runtime effects remain unknown."
+        );
+        report["cycleImpact"]=serde_json::Value::Array(layers.iter().map(|layer|{
+            let basis=layer.basis();
+            let impacted=layer.affected(layer.vertices.iter().enumerate().filter_map(|(v,k)|{
+                let path=codebasecanvas_analyzer::cycles::file(k);
+                paths.contains(path).then(||{unknown.remove(path);v})
+            }));
+            let groups=layer.group_ids();
+            let hits:Vec<_>=impacted.iter().take(256).map(|&(v,depth)|serde_json::json!({
+                "basis":basis,"symbol":layer.vertices[v],"depth":depth,"component":layer.vertices[groups[v]]
+            })).collect();
+            serde_json::json!({"scope":layer.scope,"basis":basis,"affected":hits,"omitted":impacted.len()-hits.len(),
+                "unknown":layer.gaps.iter().take(16).collect::<Vec<_>>(),"unknownOmitted":layer.gaps.len().saturating_sub(16)})
+        }).collect());
+    }
+    // A partial AST can still supply declarations. Only the resolver knows
+    // which changed inputs failed to produce a complete file vertex.
+    unknown.extend(
+        paths
+            .iter()
+            .copied()
+            .filter(|p| snapshot.failed_sources.contains(*p)),
+    );
     let standard = serde_json::json!({
         "scope":"Current snapshot only. All declarations in changed files, then incoming edges through depth 4. Deleted or unrecognized files are unknown. Missing edges never establish safety.",
         "changedFiles":paths.len(), "unknownFiles":unknown, "affected":affected,
@@ -122,5 +154,55 @@ pub fn changed(graph: &SystemGraph) -> Result<(), String> {
         .as_object_mut()
         .unwrap()
         .extend(standard.as_object().unwrap().clone());
+    writeln!(std::io::stdout().lock(), "{report}").map_err(|e| e.to_string())
+}
+
+// Read a captured graph, never execute Git, checkout another tree or follow
+// any paths mentioned in the baseline. A split/merge changes both sets.
+pub fn diff(current: &SystemGraph) -> Result<(), String> {
+    use codebasecanvas_analyzer::cycles::Layer;
+    use serde_json::json;
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let mut text = String::new();
+    std::io::stdin()
+        .take(LIMIT + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| "Expected UTF-8 baseline")?;
+    if text.len() as u64 > LIMIT {
+        return Err("Baseline exceeds 64 MiB".into());
+    }
+    let before = SystemGraph::from_json(&text)?;
+    fn layers(g: &SystemGraph) -> Result<&[Layer], String> {
+        g.metadata
+            .source_index
+            .as_ref()
+            .and_then(|i| i.cycles.as_deref())
+            .ok_or("Expected a --cycles graph".into())
+    }
+    fn groups(l: &Layer) -> BTreeSet<Vec<&str>> {
+        l.groups
+            .iter()
+            .map(|g| g.iter().map(|&v| l.vertices[v].as_str()).collect())
+            .collect()
+    }
+    fn delta(a: &BTreeSet<Vec<&str>>, b: &BTreeSet<Vec<&str>>) -> serde_json::Value {
+        let mut diff = a.difference(b);
+        let groups: Vec<_> = diff
+            .by_ref()
+            .take(64)
+            .map(|g| json!({"members":&g[..g.len().min(64)],"size":g.len()}))
+            .collect();
+        json!({"groups":groups,"omitted":diff.count()})
+    }
+    let result:Vec<_>=layers(&before)?.iter().zip(layers(current)?).map(|(old,new)|{
+        let a=groups(old);
+        let b=groups(new);
+        json!({"scope":new.scope,"added":delta(&b,&a),"noLongerObserved":delta(&a,&b),
+            "beforeBasis":old.basis(),"afterBasis":new.basis(),"beforeUnknown":old.gaps.len(),"afterUnknown":new.gaps.len(),
+            "beforeExamples":old.gaps.iter().take(8).collect::<Vec<_>>(),"afterExamples":new.gaps.iter().take(8).collect::<Vec<_>>()})
+    }).collect();
+    let report = json!({"basis":"Static cyclic member sets by file and symbol. Renames, splits, coverage or analyzer changes can change sets. Missing groups do not prove a fix.",
+        "beforeVersion":before.metadata.analyzer_version,"afterVersion":current.metadata.analyzer_version,
+        "beforeDiagnostics":before.diagnostics.len(),"afterDiagnostics":current.diagnostics.len(),"layers":result});
     writeln!(std::io::stdout().lock(), "{report}").map_err(|e| e.to_string())
 }

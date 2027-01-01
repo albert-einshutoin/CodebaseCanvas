@@ -2,7 +2,7 @@
 use crate::{
     Confidence, Diagnostic, EdgeKind, Evidence, EvidenceSource, GraphBuilder, GraphEdge, GraphNode,
     NodeKind, Severity,
-    discovery::{RepositoryRoot, discover},
+    discovery::{self, RepositoryRoot},
     typescript::{LexicalScope, LineIndex},
 };
 use oxc_allocator::Allocator;
@@ -116,6 +116,8 @@ pub struct ReferenceFinding {
     import: ImportFinding,
     /// Declaration-only evidence. Does not establish a module or a runtime binding.
     pub(crate) source_class: Option<String>,
+    /// Only a physical declaration match in the written imports projection.
+    pub(crate) cycle_class: Option<String>,
     // Exact in-tree spelling under an unsupported config. Only for
     // UNKNOWN trace notes, never evidence of resolved module identity.
     pub(crate) written_module: Option<String>,
@@ -141,6 +143,9 @@ pub struct ImportResolver {
     declarations: BTreeMap<(String, u32), DeclarationSite>,
     sources: BTreeMap<String, String>,
     imports: Vec<ImportFinding>,
+    pub(crate) written_sources: std::collections::BTreeSet<String>,
+    pub(crate) failed_sources: std::collections::BTreeSet<String>,
+    pub(crate) relative_files: Vec<crate::cycles::FileRequest>,
     references: Vec<ReferenceFinding>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -197,33 +202,50 @@ impl ImportResolver {
     }
 
     pub fn analyze(root: &RepositoryRoot) -> Result<Self, String> {
-        Self::analyze_cached(root, None)
+        Self::analyze_cached(root, None, false)
     }
     pub(crate) fn analyze_cached(
         root: &RepositoryRoot,
         mut cache: Option<&mut ParseCache>,
+        cycles: bool,
     ) -> Result<Self, String> {
-        let discovered = discover(root)?;
+        let config = read_config(root)?;
+        let nested_build = cycles && config.as_ref().is_some_and(|c| c.allows_nested_build(root));
+        let eligible = |dir: &str| {
+            config
+                .as_ref()
+                .is_some_and(|c| !project_paths(root, &c.raw, &[dir.to_owned()], true).is_empty())
+        };
+        let (mut sources, diagnostics) =
+            discovery::discover_typescript(root, nested_build.then_some(&eligible))?;
+        if nested_build && let Some(c) = &config {
+            let owned = project_sources(root, &c.raw, &sources);
+            sources.retain(|f| !discovery::logical_excluded(Path::new(f)) || owned.contains(f));
+        }
         let mut result = Self {
             sources: BTreeMap::new(),
             local_references: BTreeMap::new(),
             type_only_references: BTreeMap::new(),
             declarations: BTreeMap::new(),
             imports: vec![],
+            written_sources: Default::default(),
+            failed_sources: Default::default(),
+            relative_files: vec![],
             references: vec![],
-            diagnostics: discovered.diagnostics,
+            diagnostics,
         };
         let filesystem = RootFileSystem {
+            nested_build,
             root: root.clone(),
             denied: Arc::new(AtomicBool::new(false)),
         };
-        let unsupported_config = check_config(
-            root,
-            &filesystem,
-            discovered.tsconfig.as_deref(),
-            &discovered.files,
-            &mut result.diagnostics,
-        )?;
+        let js_sources = config
+            .as_ref()
+            .filter(|c| cycles && c.single_root(root))
+            .map(|c| project_sources(root, &c.raw, &sources))
+            .unwrap_or_default();
+        let unsupported_config =
+            check_config(root, &filesystem, config, &sources, &mut result.diagnostics)?;
         let module_resolver = ResolverGeneric::new_with_file_system(
             filesystem.clone(),
             ResolveOptions {
@@ -240,7 +262,7 @@ impl ImportResolver {
             },
         );
         let mut files = BTreeMap::new();
-        for file in discovered.files {
+        for file in sources {
             let path = root.resolve(&file)?;
             let source = fs::read_to_string(path)
                 .map_err(|_| "resolver source cannot be read".to_owned())?;
@@ -256,6 +278,9 @@ impl ImportResolver {
             cache.0.retain(|path, _| files.contains_key(path));
         }
         for (file, facts) in &files {
+            if cycles && facts.failed {
+                result.failed_sources.insert(file.clone());
+            }
             result.diagnostics.extend(facts.diagnostics.clone());
             for (start, declaration) in &facts.declaration_sites {
                 result
@@ -281,7 +306,7 @@ impl ImportResolver {
                 result.diagnostics.push(diagnostic(site, &reason));
             }
             for raw in &facts.imports {
-                let mut value_module = None;
+                let mut resolved = ResolvedFiles::default();
                 let resolution = resolve_target(
                     root,
                     &filesystem,
@@ -289,8 +314,74 @@ impl ImportResolver {
                     &files,
                     (file, raw),
                     &unsupported_config,
-                    &mut value_module,
+                    &mut resolved,
                 );
+                let value_module = resolved.value;
+                let mut cycle_class = None;
+                if cycles && is_relative(&raw.specifier) {
+                    // Under extends/rootDirs the compiler may redirect an import.
+                    // Record *only* the physical pairing of two in-scope files.
+                    let substitution = raw.specifier.ends_with(".js")
+                        && js_sources.contains(file)
+                        && matches!(
+                            resolution,
+                            Resolution::Unresolved {
+                                reason: UnresolvedReason::MissingModule
+                            }
+                        );
+                    let written = substitution
+                        || matches!(
+                            resolution,
+                            Resolution::Unresolved {
+                                reason: UnresolvedReason::UnsupportedConfig
+                            }
+                        );
+                    let scope = if substitution {
+                        &js_sources
+                    } else {
+                        &unsupported_config.written_sources
+                    };
+                    if written
+                        && scope.contains(file)
+                        && let Some(key) =
+                            physical_request(root, file, &raw.specifier, scope, &files)
+                    {
+                        if !raw.unsupported
+                            && !raw.type_only
+                            && let Some(Some((class, false))) =
+                                files[&key].exports.get(&raw.exported)
+                            && class.kind == NodeKind::Class
+                        {
+                            cycle_class = Some(class.id.clone());
+                        }
+                        resolved.path = Some(key);
+                    } else if !raw.type_only
+                        && let Resolution::LocalSymbol {
+                            id,
+                            file: target,
+                            kind: NodeKind::Class,
+                            export_type_only: false,
+                            ..
+                        } = &resolution
+                        && unsupported_config.written_sources.contains(file)
+                        && unsupported_config.written_sources.contains(target)
+                    {
+                        // Package aliases may be unsupported while relative
+                        // class bindings are exact. Keep the decorator tentative.
+                        cycle_class = Some(id.clone());
+                    }
+                    result.relative_files.push(crate::cycles::FileRequest {
+                        written,
+                        file: file.clone(),
+                        line: raw.request_line,
+                        spec: raw.specifier.clone(),
+                        type_only: raw.type_only,
+                        target: resolved.path.ok_or_else(|| match &resolution {
+                            Resolution::Unresolved { reason } => format!("{reason:?}"),
+                            _ => "unverified file target".into(),
+                        }),
+                    });
+                }
                 let type_only = raw.type_only
                     || matches!(
                         &resolution,
@@ -333,17 +424,24 @@ impl ImportResolver {
                 } else {
                     None
                 };
-                let written_nest = unsupported_config.declaration_scope(file).filter(|_| {
-                    !raw.unsupported
-                        && !finding.type_only
-                        && finding.specifier == "@nestjs/common"
-                        && matches!(
-                            finding.resolution,
-                            Resolution::Unresolved {
-                                reason: UnresolvedReason::UnsupportedConfig
-                            }
-                        )
-                });
+                let module_scope = (cycles
+                    && written_syntax
+                    && matches!(finding.exported_name.as_str(), "Module" | "forwardRef"))
+                .then_some("unsupported alias configuration");
+                let written_nest = unsupported_config
+                    .declaration_scope(file)
+                    .or(module_scope)
+                    .filter(|_| {
+                        !raw.unsupported
+                            && !finding.type_only
+                            && finding.specifier == "@nestjs/common"
+                            && matches!(
+                                finding.resolution,
+                                Resolution::Unresolved {
+                                    reason: UnresolvedReason::UnsupportedConfig
+                                }
+                            )
+                    });
                 for reference in facts
                     .references
                     .iter()
@@ -354,6 +452,7 @@ impl ImportResolver {
                         consumer_id: reference.consumer.clone(),
                         import: finding.clone(),
                         source_class: source_class.clone(),
+                        cycle_class: cycle_class.clone(),
                         written_module: written_module.clone(),
                         written_syntax,
                         value_module: value_module.clone(),
@@ -371,6 +470,9 @@ impl ImportResolver {
                 }
                 result.imports.push(finding);
             }
+        }
+        if cycles {
+            result.written_sources = unsupported_config.written_sources;
         }
         result
             .references
@@ -458,6 +560,7 @@ fn diagnostic(site: &SourceSite, reason: &UnresolvedReason) -> Diagnostic {
 }
 #[derive(Clone)]
 struct RawImport {
+    request_line: u64,
     site: SourceSite,
     specifier: String,
     exported: String,
@@ -706,6 +809,7 @@ fn parse_file(file: &str, source: &str) -> FileFacts {
             ImportImportName::NamespaceObject => ("*".into(), true),
         };
         facts.imports.push(RawImport {
+            request_line: lines.at(entry.module_request.span.start),
             site: SourceSite::new(file, &lines, entry.local_name.span),
             specifier: entry.module_request.name.to_string(),
             exported,
@@ -773,6 +877,7 @@ fn parse_file(file: &str, source: &str) -> FileFacts {
                     .any(|entry| entry.module_request.span == occurrence.span)
             {
                 facts.imports.push(RawImport {
+                    request_line: lines.at(occurrence.span.start),
                     site: SourceSite::new(file, &lines, occurrence.span),
                     specifier: request.to_string(),
                     exported: String::new(),
@@ -813,6 +918,88 @@ fn is_external_specifier(specifier: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, ':' | '\\' | '?' | '%'))
         && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
+// Only after checked_request, for written matches with unsupported settings
+// or a missing .js in a TypeScript project using Node extension substitution.
+// No alias or package lookup. Require a unique canonical match inside both
+// the discovered set and the project scope. Never feed this to resolve_target.
+fn physical_request(
+    root: &RepositoryRoot,
+    file: &str,
+    spec: &str,
+    scope: &std::collections::BTreeSet<String>,
+    files: &BTreeMap<String, Arc<FileFacts>>,
+) -> Option<String> {
+    if !spec
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"._-/ ".contains(&c))
+    {
+        return None;
+    }
+    let base = root.path().join(file);
+    let dir = base.parent()?;
+    // Do not probe a path that can change meaning across a symlink/..
+    // pair. Only initial parent components may move up the source tree.
+    if spec
+        .split('/')
+        .skip_while(|s| matches!(*s, "." | ".."))
+        .any(|s| matches!(s, "" | "." | ".."))
+    {
+        return None;
+    }
+    let mut result = None;
+    let candidates = if spec.ends_with(".ts") || spec.ends_with(".tsx") {
+        vec![spec.to_owned()]
+    } else if let Some(stem) = spec.strip_suffix(".js") {
+        // No physical pairing in the presence of a JS file, declaration,
+        // symlink or ambiguous filesystem outcome.
+        if stem.ends_with(".d")
+            || [spec, &format!("{stem}.d.ts")].iter().any(|p| {
+                !fs::symlink_metadata(normalized(&dir.join(p)))
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            })
+        {
+            return None;
+        }
+        vec![format!("{stem}.ts"), format!("{stem}.tsx")]
+    } else {
+        vec![
+            format!("{spec}.ts"),
+            format!("{spec}.tsx"),
+            format!("{spec}/index.ts"),
+            format!("{spec}/index.tsx"),
+        ]
+    };
+    for candidate in candidates {
+        let p = dir.join(candidate);
+        let canonical = normalized(&p);
+        let key = canonical.strip_prefix(root.path()).ok()?.to_str()?;
+        if spec.ends_with(".js") {
+            // Discovery canonicalizes aliases. A competing unindexed path
+            // must not silently disappear when checking the other extension.
+            match fs::symlink_metadata(&canonical) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Ok(meta) if meta.is_file() && files.contains_key(key) => {}
+                _ => return None,
+            }
+        }
+        if let Some(facts) = files.get(key) {
+            if result.is_some()
+                || facts.failed
+                || !scope.contains(key)
+                || p.canonicalize().ok()? != canonical
+            {
+                return None;
+            }
+            result = Some(key.into());
+        }
+    }
+    result
+}
+#[derive(Default)]
+struct ResolvedFiles {
+    value: Option<String>,
+    path: Option<String>,
+}
 fn resolve_target(
     root: &RepositoryRoot,
     filesystem: &RootFileSystem,
@@ -820,7 +1007,7 @@ fn resolve_target(
     files: &BTreeMap<String, Arc<FileFacts>>,
     (file, raw): (&str, &RawImport),
     config: &ConfigImpact,
-    value_module: &mut Option<String>,
+    resolved: &mut ResolvedFiles,
 ) -> Resolution {
     let unresolved = |reason| Resolution::Unresolved { reason };
     if files[file].failed || (raw.local.is_some() && raw.symbol.is_none()) {
@@ -881,6 +1068,10 @@ fn resolve_target(
         if target_facts.failed {
             return unresolved(UnresolvedReason::ParseIncomplete);
         }
+        // A resolved file request need not have a named, used binding.
+        if is_relative(&raw.specifier) {
+            resolved.path = Some(target.clone());
+        }
         if raw.unsupported {
             return unresolved(UnresolvedReason::UnsupportedImport);
         }
@@ -893,7 +1084,7 @@ fn resolve_target(
                 export_type_only: *type_only,
             },
             Some(None) => {
-                *value_module = Some(target);
+                resolved.value = Some(target);
                 unresolved(UnresolvedReason::UnsupportedExport)
             }
             None => unresolved(if target_facts.reexports.is_empty() {
@@ -954,6 +1145,7 @@ fn normalized(path: &Path) -> PathBuf {
 }
 #[derive(Clone)]
 struct RootFileSystem {
+    nested_build: bool,
     root: RepositoryRoot,
     denied: Arc<AtomicBool>,
 }
@@ -962,7 +1154,7 @@ impl RootFileSystem {
         let path = normalized(path);
         let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "repository boundary");
         let relative = path.strip_prefix(self.root.path()).map_err(|_| denied())?;
-        if crate::discovery::logical_excluded(relative) {
+        if discovery::excluded(relative, self.nested_build) {
             return Err(denied());
         }
         // Check the nearest existing ancestor too: missing leaves can hide an
@@ -980,7 +1172,16 @@ impl RootFileSystem {
         let canonical = fs::canonicalize(ancestor)?;
         if canonical != self.root.path() {
             let relative = self.root.relative_path(&canonical).map_err(|_| denied())?;
-            if crate::discovery::logical_excluded(Path::new(&relative)) {
+            if discovery::excluded(Path::new(&relative), self.nested_build)
+                || self.nested_build
+                    && canonical != ancestor
+                    && (discovery::logical_excluded(Path::new(&relative))
+                        || discovery::logical_excluded(
+                            ancestor
+                                .strip_prefix(self.root.path())
+                                .map_err(|_| denied())?,
+                        ))
+            {
                 return Err(denied());
             }
         }
@@ -1214,8 +1415,19 @@ fn project_sources(
     raw: &serde_json::Value,
     sources: &[String],
 ) -> std::collections::BTreeSet<String> {
+    project_paths(root, raw, sources, false)
+}
+// Apply the same ownership rules before walking a normally excluded
+// directory. Its files still need individual inclusion checks.
+fn project_paths(
+    root: &RepositoryRoot,
+    raw: &serde_json::Value,
+    sources: &[String],
+    directory: bool,
+) -> std::collections::BTreeSet<String> {
     let mut extension_trees = Vec::new();
-    let mut excluded_suffixes = Vec::new();
+    let mut excluded_parts = Vec::new();
+    let mut excluded_workspaces = Vec::new();
     let mut excluded_basenames = Vec::new();
     let mut excluded_children = Vec::new();
     // TypeScript may run on a case-insensitive host. Withhold ownership
@@ -1228,16 +1440,44 @@ fn project_sources(
         let mut dirs = Vec::new();
         for v in paths.as_array()? {
             let path = v.as_str()?;
-            // A basename suffix anywhere in the tree, e.g. **/*.spec.ts.
-            if key == "exclude"
-                && let Some(suffix) = path.strip_prefix("**/*")
-                && (suffix.starts_with('.') || suffix.ends_with(".ts") || suffix.ends_with(".tsx"))
-                && suffix
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            {
-                excluded_suffixes.push(suffix.to_uppercase());
-                continue;
+            let literal = |s: &str| {
+                !matches!(s, "" | "." | "..")
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            };
+            if key == "exclude" {
+                if let Some(pattern) = path.strip_prefix("**/") {
+                    let (leading, part) = pattern
+                        .strip_prefix('*')
+                        .map_or((false, pattern), |s| (true, s));
+                    let (trailing, part) =
+                        part.strip_suffix('*').map_or((false, part), |s| (true, s));
+                    if literal(part)
+                        && match (leading, trailing) {
+                            (false, false) => true,
+                            (true, false) => {
+                                part.starts_with('.')
+                                    || part.ends_with(".ts")
+                                    || part.ends_with(".tsx")
+                            }
+                            (true, true) => part.starts_with('.'),
+                            _ => false,
+                        }
+                    {
+                        excluded_parts.push((leading, part.to_uppercase(), trailing));
+                        continue;
+                    }
+                    return None;
+                }
+                // An exact subtree one directory below a workspace parent.
+                if let Some((parent, child)) = path.split_once("/*/")
+                    && parent.split('/').all(literal)
+                    && literal(child)
+                {
+                    excluded_workspaces
+                        .push((PathBuf::from(parent.to_uppercase()), child.to_uppercase()));
+                    continue;
+                }
             }
             // A single wildcard in a root basename can also match a
             // directory. Exclude that entire first component without
@@ -1257,7 +1497,9 @@ fn project_sources(
             // Keep extension globs distinct from plain directory trees:
             // src/**/*.ts does not claim sibling TSX sources.
             if key == "include"
-                && let Some((parent, ext)) = path.rsplit_once("/**/*.")
+                && let Some((parent, ext)) = path
+                    .rsplit_once("/**/*.")
+                    .or_else(|| path.strip_prefix("**/*.").map(|ext| (".", ext)))
                 && matches!(ext, "ts" | "tsx" | "d.ts")
                 && !parent.is_empty()
                 && !parent.contains(['*', '?', '\\', '$'])
@@ -1294,10 +1536,25 @@ fn project_sources(
     let (Some(included), Some(mut excluded)) = (trees("include"), trees("exclude")) else {
         return Default::default();
     };
-    if raw.get("files").is_some() {
+    let implicit = raw.get("include").is_none();
+    // Explicit declaration inputs are additive to include. Never read or
+    // traverse them, or infer a default include from a files-only project.
+    if let Some(files) = raw.get("files")
+        && (implicit
+            || !files.as_array().is_some_and(|items| {
+                items.iter().all(|v| {
+                    v.as_str().is_some_and(|s| {
+                        s.ends_with(".d.ts")
+                            && !s.contains(['*', '?', '\\', '$', ':', '\0'])
+                            && Path::new(s)
+                                .components()
+                                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+                    })
+                })
+            }))
+    {
         return Default::default();
     }
-    let implicit = raw.get("include").is_none();
     for key in ["outDir", "declarationDir"] {
         if let Some(value) = raw["compilerOptions"].get(key) {
             let Some(dir) = value.as_str() else {
@@ -1315,12 +1572,18 @@ fn project_sources(
             let source = Path::new(file);
             let path = root.path().join(source);
             if !implicit
-                && !extension_trees
-                    .iter()
-                    .any(|(dir, suffix)| path.starts_with(dir) && file.ends_with(suffix))
-                && !included
-                    .iter()
-                    .any(|dir| path.starts_with(dir) && (dir.extension().is_none() || dir == &path))
+                && !extension_trees.iter().any(|(dir, suffix)| {
+                    if directory {
+                        (path.starts_with(dir) || dir.starts_with(&path))
+                            && matches!(suffix.as_str(), ".ts" | ".tsx")
+                    } else {
+                        path.starts_with(dir) && file.ends_with(suffix)
+                    }
+                })
+                && !included.iter().any(|dir| {
+                    (directory && dir.starts_with(&path))
+                        || path.starts_with(dir) && (dir.extension().is_none() || dir == &path)
+                })
             {
                 return false;
             }
@@ -1344,19 +1607,36 @@ fn project_sources(
                     return false;
                 }
             }
+            if !excluded_workspaces.is_empty() {
+                let relative = folded(source);
+                if excluded_workspaces.iter().any(|(parent, child)| {
+                    relative.strip_prefix(parent).is_ok_and(|suffix| {
+                        suffix
+                            .components()
+                            .nth(1)
+                            .is_some_and(|c| c.as_os_str() == child.as_str())
+                    })
+                }) {
+                    return false;
+                }
+            }
             if source.components().any(|c| {
                 let part = c.as_os_str().to_string_lossy();
                 part.starts_with('.')
                     || matches!(part.as_ref(), "bower_components" | "jspm_packages")
+                    || !excluded_parts.is_empty() && {
+                        let part = part.to_uppercase();
+                        excluded_parts.iter().any(|(leading, text, trailing)| {
+                            if *trailing {
+                                part.contains(text)
+                            } else if *leading {
+                                part.ends_with(text)
+                            } else {
+                                part == *text
+                            }
+                        })
+                    }
             }) || excluded.iter().any(|dir| path.starts_with(dir))
-                || excluded_suffixes.iter().any(|suffix| {
-                    source.components().any(|part| {
-                        part.as_os_str()
-                            .to_string_lossy()
-                            .to_uppercase()
-                            .ends_with(suffix)
-                    })
-                })
                 || file.ends_with(".tsx")
                     && sources
                         .binary_search_by(|s| s.as_str().cmp(&file[..file.len() - 1]))
@@ -1364,26 +1644,58 @@ fn project_sources(
             {
                 return false;
             }
-            no_nested_config(root, source)
+            (!directory
+                || fs::symlink_metadata(path.join("tsconfig.json"))
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+                && no_nested_config(root, source)
         })
         .cloned()
         .collect()
 }
 
-fn check_config(
-    root: &RepositoryRoot,
-    filesystem: &RootFileSystem,
-    file: Option<&str>,
-    sources: &[String],
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Result<ConfigImpact, String> {
-    let Some(file) = file else {
-        return Ok(ConfigImpact::plain(root, &serde_json::Value::Null, sources));
+struct ProjectConfig {
+    file: String,
+    path: PathBuf,
+    source: String,
+    raw: serde_json::Value,
+}
+impl ProjectConfig {
+    fn single_root(&self, root: &RepositoryRoot) -> bool {
+        let opts = &self.raw["compilerOptions"];
+        self.path == root.path().join("tsconfig.json")
+            && self.raw.get("extends").is_none()
+            && self.raw.get("references").is_none()
+            && opts.get("moduleSuffixes").is_none()
+            && opts.get("rootDirs").is_none()
+    }
+    // A nested domain called build can be source when compiler output has
+    // an explicit, separate location. Ambiguous settings keep exclusions.
+    fn allows_nested_build(&self, root: &RepositoryRoot) -> bool {
+        self.single_root(root)
+            && self.raw["compilerOptions"]["outDir"]
+                .as_str()
+                .is_some_and(|v| {
+                    let dir = v.strip_prefix("./").unwrap_or(v);
+                    !dir.is_empty()
+                        && !dir.eq_ignore_ascii_case("src")
+                        && dir
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                        && match fs::symlink_metadata(root.path().join(dir)) {
+                            Ok(meta) => meta.is_dir(),
+                            Err(e) => e.kind() == io::ErrorKind::NotFound,
+                        }
+                })
+    }
+}
+
+fn read_config(root: &RepositoryRoot) -> Result<Option<ProjectConfig>, String> {
+    let Some(file) = discovery::discover_tsconfig(root)? else {
+        return Ok(None);
     };
-    let path = root.resolve(file)?;
+    let path = root.resolve(&file)?;
     let source =
         fs::read_to_string(&path).map_err(|_| "resolver config cannot be read".to_owned())?;
-    let site = SourceSite::start(file);
     // Oxc 11.24.3 drops moduleSuffixes during typed deserialization. Inspect
     // the same JSONC structurally before that information is lost.
     let mut json = source.trim_start_matches('\u{feff}').as_bytes().to_vec();
@@ -1394,6 +1706,31 @@ fn check_config(
     } else {
         serde_json::from_slice(&json).map_err(|_| "resolver config cannot be parsed".to_owned())?
     };
+    Ok(Some(ProjectConfig {
+        file,
+        path,
+        source,
+        raw,
+    }))
+}
+
+fn check_config(
+    root: &RepositoryRoot,
+    filesystem: &RootFileSystem,
+    config: Option<ProjectConfig>,
+    sources: &[String],
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<ConfigImpact, String> {
+    let Some(ProjectConfig {
+        file,
+        path,
+        source,
+        raw,
+    }) = config
+    else {
+        return Ok(ConfigImpact::plain(root, &serde_json::Value::Null, sources));
+    };
+    let site = SourceSite::start(&file);
     let module_suffixes = raw
         .get("compilerOptions")
         .and_then(serde_json::Value::as_object)
@@ -1612,6 +1949,7 @@ mod tests {
         std::os::unix::fs::symlink(base.join("outside.ts"), base.join("root/link.ts")).unwrap();
         let root = RepositoryRoot::open(&base.join("root")).unwrap();
         let filesystem = RootFileSystem {
+            nested_build: false,
             root: root.clone(),
             denied: Arc::new(AtomicBool::new(false)),
         };

@@ -109,7 +109,108 @@ fn words(text: &str) -> Vec<(&str, bool)> {
     out
 }
 
+fn structural_view(question: &str) -> Option<&'static str> {
+    let q = question.to_ascii_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|s| q.contains(s));
+    if has(&[
+        "関節点",
+        "切断点",
+        "articulation",
+        "cut point",
+        "cut vertex",
+    ]) {
+        Some("cuts")
+    } else if has(&["縮約", "condens", "collapse scc"]) {
+        Some("condensed")
+    } else if has(&[
+        "変更影響",
+        "影響先",
+        "波及",
+        "影響範囲",
+        "依存元",
+        "逆向き",
+        "逆方向",
+        "逆依存",
+        "影響経路",
+        "依存側",
+        "逆順",
+        "reverse chain",
+        "downstream",
+        "逆に辿",
+        "逆に追",
+        "影響を",
+        "影響が",
+        "影響する",
+        "影響は",
+        "impact",
+        "affected",
+        "affect ",
+        "reverse dep",
+        "reverse import",
+        "upstream",
+        "dependents of",
+        "propagat",
+    ]) {
+        Some("cycle-impact")
+    } else if has(&[
+        "循環",
+        "一巡",
+        "一周",
+        "閉路",
+        "巡回",
+        "ループ",
+        "強連結",
+        "再帰",
+        "に戻",
+        "へ戻",
+        "cycle",
+        "cyclic",
+        "circular",
+        "scc",
+        "loop back",
+        "closed path",
+        "closed chain",
+        "round trip",
+        "comes back",
+        "立ち戻",
+        "戻って",
+        "巡って",
+        "return path",
+        "back to",
+        "recurs",
+    ]) {
+        Some("cycles")
+    } else if has(&[
+        "を変更",
+        "が変更",
+        "を変え",
+        "を修正",
+        "changes to ",
+        "change to ",
+        " changed",
+        " changes",
+        "modify ",
+        "changing ",
+    ]) && !has(&[
+        "変更せず",
+        "変更しない",
+        "without changing",
+        "without changes",
+    ]) {
+        Some("cycle-impact")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn trace_view(question: &str, targets: &[String]) -> Option<&'static str> {
+    if let Some(view) = structural_view(question)
+        && !targets
+            .iter()
+            .any(|s| s.contains(" /") && !s.contains(" -> "))
+    {
+        return Some(view);
+    }
     if !targets
         .iter()
         .any(|t| t.contains('.') || t.contains(" /") || !class_name(t))
@@ -315,13 +416,146 @@ fn trace_intent(question: &str) -> Option<&'static str> {
     }
     None
 }
+
+// A module class can participate in two independent layers. Never choose
+// its constructor tokens from a decorator alone, or vice versa.
+fn module_scope(question: &str) -> Result<Option<&'static str>, &'static str> {
+    let mut modules = false;
+    let mut tokens = false;
+    let mut excluded = false;
+    // A qualified selector such as token.ts::Store must not vote for DI.
+    let mut prose = question.to_owned();
+    for (word, _) in words(question) {
+        if word.contains("::") {
+            prose = prose.replace(word, " ");
+        }
+    }
+    for clause in prose
+        .to_ascii_lowercase()
+        .split(['。', '！', '？', '.', '!', '?', '\n', ';', ',', '、'])
+    {
+        let imports = clause.contains("imports")
+            && clause.split_once("@module").is_some_and(|(_, after)| {
+                !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            });
+        let injections = [
+            "トークン",
+            "コンストラクタ",
+            "注入",
+            "injection",
+            "constructor",
+            "@inject",
+        ]
+        .iter()
+        .any(|s| clause.contains(s))
+            || clause
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|s| matches!(s, "di" | "token" | "tokens"));
+        if !imports && !injections {
+            continue;
+        }
+        if [
+            "除",
+            "無視",
+            "不要",
+            "なし",
+            "以外",
+            "ではな",
+            "含めず",
+            "対象外",
+            "使わ",
+            "ignore",
+            "exclude",
+            "excluding",
+            "without",
+            "not ",
+            "except",
+            "skip",
+            "omit",
+        ]
+        .iter()
+        .any(|s| clause.contains(s))
+        {
+            excluded = true;
+        } else {
+            modules |= imports;
+            tokens |= injections;
+        }
+    }
+    match (modules, tokens) {
+        (true, false) => Ok(Some("modules:")),
+        (false, true) => Ok(Some("tokens:")),
+        (false, false) if !excluded => Ok(None),
+        _ => Err("Unclear dependency layer. Specify modules: or tokens: with --focus."),
+    }
+}
+
+// NestJS does not require a Module suffix. Only consider an unfamiliar
+// identifier in an endpoint position. Quoting alone can mark output data.
+fn named_endpoint(question: &str, name: &str) -> bool {
+    if !name.starts_with(|c: char| c.is_ascii_uppercase())
+        || !oxc_syntax::identifier::is_identifier_name(name)
+    {
+        return false;
+    }
+    question.match_indices(name).any(|(at, _)| {
+        let before = question[..at].trim_end_matches(['`', '\'', '"', '「', '『']);
+        let after = question[at + name.len()..].trim_start_matches(['`', '\'', '"', '」', '』']);
+        if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            || after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return false;
+        }
+        if before.trim_end().ends_with("から") {
+            return true;
+        }
+        let role = before.split_whitespace().next_back().unwrap_or_default();
+        [
+            "changing", "modify", "affect", "affects", "from", "to", "at", "into",
+        ]
+        .iter()
+        .any(|s| role.eq_ignore_ascii_case(s))
+            || [
+                "の変更",
+                "の循環",
+                "から",
+                "まで",
+                "を起点",
+                "を変更",
+                "が変更",
+                "にどう",
+                "への影響",
+            ]
+            .iter()
+            .any(|s| after.trim_start().starts_with(s))
+    })
+}
+
 pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
-    let trace = trace_intent(question).is_some();
+    let structure = structural_view(question);
+    let trace = structure.is_some() || trace_intent(question).is_some();
+    let requested = if structure.is_some() {
+        module_scope(question)
+    } else {
+        Ok(None)
+    };
+    let modules = matches!(requested, Ok(Some("modules:")));
     let mut targets = Vec::new();
     let mut words = words(question).into_iter().peekable();
     let mut pending = None;
     while let Some((word, quoted)) = pending.take().or_else(|| words.next()) {
-        let (token, next) = if quoted || word.contains("::") {
+        let (token, next) = if structure.is_some()
+            && !quoted
+            && let Some((a, b)) = word.split_once("から")
+            && (a.ends_with(".ts")
+                || a.ends_with(".tsx")
+                || a.ends_with("Module")
+                || modules && named_endpoint(question, a))
+            && b.starts_with(|c: char| c.is_ascii_alphanumeric())
+        {
+            pending = Some((b, false));
+            (a, None)
+        } else if quoted || word.contains("::") {
             (word, None)
         } else {
             boundary(word)
@@ -331,14 +565,34 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
         } else {
             token.trim_end_matches(['?', ',', '!', '.'])
         };
+        // Scope filters such as .ts / .spec.ts and glob patterns do not
+        // name files. A decorator describes the relation, not another class.
+        if structure.is_some()
+            && (matches!(token, "@Module" | "@Module()" | "@Inject" | "@Injectable")
+                || (token.ends_with(".ts") || token.ends_with(".tsx"))
+                    && ((token.starts_with('.') && !token.contains('/')) || token.contains('*')))
+        {
+            continue;
+        }
         let (prefix, name) = token
             .rsplit_once("::")
             .map_or(("", token), |(prefix, name)| (prefix, name));
-        let candidate = if matches!(
+        let candidate = if structure.is_some()
+            && (token.ends_with(".ts") || token.ends_with(".tsx"))
+        {
+            let path = token.strip_prefix("./").unwrap_or(token);
+            if path.split('/').any(|c| matches!(c, "" | "." | ".."))
+                || !path
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "/_-.@[]".contains(c))
+            {
+                return Err("Use an exact repository-relative TypeScript file path.");
+            }
+            path.to_owned()
+        } else if matches!(
             name,
             "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "HEAD"
-        ) && let Some((path, literal)) =
-            words.next_if(|(p, _)| p.starts_with('/'))
+        ) && let Some((path, literal)) = words.next_if(|(p, _)| p.starts_with('/'))
         {
             let (path, rest) = if literal || !prefix.is_empty() {
                 (path, None)
@@ -385,6 +639,16 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
             if quoted && !symbol.is_ascii() && class_name(boundary(symbol).0) {
                 return Err("Quoted identifier requires an exact --focus selector.");
             }
+            // Decorator helpers and graph terminology in a structure question
+            // are not additional path endpoints.
+            if structure.is_some()
+                && matches!(
+                    symbol,
+                    "forwardRef" | "Module" | "Inject" | "Injectable" | "SCC" | "import"
+                )
+            {
+                continue;
+            }
             let trace_target = trace
                 && (symbol.split_once('.').is_some_and(|(a, b)| {
                     !a.is_empty()
@@ -398,10 +662,11 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
                         && symbol.chars().any(|c| c.is_ascii_uppercase())
                         && symbol.starts_with(|c: char| c.is_ascii_lowercase()))
                     && oxc_syntax::identifier::is_identifier_name(symbol));
-            if !trace_target
-                && !symbol
+            if !(trace_target
+                || symbol
                     .split(|c| !oxc_syntax::identifier::is_identifier_part(c))
                     .any(class_name)
+                || modules && named_endpoint(question, symbol))
             {
                 if word.split('.').any(class_name) {
                     return Err("Unknown class boundary. Specify the exact class with --focus.");
@@ -415,7 +680,9 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
             {
                 return Err("Unknown class boundary. Specify the exact class with --focus.");
             }
-            pending = next.map(|v| (v, false));
+            if let Some(v) = next {
+                pending = Some((v, false));
+            }
             symbol.to_owned()
         };
         if candidate.len() > 4096 {
@@ -426,6 +693,65 @@ pub(crate) fn infer(question: &str) -> Result<Vec<String>, &'static str> {
                 return Err("Choose at most four distinct targets.");
             }
             targets.push(candidate);
+        }
+    }
+    let scope = if targets.iter().all(|s| {
+        s.ends_with("Module")
+            || modules
+                && oxc_syntax::identifier::is_identifier_name(
+                    s.rsplit("::").next().unwrap_or_default(),
+                )
+    }) {
+        requested?
+    } else {
+        None
+    };
+    // A pair is a direction, not two unrelated neighbourhoods. In the absence
+    // of a specific direction marker, show the assumed order in the diagram.
+    if structure == Some("cycle-impact")
+        && let [a, b] = targets.as_slice()
+        && !a.contains(" /")
+        && !b.contains(" /")
+    {
+        let before_b = question
+            .split_once(b)
+            .map_or("", |p| p.0)
+            .trim_end_matches(['`', '\'', '"', '「', ' '])
+            .to_ascii_lowercase();
+        let after_b = question
+            .split_once(b)
+            .map_or("", |p| p.1)
+            .trim_start_matches(['`', '\'', '"', '」', ' ']);
+        let reversed = ["を変更", "が変更", "の変更", "を変え", "を修正"]
+            .iter()
+            .any(|s| after_b.starts_with(s))
+            || [
+                "change to",
+                "changes to",
+                "changing",
+                "modify",
+                "depends on",
+                "変更元",
+                "変更元：",
+            ]
+            .iter()
+            .any(|s| before_b.ends_with(s));
+        let pair = if reversed {
+            format!("{b} -> {a}")
+        } else {
+            format!("{a} -> {b}")
+        };
+        if pair.len() > 4096 {
+            return Err("Invalid selector length");
+        }
+        targets = vec![pair];
+    }
+    if let Some(prefix) = scope {
+        for target in &mut targets {
+            target.insert_str(0, prefix);
+            if target.len() > 4096 {
+                return Err("Invalid selector length");
+            }
         }
     }
     Ok(targets)
@@ -457,7 +783,73 @@ pub(crate) enum Lookup {
     },
 }
 
-pub(crate) fn fetch(root: &Path, targets: &[String], view: &str) -> io::Result<Lookup> {
+fn cycle_detail(question: &str, view: &str) -> crate::mermaid::CycleDetail {
+    use crate::mermaid::CycleDetail;
+    let q = question.to_ascii_lowercase();
+    // A shortest cycle need not include all vertices of its component.
+    // Default to keeping membership. Narrow only for an explicit path
+    // phrase without a request for component or mutual reachability data.
+    if view == "cycles"
+        && [
+            "shortest cycle",
+            "shortest dependency cycle",
+            "shortest import cycle",
+            "最短閉路",
+            "最短の閉路",
+            "最短循環",
+            "最短の循環",
+        ]
+        .iter()
+        .any(|s| q.contains(s))
+        && ![
+            "member",
+            "component",
+            "scc",
+            "all ",
+            "every ",
+            "list of files",
+            "each node",
+            "each vertex",
+            "mutual",
+            "reachable",
+            "not just",
+            "not only",
+            "besides",
+            "beyond",
+            "outside",
+            "各ノード",
+            "各頂点",
+            "相互",
+            "到達",
+            "だけでなく",
+            "だけでは",
+            "だけじゃ",
+            "以外",
+            "限らず",
+            "強連結",
+            "メンバ",
+            "構成",
+            "一覧",
+            "すべて",
+            "全",
+            "ほか",
+            "他の",
+        ]
+        .iter()
+        .any(|s| q.contains(s))
+    {
+        CycleDetail::Path
+    } else {
+        CycleDetail::Compact
+    }
+}
+
+pub(crate) fn fetch(
+    root: &Path,
+    targets: &[String],
+    view: &str,
+    question: &str,
+) -> io::Result<Lookup> {
     let mut child = Command::new(std::env::current_exe()?)
         .arg("mcp")
         .arg(root)
@@ -491,11 +883,15 @@ pub(crate) fn fetch(root: &Path, targets: &[String], view: &str) -> io::Result<L
         let mut bytes = 0;
         for (i, focus) in targets.iter().enumerate() {
             let id = (i + 2) as u8;
+            let mut arguments = json!({"focus":focus,"view":view,"refresh":false});
+            if matches!(view, "cycles" | "cycle-impact") {
+                arguments["detail"] = json!(cycle_detail(question, view));
+            }
             writeln!(
                 output,
                 "{}",
                 json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
-                    "name":"dependency_diagram","arguments":{"focus":focus,"view":view,"refresh":false}
+                    "name":"dependency_diagram","arguments":arguments
                 }})
             )?;
 
@@ -512,6 +908,11 @@ pub(crate) fn fetch(root: &Path, targets: &[String], view: &str) -> io::Result<L
                     Some("no_match") => "No exact match in this snapshot. Check the declared name.",
                     Some("partial") => {
                         "No exact match. There are analysis errors. Check the diagnostics."
+                    }
+                    Some("ambiguous")
+                        if matches!(view, "cycles" | "cycle-impact" | "cuts" | "condensed") =>
+                    {
+                        "Multiple matches. Qualify the symbol with its repository path and ::name."
                     }
                     Some("ambiguous") => {
                         "Multiple matches. Retry with cbc file:line::name or a canonical ID, or use mermaid --focus to list candidates."
@@ -566,7 +967,7 @@ pub fn run(root: &Path, focus: Option<&str>) -> Result<(), String> {
         return Err("Unknown target. Name a class or route or specify --focus.".into());
     }
     let view = trace_view(&question, &targets).unwrap_or("summary");
-    let diagram = match fetch(root, &targets, view).map_err(|e| e.to_string())? {
+    let diagram = match fetch(root, &targets, view, &question).map_err(|e| e.to_string())? {
         Lookup::Diagram(parts) => parts.join("\n"),
         Lookup::Unknown { detail, .. } => return Err(detail),
     };
